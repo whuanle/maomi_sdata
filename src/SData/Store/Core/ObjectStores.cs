@@ -31,6 +31,28 @@ public interface IObjectStore
     /// <returns>Task.</returns>
     Task DownloadAsync(string objectKey, string localPath, CancellationToken cancellationToken = default);
 
+    /// <summary>缓存对象来源。空字符串表示本地或单一来源，null 表示当前没有来源.</summary>
+    /// <param name="objectKey">归档对象键.</param>
+    /// <returns>来源标识.</returns>
+    string? GetCacheSource(string objectKey) => string.Empty;
+
+    /// <summary>为捕获的来源下载缓存文件。来源已变更且未下载时返回 false.</summary>
+    /// <param name="objectKey">归档对象键.</param>
+    /// <param name="source">排队时捕获的来源.</param>
+    /// <param name="localPath">目标临时文件.</param>
+    /// <param name="cancellationToken">取消.</param>
+    /// <returns>是否成功下载.</returns>
+    async Task<bool> DownloadForCacheAsync(string objectKey, string source, string localPath, CancellationToken cancellationToken)
+    {
+        if (source.Length != 0)
+        {
+            return false;
+        }
+
+        await DownloadAsync(objectKey, localPath, cancellationToken);
+        return true;
+    }
+
     /// <summary>
     /// 删除对象（S3 协议删除幂等：键不存在同样成功；本地实现忽略不存在的文件）.
     /// </summary>
@@ -73,6 +95,21 @@ public sealed class CompositeObjectStore : IObjectStore
         return IsS3Key(objectKey)
             ? _s3.DownloadAsync(objectKey, localPath, cancellationToken)
             : _local.DownloadAsync(objectKey, localPath, cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public string? GetCacheSource(string objectKey) => IsS3Key(objectKey) ? _s3.GetCacheEndpoint() : string.Empty;
+
+    /// <inheritdoc/>
+    public async Task<bool> DownloadForCacheAsync(string objectKey, string source, string localPath, CancellationToken cancellationToken)
+    {
+        if (IsS3Key(objectKey))
+        {
+            return await _s3.DownloadForCacheAsync(objectKey, source, localPath, cancellationToken);
+        }
+
+        await _local.DownloadAsync(objectKey, localPath, cancellationToken);
+        return true;
     }
 
     /// <inheritdoc/>
@@ -130,6 +167,7 @@ public sealed class S3ObjectStore : IDisposable
 {
     private readonly SystemOptions _startupOptions;
     private readonly Func<S3Options> _getS3;
+    private readonly Func<string?> _getCacheEndpoint;
     private readonly ILogger<S3ObjectStore> _logger;
     private readonly object _clientLock = new();
     private ClientState? _currentClient;
@@ -141,7 +179,7 @@ public sealed class S3ObjectStore : IDisposable
     /// <param name="options">系统配置（S3 段）.</param>
     /// <param name="logger">日志.</param>
     public S3ObjectStore(SystemOptions options, ILogger<S3ObjectStore> logger)
-        : this(options, () => options.S3, logger)
+        : this(options, () => options.S3, () => options.S3.GetConfiguredEndpoint(), logger)
     {
     }
 
@@ -152,14 +190,15 @@ public sealed class S3ObjectStore : IDisposable
     /// <param name="settings">系统设置.</param>
     /// <param name="logger">日志.</param>
     public S3ObjectStore(SystemOptions options, ISystemSettingsProvider settings, ILogger<S3ObjectStore> logger)
-        : this(options, settings.GetS3, logger)
+        : this(options, settings.GetS3, settings.GetS3CacheEndpoint, logger)
     {
     }
 
-    private S3ObjectStore(SystemOptions options, Func<S3Options> getS3, ILogger<S3ObjectStore> logger)
+    private S3ObjectStore(SystemOptions options, Func<S3Options> getS3, Func<string?> getCacheEndpoint, ILogger<S3ObjectStore> logger)
     {
         _startupOptions = options;
         _getS3 = getS3;
+        _getCacheEndpoint = getCacheEndpoint;
         _logger = logger;
     }
 
@@ -205,6 +244,25 @@ public sealed class S3ObjectStore : IDisposable
             throw BusinessException.Throw(400, "S3 冷存储未配置（Endpoint/Bucket 为空），无法下载冷数据");
         }
 
+        await DownloadAsync(target, objectKey, localPath, cancellationToken);
+    }
+
+    internal string? GetCacheEndpoint() => _getCacheEndpoint();
+
+    internal async Task<bool> DownloadForCacheAsync(string objectKey, string source, string localPath, CancellationToken cancellationToken)
+    {
+        var target = _getS3();
+        if (target.GetConfiguredEndpoint() != source)
+        {
+            return false;
+        }
+
+        await DownloadAsync(target, objectKey, localPath, cancellationToken);
+        return true;
+    }
+
+    private async Task DownloadAsync(S3Options target, string objectKey, string localPath, CancellationToken cancellationToken)
+    {
         var (bucket, key) = ParseKey(objectKey);
         Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
         using var lease = RentClient(target);
@@ -299,8 +357,7 @@ public sealed class S3ObjectStore : IDisposable
     private static string ServiceUrl(string endpoint) => endpoint.Contains("://", StringComparison.Ordinal)
         ? endpoint.TrimEnd('/') : "http://" + endpoint.TrimEnd('/');
 
-    private static bool IsConfigured(S3Options target) =>
-        !string.IsNullOrWhiteSpace(target.Endpoint) && !string.IsNullOrWhiteSpace(target.Bucket);
+    private static bool IsConfigured(S3Options target) => target.GetConfiguredEndpoint() is not null;
 
     private sealed class ClientState(string url, string accessKey, string secretKey, IAmazonS3 sdk)
     {

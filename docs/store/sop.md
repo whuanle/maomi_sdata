@@ -35,6 +35,7 @@
 | 冷层查询报 No files found | 现版本已修复（@STORE-COLD4）：台账为空时兜底通配先经 glob() 验存，零命中/端点不可达一律跳过冷层分支，本地天表查询不受空桶影响；若仍复现说明运行的是旧版本，升级后重启即可 |
 | 进程重启后冷缓存还未到上限就出现淘汰 | 核对 `data/cache/cold` 文件总字节及 `Cold cache evicted` 日志。用 @STORE-COLD11 验证并发命中重建索引后，每个文件只计一次；154 在容量恰好等于磁盘总字节时另做淘汰对照 |
 | 升级缓存布局后首次查询回源 | 新版按完整对象键预热到 `data/cache/cold/by-key`。旧域目录里的文件不参与命中和新版 LRU；评估磁盘余量，回退窗口结束后可维护清理旧域缓存。`data/cold` 是实际本地归档目录，按归档保留策略处理 |
+| 切换 S3 端点后首次查询回源 | S3 使用 `data/cache/cold/by-endpoint`，原端点缓存不会用于新端点。旧布局中缺少端点的 S3 缓存保留原文件，待回退窗口结束再按空间情况维护清理。切回原端点时可命中该端点已有缓存 |
 | S3 连接测试报 Could not resolve hostname 且 URL 含 `bucket.http//` | 端点带了协议头进 ENDPOINT 的历史版本缺陷（已修复）；现版本端点可带/不带 `http(s)://` 前缀（自动剥离归一化），确认升级后再测 |
 | 验存/连接测试报 `NoSuchBucket: The specified bucket does not exist` | 两种成因：① Bucket 在端点上不存在（S3 协议不自动建桶）——用 MinIO 控制台（:9001）或 `mc mb` 先建桶，或核对设置页 Bucket 名（示例里 `sdata` 是 AccessKey，示例桶名是 `sdata-cold`）；② 历史版本重启后 DuckDB SECRET 丢失，请求走了默认 AWS 端点（日志特征 `in region ''`）——现版本启动即按设置页持久化值重建 SECRET（@STORE-COLD5），升级重启即可。查询不受影响（fail-open + 探测熔断 @STORE-COLD6，每个窗口每域最多一次验存延迟，其余查询零开销走本地热数据） |
 | 配置了 S3 后搜索页变慢 | 历史版本验存探测逐查询同步打 S3（端点故障时一次探测拖住整次查询）；现版本探测结果按窗口缓存（@STORE-COLD6：命中 60s/零命中 30s/异常熔断 5min）。仍慢请先看启动日志有无 `S3 SECRET created`（无则 SECRET 未建，升级重启）；再测端点连通性（MinIO 控制台 :9001 可打开即端点正常） |

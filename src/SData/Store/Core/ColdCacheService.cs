@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Threading.Channels;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -11,7 +12,7 @@ namespace SData.Store.Core;
 /// 查询路径零阻塞——TryGetLocalPath 只查内存 LRU + 一次文件存在性检查；
 /// 未命中的 S3 对象由查询侧 fire-and-forget Warm 入队，后台单线程串行下载（临时文件 → 原子落位）；
 /// 每 10 分钟巡检一次容量，超 MaxBytes 按最久未访问淘汰；归档对象在归档时已做行数校验，缓存层信任对象内容.
-/// 目录布局：{ContentRoot}/data/cache/cold/by-key/{完整对象键的 SHA-256}.parquet.
+/// 本地用 by-key 目录，S3 用 by-endpoint 目录，缓存名为来源和完整对象键的 SHA-256.
 /// </summary>
 public sealed class ColdCacheService : BackgroundService
 {
@@ -21,22 +22,26 @@ public sealed class ColdCacheService : BackgroundService
     private const string TempSuffix = ".tmp";
 
     private static readonly string CacheDirectory = Path.Combine("data", "cache", "cold", "by-key");
+    private static readonly string EndpointCacheDirectory = Path.Combine("data", "cache", "cold", "by-endpoint");
 
     private readonly ISystemSettingsProvider _settings;
     private readonly ITuningState _tuning;
     private readonly IObjectStore _objectStore;
     private readonly ILogger<ColdCacheService> _logger;
-    private readonly Channel<string> _queue = Channel.CreateBounded<string>(new BoundedChannelOptions(QueueCapacity)
+    private readonly Channel<CacheIdentity> _queue = Channel.CreateBounded<CacheIdentity>(new BoundedChannelOptions(QueueCapacity)
     {
         SingleReader = true,
         SingleWriter = false,
-        FullMode = BoundedChannelFullMode.DropWrite,
+        FullMode = BoundedChannelFullMode.Wait,
     });
+    private readonly ConcurrentDictionary<CacheIdentity, byte> _pendingWarms = new();
     private readonly object _lock = new();
-    private readonly Dictionary<string, CacheEntry> _entries = new(StringComparer.Ordinal);
+    private readonly Dictionary<CacheIdentity, CacheEntry> _entries = new();
     private long _totalBytes;
 
     private sealed record CacheEntry(string Path, long Size, DateTime LastAccess);
+
+    private readonly record struct CacheIdentity(string ObjectKey, string Source);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ColdCacheService"/> class.
@@ -60,27 +65,32 @@ public sealed class ColdCacheService : BackgroundService
     /// <returns>本地缓存路径或 null.</returns>
     public string? TryGetLocalPath(string objectKey)
     {
-        if (!_settings.GetRuntime().ColdCache.Enabled)
+        if (!_settings.GetRuntime().ColdCache.Enabled || GetCacheIdentity(objectKey) is not { } identity)
         {
             return null;
         }
 
+        return TryGetLocalPath(identity);
+    }
+
+    private string? TryGetLocalPath(CacheIdentity identity)
+    {
         lock (_lock)
         {
-            if (_entries.TryGetValue(objectKey, out var entry))
+            if (_entries.TryGetValue(identity, out var entry))
             {
                 if (File.Exists(entry.Path))
                 {
-                    _entries[objectKey] = entry with { LastAccess = DateTime.UtcNow };
+                    _entries[identity] = entry with { LastAccess = DateTime.UtcNow };
                     return entry.Path;
                 }
 
-                _entries.Remove(objectKey);
+                _entries.Remove(identity);
                 _totalBytes -= entry.Size;
             }
 
             // 进程重启后按磁盘文件重建 LRU；检查与登记在同一锁内，避免重复计量。
-            var cachePath = GetCachePath(objectKey);
+            var cachePath = GetCachePath(identity);
             var file = new FileInfo(cachePath);
             if (!file.Exists || file.Length <= 0)
             {
@@ -88,7 +98,7 @@ public sealed class ColdCacheService : BackgroundService
             }
 
             var size = file.Length;
-            _entries.Add(objectKey, new CacheEntry(cachePath, size, DateTime.UtcNow));
+            _entries.Add(identity, new CacheEntry(cachePath, size, DateTime.UtcNow));
             _totalBytes += size;
             return cachePath;
         }
@@ -100,12 +110,24 @@ public sealed class ColdCacheService : BackgroundService
     /// <param name="objectKey">归档对象键.</param>
     public void Warm(string objectKey)
     {
-        if (!_settings.GetRuntime().ColdCache.Enabled || TryGetLocalPath(objectKey) != null)
+        if (!_settings.GetRuntime().ColdCache.Enabled || GetCacheIdentity(objectKey) is not { } identity || !_pendingWarms.TryAdd(identity, 0))
         {
             return;
         }
 
-        _queue.Writer.TryWrite(objectKey);
+        var queued = false;
+        try
+        {
+            // 满队列立即返回，查询仍可直接读取对象存储。
+            queued = TryGetLocalPath(identity) == null && _queue.Writer.TryWrite(identity);
+        }
+        finally
+        {
+            if (!queued)
+            {
+                _pendingWarms.TryRemove(identity, out _);
+            }
+        }
     }
 
     /// <summary>
@@ -114,10 +136,15 @@ public sealed class ColdCacheService : BackgroundService
     /// <param name="objectKey">归档对象键.</param>
     public void Invalidate(string objectKey)
     {
-        var cachePath = GetCachePath(objectKey);
+        if (GetCacheIdentity(objectKey) is not { } identity)
+        {
+            return;
+        }
+
+        var cachePath = GetCachePath(identity);
         lock (_lock)
         {
-            if (_entries.Remove(objectKey, out var entry))
+            if (_entries.Remove(identity, out var entry))
             {
                 _totalBytes -= entry.Size;
             }
@@ -136,9 +163,16 @@ public sealed class ColdCacheService : BackgroundService
             try
             {
                 await _queue.Reader.WaitToReadAsync(stoppingToken);
-                while (_queue.Reader.TryRead(out var objectKey))
+                while (_queue.Reader.TryRead(out var identity))
                 {
-                    await DownloadAsync(objectKey, stoppingToken);
+                    try
+                    {
+                        await DownloadAsync(identity, stoppingToken);
+                    }
+                    finally
+                    {
+                        _pendingWarms.TryRemove(identity, out _);
+                    }
                 }
 
                 // 每批下载后检查容量（低于上限时为廉价判断；空闲期容量只增于下载/TryGet 重建两处，均已触发检查）
@@ -165,37 +199,47 @@ public sealed class ColdCacheService : BackgroundService
         _logger.LogInformation("Cold cache service stopped");
     }
 
-    private async Task DownloadAsync(string objectKey, CancellationToken cancellationToken)
+    private async Task DownloadAsync(CacheIdentity identity, CancellationToken cancellationToken)
     {
-        if (TryGetLocalPath(objectKey) != null)
+        if (!_settings.GetRuntime().ColdCache.Enabled || TryGetLocalPath(identity) != null)
         {
             return;
         }
 
-        var cachePath = GetCachePath(objectKey);
+        var cachePath = GetCachePath(identity);
         var tempPath = cachePath + TempSuffix;
         try
         {
-            await _objectStore.DownloadAsync(objectKey, tempPath, cancellationToken);
+            if (!await _objectStore.DownloadForCacheAsync(identity.ObjectKey, identity.Source, tempPath, cancellationToken))
+            {
+                return;
+            }
+
+            if (!_settings.GetRuntime().ColdCache.Enabled)
+            {
+                TryDeleteFile(tempPath);
+                return;
+            }
+
             Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
             var size = new FileInfo(tempPath).Length;
             lock (_lock)
             {
                 File.Move(tempPath, cachePath, overwrite: true);
-                if (_entries.TryGetValue(objectKey, out var existing))
+                if (_entries.TryGetValue(identity, out var existing))
                 {
                     _totalBytes -= existing.Size;
                 }
 
-                _entries[objectKey] = new CacheEntry(cachePath, size, DateTime.UtcNow);
+                _entries[identity] = new CacheEntry(cachePath, size, DateTime.UtcNow);
                 _totalBytes += size;
             }
 
-            _logger.LogInformation("Cold cache warmed {ObjectKey} → {CachePath} ({Size} bytes)", objectKey, cachePath, size);
+            _logger.LogInformation("Cold cache warmed {ObjectKey} → {CachePath} ({Size} bytes)", identity.ObjectKey, cachePath, size);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            _logger.LogWarning(exception, "Cold cache warm failed (query keeps using direct read): {ObjectKey}", objectKey);
+            _logger.LogWarning(exception, "Cold cache warm failed (query keeps using direct read): {ObjectKey}", identity.ObjectKey);
             TryDeleteFile(tempPath);
         }
     }
@@ -241,14 +285,28 @@ public sealed class ColdCacheService : BackgroundService
         }
     }
 
-    internal static string GetCachePath(string objectKey)
+    private CacheIdentity? GetCacheIdentity(string objectKey) => _objectStore.GetCacheSource(objectKey) is { } source
+        ? new CacheIdentity(objectKey, source) : null;
+
+    internal static string GetCachePath(string objectKey) => GetCachePath(new CacheIdentity(objectKey, string.Empty));
+
+    private static string GetCachePath(CacheIdentity identity)
     {
-        // 旧目录无法区分桶与前缀，完整对象键落到独立命名空间后再重新预热。
-        var byteCount = System.Text.Encoding.UTF8.GetByteCount(objectKey);
+        var encoding = System.Text.Encoding.UTF8;
+        var sourceBytes = encoding.GetByteCount(identity.Source);
+        var keyOffset = sourceBytes == 0 ? 0 : sizeof(int) + sourceBytes;
+        var byteCount = keyOffset + encoding.GetByteCount(identity.ObjectKey);
         Span<byte> encodedKey = byteCount <= 512 ? stackalloc byte[byteCount] : new byte[byteCount];
-        System.Text.Encoding.UTF8.GetBytes(objectKey, encodedKey);
+        if (sourceBytes != 0)
+        {
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(encodedKey, sourceBytes);
+            encoding.GetBytes(identity.Source, encodedKey[sizeof(int)..]);
+        }
+
+        encoding.GetBytes(identity.ObjectKey, encodedKey[keyOffset..]);
         Span<byte> digest = stackalloc byte[System.Security.Cryptography.SHA256.HashSizeInBytes];
         System.Security.Cryptography.SHA256.HashData(encodedKey, digest);
-        return Path.Combine(AppConst.ContentRoot, CacheDirectory, Convert.ToHexStringLower(digest) + ".parquet");
+        var directory = sourceBytes == 0 ? CacheDirectory : EndpointCacheDirectory;
+        return Path.Combine(AppConst.ContentRoot, directory, Convert.ToHexStringLower(digest) + ".parquet");
     }
 }

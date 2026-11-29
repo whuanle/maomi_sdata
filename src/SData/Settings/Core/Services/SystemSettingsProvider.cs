@@ -28,6 +28,7 @@ public class SystemSettingsProvider : ISystemSettingsProvider
     private readonly IIdProvider _idProvider;
     private readonly ILogger _logger;
     private readonly ConcurrentDictionary<string, string> _overrides = new(StringComparer.Ordinal);
+    private volatile S3CacheEndpointOverride? _s3CacheEndpointOverride;
     private readonly SemaphoreSlim _loadLock = new(1, 1);
     private volatile bool _loaded;
 
@@ -74,6 +75,28 @@ public class SystemSettingsProvider : ISystemSettingsProvider
 
     /// <inheritdoc/>
     public RetentionPlanOptions GetRetention() => Get(SettingKeys.Retention, _systemOptions.Retention);
+
+    /// <inheritdoc/>
+    public string? GetS3CacheEndpoint()
+    {
+        EnsureLoaded();
+        if (!_overrides.TryGetValue(SettingKeys.S3, out var json))
+        {
+            return _systemOptions.S3.GetConfiguredEndpoint();
+        }
+
+        var current = _s3CacheEndpointOverride;
+        if (current is null || !ReferenceEquals(current.Json, json))
+        {
+            var options = DeserializeOverride<S3Options>(SettingKeys.S3, json);
+            current = new S3CacheEndpointOverride(json, options is null, options?.GetConfiguredEndpoint());
+            _s3CacheEndpointOverride = current;
+        }
+
+        return current.UseFileOptions ? _systemOptions.S3.GetConfiguredEndpoint() : current.Endpoint;
+    }
+
+    private sealed record S3CacheEndpointOverride(string Json, bool UseFileOptions, string? Endpoint);
 
     /// <inheritdoc/>
     public CompressionOptions GetCompression()
@@ -322,14 +345,19 @@ public class SystemSettingsProvider : ISystemSettingsProvider
             return fallback;
         }
 
+        return DeserializeOverride<T>(key, json) ?? fallback;
+    }
+
+    private T? DeserializeOverride<T>(string key, string json) where T : class
+    {
         try
         {
-            return JsonSerializer.Deserialize<T>(json, JsonOptions) ?? fallback;
+            return JsonSerializer.Deserialize<T>(json, JsonOptions);
         }
         catch (JsonException exception)
         {
             _logger.LogWarning(exception, "设置 {Key} 反序列化失败，回退文件配置", key);
-            return fallback;
+            return null;
         }
     }
 

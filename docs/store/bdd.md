@@ -346,6 +346,13 @@ Feature: 冷存档与三段保留（T512，契约 C4/C5）
     When 查询、预热并重启缓存服务，或单独失效其中一个对象
     Then 各对象只读取自身内容，单键失效只影响自身，旧路径不会被选为命中
 
+  @STORE-COLD14 @auto:xunit
+  Scenario: 保存其他 S3 端点后，同一对象键的缓存与预热隔离
+    Given 两个 S3 端点有相同对象键但内容不同，旧端点已有磁盘缓存或在途预热
+    When 保存新端点并查找、预热该键，或重新打开磁盘缓存
+    Then 只使用新端点的缓存和下载，在途旧下载只写入原端点路径
+    And 尚未开始的旧预热跳过，切回原端点时可再次读取原端点的缓存
+
   @STORE-COLD2 @auto:xunit
   Scenario: 冷缓存命中与 LRU 淘汰
     Given 本地冷存对象 A/B 与 ColdCacheService（容量后压到 B 大小）
