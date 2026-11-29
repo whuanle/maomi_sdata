@@ -59,18 +59,10 @@ public class IngestWriterService : BackgroundService
                 // 批量参数每轮读取，AdaptiveTuningService 调整后下一批即生效
                 var batchSize = _tuning.BatchSize;
                 // 高吞吐时立即批量落库；低流量时短暂聚合更多条目，提升批量大小
-                if (_buffer.Reader.Count < batchSize / 2 && !_buffer.HasPersistWaiters)
+                var minimumCount = batchSize / 2;
+                if (!_buffer.HasPersistWaiters && _buffer.Reader.Count < minimumCount)
                 {
-                    // 低水位凑批改为有界等待：凑够半批立即出发，等满 FlushIntervalMs 兜底。
-                    // 固定睡满间隔会让高吞吐下批次欠满、循环空转（压测实测损失 ~10% 排水占空比）；
-                    // 5ms 轮询粒度对低流量延迟无感（每批最多多等一个轮询步长）。
-                    var waitedMs = 0;
-                    while (_buffer.Reader.Count < batchSize / 2 && waitedMs < _tuning.FlushIntervalMs)
-                    {
-                        var step = Math.Min(5, _tuning.FlushIntervalMs - waitedMs);
-                        await Task.Delay(step, stoppingToken);
-                        waitedMs += step;
-                    }
+                    await _buffer.WaitForBatchAsync(minimumCount, _tuning.FlushIntervalMs, stoppingToken);
                 }
 
                 batch.Clear();
@@ -85,7 +77,7 @@ public class IngestWriterService : BackgroundService
                     batch.Add(item);
                 }
 
-                // 已读出条目即刻释放条数闸门（内存占用仍由字节预算在 MarkProcessed 时释放）
+                // 已读出条目即刻释放条数闸门，字节预留留到提交成功。
                 _buffer.ReleaseSlots(counted);
 
                 if (batch.Count > 0)
