@@ -179,12 +179,13 @@ public class IngestWriterService : BackgroundService
             using var writeLease = await _connectionManager.LockWriteAsync(cancellationToken);
             using var connection = _connectionManager.CloneConnection();
             using var transaction = connection.BeginTransaction();
+            var resourceBatches = new List<ResourceInterner.Batch>();
             var appendStarted = Stopwatch.GetTimestamp();
             try
             {
                 foreach (var group in groups)
                 {
-                    await AppendAsync(connection, group.Key.Kind, group.Key.Table, group.Value, cancellationToken);
+                    await AppendAsync(connection, group.Key.Kind, group.Key.Table, group.Value, resourceBatches, cancellationToken);
                 }
             }
             finally
@@ -201,6 +202,11 @@ public class IngestWriterService : BackgroundService
             {
                 _connectionManager.RecordIngestCommit(commitStarted);
             }
+            foreach (var resourceBatch in resourceBatches)
+            {
+                resourceBatch.Commit();
+            }
+
             foreach (var group in groups)
             {
                 _buffer.MarkProcessed(group.Key.Kind, group.Value);
@@ -220,28 +226,30 @@ public class IngestWriterService : BackgroundService
 
     private static readonly string[] NarrowLogColumns = DuckDbConnectionManager.NarrowLogColumns;
 
-    private async Task AppendAsync(DuckDBConnection connection, IngestKind kind, string table, List<object> records, CancellationToken cancellationToken)
+    private async Task AppendAsync(DuckDBConnection connection, IngestKind kind, string table, List<object> records, List<ResourceInterner.Batch> resourceBatches, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var day = TimeTables.ParseDay(table)!.Value;
-        var isViewDay = _connectionManager.IsViewDay(table);
+        var isViewDay = _connectionManager.TryGetViewGeneration(table, out var generation);
 
         // 视图门面天：数据写伴生窄表；resource 先 intern 去重，字典新条目先落数字典表（同一事务内先 res 后 data，引用完整）
         string? dataTable = table;
         string? resTable = null;
         long?[]? resourceIds = null;
-        List<(long Id, string Json)>? resEntries = null;
+        ResourceInterner.Batch? resourceBatch = null;
         switch (kind)
         {
             case IngestKind.Log when isViewDay:
                 dataTable = TimeTables.DataTableName(TimeTables.LogsPrefix, day);
                 resTable = TimeTables.ResTableName(TimeTables.LogsPrefix, day);
-                (resourceIds, resEntries) = InternResources<LogRecord>(day, records, static record => record.ResourceJson);
+                resourceBatch = _interner.BeginBatch(generation, resTable);
+                resourceIds = InternResources<LogRecord>(resourceBatch, records, static record => record.ResourceJson);
                 break;
             case IngestKind.Trace when isViewDay:
                 dataTable = TimeTables.DataTableName(TimeTables.TracesPrefix, day);
                 resTable = TimeTables.ResTableName(TimeTables.TracesPrefix, day);
-                (resourceIds, resEntries) = InternResources<SpanRecord>(day, records, static record => record.ResourceJson);
+                resourceBatch = _interner.BeginBatch(generation, resTable);
+                resourceIds = InternResources<SpanRecord>(resourceBatch, records, static record => record.ResourceJson);
                 break;
         }
 
@@ -250,20 +258,19 @@ public class IngestWriterService : BackgroundService
             : Array.Empty<string>();
         var logLayout = IsCanonicalLogColumns(logColumns);
 
-        if (resEntries is { Count: > 0 })
+        if (resourceBatch is { Entries.Count: > 0 })
         {
-            using (var resAppender = connection.CreateAppender(resTable!))
+            resourceBatches.Add(resourceBatch);
+            using var resAppender = connection.CreateAppender(resTable!);
+            foreach (var (json, id) in resourceBatch.Entries)
             {
-                foreach (var (id, json) in resEntries)
-                {
-                    var resRow = resAppender.CreateRow();
-                    resRow.AppendValue(id);
-                    resRow.AppendValue(json);
-                    resRow.EndRow();
-                }
-
-                resAppender.Close();
+                var resRow = resAppender.CreateRow();
+                resRow.AppendValue(id);
+                resRow.AppendValue(json);
+                resRow.EndRow();
             }
+
+            resAppender.Close();
         }
 
         using var appender = connection.CreateAppender(dataTable!);
@@ -412,30 +419,16 @@ public class IngestWriterService : BackgroundService
         return true;
     }
 
-    /// <summary>
-    /// 批量 intern resource 原文（视图门面天）；返回每条记录的 resource_id 与需落字典表的新条目.
-    /// </summary>
-    /// <typeparam name="T">记录类型（LogRecord/SpanRecord）.</typeparam>
-    /// <param name="day">数据天.</param>
-    /// <param name="records">记录列表.</param>
-    /// <param name="resourceSelector">resource 原文选择器.</param>
-    /// <returns>(每条 resource_id, 新字典条目).</returns>
-    private (long?[] Ids, List<(long Id, string Json)> Entries) InternResources<T>(DateTimeOffset day, List<object> records, Func<T, string?> resourceSelector)
+    private static long?[] InternResources<T>(ResourceInterner.Batch batch, List<object> records, Func<T, string?> resourceSelector)
         where T : class
     {
         var ids = new long?[records.Count];
-        var entries = new List<(long Id, string Json)>();
         for (var i = 0; i < records.Count; i++)
         {
-            var result = _interner.Intern(day, resourceSelector((T)records[i]));
-            ids[i] = result.Id;
-            if (result.IsNew)
-            {
-                entries.Add((result.Id!.Value, result.Json!));
-            }
+            ids[i] = batch.Intern(resourceSelector((T)records[i]));
         }
 
-        return (ids, entries);
+        return ids;
     }
 
     /// <summary>resource_id 可空 BIGINT 追加（null 对应旧宽表的 NULL resource）.</summary>

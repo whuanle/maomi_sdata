@@ -19,6 +19,7 @@
 | @STORE-AGENT1 | `StoreIntegrationTests.AgentAnalysis_QueriesColdFamiliesAcrossUtcMidnight`、`AgentAnalysis_RealHttpMcpCallsUseDuckDbAndRejectUnsafeRequests` | 2026-11-20：六类本地冷热/跨日和真实HTTP MCP通过；Store最终256/256；真实S3仍待验收，详见[Agents验证](../agents/tdd.md) |
 | @STORE-S30 | `AnalyticsSearchSqlTests.AlertCount_*`、`DuckDbCancellationTests`；[告警验证](../alerts/tdd.md) | 通过（2026-11-19）；仅本机热数据样本，不代表生产零影响 |
 | @STORE-RES1–3 | `StorageMetricsTests`（真实临时库、磁盘匹配、S3 分页/失败/超时/配置切换） | 2026-11-18 资源专项 7/7 通过；Store 全量 138/139，指标聚合预期 12/实际 11.25 的失败保留 |
+| @STORE-RES4/RES5 | `ResourceDictionaryTests` | 2026-11-29：实际 DuckDB 定向 3/3 通过，覆盖跨日志与链路、跨日、冻结重建和写入失败重试 |
 | @STORE-S1 | `tests/SData.Store.Tests/StoreIntegrationTests.Log_WriteThenQuery_RoundTrip` | 通过（2026-11-15） |
 | @STORE-S2 | `StoreIntegrationTests.Trace_WriteThenGetTrace_RoundTrip` | 通过（2026-11-15） |
 | @STORE-S3 | `StoreIntegrationTests.Metric_WriteThenAggregate_RoundTrip` | 通过（2026-11-15） |
