@@ -179,6 +179,14 @@ Feature: 指标查询
     And 指定 __name__ 时优先使用有效字符串标签，其次使用样本源指标名
     And 同一字符串的不同 JSON 转义方式归为同一组
 
+  @METRICS-PROM26 @auto:xunit
+  Scenario: PromQL 标签匹配仅比较实际字符串
+    Given 冷热数据含数字、布尔、对象、数组、无效 JSON 及同文本字符串标签
+    When 即时、范围或 rate 查询使用相等、不等或正则匹配器
+    Then 非字符串和不可读标签作为缺失值匹配，合法字符串按原文本匹配
+    And 同一标签上的多个条件分别生效，缺失的 __name__ 回落到源指标名
+    And 等价 JSON 转义对字面量匹配无影响
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列

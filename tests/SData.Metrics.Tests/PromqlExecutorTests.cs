@@ -157,6 +157,100 @@ public class PromqlExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task LabelMatchers_ReusesSourceNameAcrossMatchersOnTheSameLabel()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(1);
+        Insert("historical_matcher", from, 1d, """{"host":"a"}""");
+        Insert("historical_matcher", from, 2d, """{"host":"b","__name__":17}""");
+        Insert("historical_matcher", from, 3d, """{"host":"c","__name__":"stored"}""");
+        var fallback = await _executor.ExecuteAsync(
+            """historical_matcher{__name__="historical_matcher",__name__=~"historical_.*"}""", from, to, null);
+        var stored = await _executor.ExecuteAsync("""historical_matcher{__name__="stored"}""", from, to, null);
+
+        Assert.Equal([1d, 2d], fallback.Result.Select(series => series.Value!.Value.Value).Order());
+        Assert.All(fallback.Result, series => Assert.Equal("historical_matcher", series.Metric["__name__"]));
+        Assert.Equal((to.AddMilliseconds(-1), 3d), Assert.Single(stored.Result).Value);
+    }
+
+    [Theory]
+    [InlineData("""role="17" """, 7)]
+    [InlineData("""role!="17" """, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14)]
+    [InlineData("""role=~"1[7]" """, 7)]
+    [InlineData("""role=~"1[7]",role="17" """, 7)]
+    [InlineData("""role!~"1[7]",role="true" """, 8)]
+    [InlineData("""role=~"17|true" """, 7, 8)]
+    [InlineData("""role!~"17|true" """, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14)]
+    [InlineData("""role!~".+" """, 1, 2, 3, 4, 5, 6, 11, 12, 13, 14)]
+    [InlineData("""role="" """, 1, 2, 3, 4, 5, 6, 11, 12, 13, 14)]
+    [InlineData("""role=~".+",role!="17" """, 8, 9, 10)]
+    public async Task LabelMatchers_CompareOnlyStringLabels(string matchers, params int[] expected)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        string[] labels =
+        [
+            """{"role":17}""", """{"role":true}""", """{"role":{"site":"a"}}""", """{"role":[1]}""",
+            """{"role":null}""", "{}", """{"role":"17"}""", """{"role":"true"}""",
+            """{"role":"{\"site\":\"a\"}"}""", """{"role":"[1]"}""", """{"role":""}""",
+            "{historical", """[1]""", "\"unstructured\"",
+        ];
+        for (var i = 0; i < labels.Length; i++)
+        {
+            Insert("historical_matcher", from, i + 1, labels[i]);
+        }
+
+        var result = await _executor.ExecuteAsync($"historical_matcher{{{matchers}}}", from, from.AddSeconds(1), null);
+
+        Assert.Equal(expected.Select(value => (double)value), result.Result.Select(series => series.Value!.Value.Value).Order());
+    }
+
+    [Fact]
+    public async Task LabelMatchers_ExactComparisonAcceptsEquivalentJsonEscapes()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(1);
+        Insert("historical_matcher", from, 1d, """{"host":"a","role":"\u0065dge\/api"}""");
+        Insert("historical_matcher", from, 2d, """{"host":"b","role":"edge/api"}""");
+        Insert("historical_matcher", from, 3d, """{"host":"c","role":[]}""");
+
+        var equal = await _executor.ExecuteAsync(
+            """historical_matcher{role="edge/api",host!="d"}""", from, to, null);
+        var different = await _executor.ExecuteAsync(
+            """historical_matcher{role!="edge/api"}""", from, to, null);
+
+        Assert.Equal([1d, 2d], equal.Result.Select(series => series.Value!.Value.Value).Order());
+        Assert.Equal((to.AddMilliseconds(-1), 3d), Assert.Single(different.Result).Value);
+    }
+
+    [Fact]
+    public async Task RateRange_MatchersRejectNonStringLabelsInColdAndHotSamples()
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var from = midnight.AddSeconds(-1);
+        var to = midnight.AddMilliseconds(400);
+        Insert("historical_matcher", midnight.AddMilliseconds(100), 7d, """{"host":"17","role":"core"}""");
+        Insert("historical_matcher", midnight.AddMilliseconds(100), 50d, """{"host":17,"role":"core"}""");
+        Insert("historical_matcher", midnight.AddMilliseconds(200), 100d, """{"host":"prod","role":"skip"}""");
+        var parquet = Path.Combine(_tempDirectory, "historical-match.parquet");
+        var escapedPath = parquet.Replace("'", "''", StringComparison.Ordinal);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            COPY (SELECT 'historical_matcher' AS name, CAST($ts AS TIMESTAMP) AS ts, value, labels
+                  FROM (VALUES (1::DOUBLE, '{"host":"17","role":"core"}'), (20::DOUBLE, '{"host":17,"role":"core"}'))
+                    AS fixture(value, labels))
+            TO '{{escapedPath}}' (FORMAT PARQUET)
+            """, [new DuckDBParameter("ts", from.AddMilliseconds(500).UtcDateTime)]);
+        var executor = new PromqlExecutor(_connectionManager, new LocalOnlyResolver(_connectionManager, parquet),
+            SystemSettingsProvider.FileOnly(new SystemOptions()));
+
+        var result = await executor.ExecuteAsync(
+            """rate(historical_matcher{host=~"17|prod",role!="skip"}[3s])""", from, to, TimeSpan.FromSeconds(1));
+
+        var series = Assert.Single(result.Result);
+        Assert.Equal("17", series.Metric["host"]);
+        Assert.Equal([(midnight.AddMilliseconds(-1), 0d), (to.AddMilliseconds(-1), 2d)], series.Values);
+    }
+
+    [Fact]
     public async Task RangeLabelMatchers_ReturnEachNonMatchingValueInItsOwnSeries()
     {
         var now = DateTimeOffset.UtcNow;
