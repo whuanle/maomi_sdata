@@ -272,6 +272,12 @@ Feature: DuckDB 观测数据存储
     Then 数值/时间字段直接比较且参数绑定，JSON 字段经 TRY_CAST(… AS DOUBLE) 数值比较
     Then 字符串字段比较拒绝并抛 400（统一搜索页 HyperDX 式 field:>100 语法走此通道）
 
+  @STORE-DSL6 @auto:xunit
+  Scenario: 文本匹配按字面查找特殊字符
+    Given 日志正文含百分号、下划线、反斜杠或中文片段
+    When 用户按该片段检索
+    Then 仅返回实际包含该片段的日志
+
 Feature: 冷存档与三段保留（T512，契约 C4/C5）
 
   @STORE-ARCH7 @auto:xunit
