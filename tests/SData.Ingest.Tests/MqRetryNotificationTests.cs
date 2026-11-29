@@ -10,6 +10,7 @@ using SData.Infra.Configuration;
 using SData.Infra.Services;
 using SData.Ingest.Consumers;
 using SData.Settings;
+using SData.Settings.Services;
 using Xunit;
 
 namespace SData.Ingest.Tests;
@@ -791,6 +792,79 @@ public class MqRetryNotificationTests
             }
 
             return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task ReconcilePrunesStaleRuntimeWhileAnActiveTopicIsLocked()
+    {
+        const long activeId = 8_700_000_000_000_000_540;
+        const long staleId = activeId + 1;
+        const long disabledId = activeId + 2;
+        var options = new SystemOptions
+        {
+            Mq = [
+                new MqInstanceOptions
+                {
+                    Id = activeId, Enabled = true, BootstrapServers = "unused", Topics = [new() { Name = "logs" }],
+                },
+                new MqInstanceOptions { Id = disabledId },
+            ],
+        };
+        using var manager = new MqConsumerManagerService(SystemSettingsProvider.FileOnly(options),
+            new SData.Store.IngestBuffer(new SData.Store.TuningState()), new MqLogDecoder(new SData.Ingest.Services.OtlpProtoParserService()),
+            NullLogger<MqConsumerManagerService>.Instance);
+        var entries = (Dictionary<string, Func<MqInstanceOptions, CancellationToken, Task>>)typeof(MqConsumerManagerService)
+            .GetField("_consumerEntries", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(manager)!;
+        var consumerExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        entries["kafka"] = (_, _) => consumerExit.Task;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseTopic = new ManualResetEventSlim();
+        Task? update = null;
+        Task? reconcile = null;
+        try
+        {
+            await manager.ReconcileAsync();
+            var session = MqRuntime.Snapshot().Single(item => item.InstanceId == activeId).SessionId;
+            MqRuntime.Start(staleId, [("stale", "exact")]);
+            update = Task.Run(() => MqRuntime.Matched(activeId, "logs", "exact", HoldTopic()));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            reconcile = Task.Run(manager.ReconcileAsync);
+            await reconcile.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(update.IsCompleted);
+            releaseTopic.Set();
+            await update;
+
+            var snapshot = MqRuntime.Snapshot();
+            Assert.DoesNotContain(snapshot, item => item.InstanceId == staleId);
+            var active = Assert.Single(snapshot, item => item.InstanceId == activeId);
+            Assert.Equal(session, active.SessionId);
+            Assert.Equal(1, Assert.Single(active.Topics).MatchedTopics);
+            Assert.Equal("disabled", Assert.Single(snapshot, item => item.InstanceId == disabledId).State);
+
+            options.Mq.RemoveAt(0);
+            await manager.ReconcileAsync();
+            Assert.Equal(session, Assert.Single(MqRuntime.Snapshot(), item => item.InstanceId == activeId).SessionId);
+            consumerExit.SetResult();
+            await manager.ReconcileAsync();
+            Assert.DoesNotContain(MqRuntime.Snapshot(), item => item.InstanceId == activeId);
+        }
+        finally
+        {
+            releaseTopic.Set();
+            consumerExit.TrySetResult();
+            if (update != null) await update;
+            if (reconcile != null) await reconcile;
+            options.Mq.Clear();
+            await manager.ReconcileAsync();
+        }
+
+        IEnumerable<string> HoldTopic()
+        {
+            entered.SetResult();
+            releaseTopic.Wait();
+            yield return "logs";
         }
     }
 

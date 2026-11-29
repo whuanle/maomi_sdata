@@ -76,6 +76,17 @@ public static class MqRuntime
 
     public static void Remove(long id) => Items.TryRemove(id, out _);
 
+    internal static void RemoveExcept(IReadOnlySet<long> retainedIds)
+    {
+        foreach (var pair in Items)
+        {
+            if (!retainedIds.Contains(pair.Key))
+            {
+                Items.TryRemove(pair);
+            }
+        }
+    }
+
     public static IReadOnlyList<MqRuntimeItem> Snapshot() => Snapshot(DateTimeOffset.UtcNow);
 
     public static IReadOnlyList<MqRuntimeItem> Snapshot(DateTimeOffset now)

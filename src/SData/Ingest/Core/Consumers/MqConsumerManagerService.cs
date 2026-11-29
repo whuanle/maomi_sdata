@@ -128,12 +128,9 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             await ShutdownConsumerAsync(id, desired.ContainsKey(id) ? "配置变更或任务结束" : "实例已删除或停用");
         }
 
-        var configuredIds = configured.Select(x => x.Id).ToHashSet();
-        foreach (var item in MqRuntime.Snapshot())
-        {
-            if (!configuredIds.Contains(item.InstanceId) && !_running.ContainsKey(item.InstanceId))
-                MqRuntime.Remove(item.InstanceId);
-        }
+        var retainedIds = configured.Select(instance => instance.Id).ToHashSet();
+        retainedIds.UnionWith(_running.Keys);
+        MqRuntime.RemoveExcept(retainedIds);
 
         foreach (var instance in configured.Where(x => !desired.ContainsKey(x.Id) && !_running.ContainsKey(x.Id)))
             MqRuntime.SetState(instance.Id, instance.Enabled ? "error" : "disabled", instance.Enabled ? "消费配置不完整或解析规则无效" : null);
