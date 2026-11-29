@@ -135,8 +135,16 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         var (failure, channel, channelId) = delivery;
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-        var state = await db.MqNotificationStates.SingleOrDefaultAsync(x =>
-            x.InstanceId == instance.Id && x.Topic == failure.Topic && x.ChannelId == channelId, token);
+        var target = await db.MqNotificationStates
+            .Where(state => state.InstanceId == instance.Id && state.Topic == failure.Topic && state.ChannelId == channelId)
+            .DefaultIfEmpty()
+            .Select(state => new
+            {
+                State = state,
+                ChannelEnabled = db.NotificationChannels.Any(channel => channel.Id == channelId && channel.Enabled),
+            })
+            .SingleAsync(token);
+        var state = target.State;
         if (state == null)
         {
             if (await db.MqNotificationStates.CountAsync(token) >= 4096)
@@ -147,7 +155,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
             state = new MqNotificationStateEntity { Id = ids.GetLongId(), InstanceId = instance.Id, Topic = failure.Topic, ChannelId = channelId };
             db.MqNotificationStates.Add(state);
         }
-        if (!await db.NotificationChannels.AnyAsync(x => x.Id == channelId && x.Enabled, token))
+        if (!target.ChannelEnabled)
         {
             state.DeliveryStatus = "disabled";
             await db.SaveChangesAsync(token);

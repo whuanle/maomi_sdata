@@ -1,4 +1,6 @@
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using SData.Database;
@@ -209,6 +211,86 @@ public class MqRetryNotificationTests
         long[] ChannelsFor(string topic) => sender.Deliveries
             .Where(item => item.Message.Body.Contains($"主题：{topic}\n"))
             .Select(item => item.ChannelId).Order().ToArray();
+    }
+
+    [Theory]
+    [InlineData("enabled", true)]
+    [InlineData("disabled", true)]
+    [InlineData("missing", true)]
+    [InlineData("enabled", false)]
+    [InlineData("missing", false)]
+    public async Task ChannelAndCooldownUseOneReadBeforeAnyCapacityCheck(string channelStatus, bool hasCooldown)
+    {
+        const long id = 8_700_000_000_000_000_100;
+        var directory = Directory.CreateTempSubdirectory("sdata-notification-query-");
+        try
+        {
+            var sender = new Sender();
+            var reads = new ReadCounter();
+            var settings = new Settings(id);
+            await using var services = new ServiceCollection()
+                .AddDbContext<DatabaseContext>(builder => builder.UseSqlite("Data Source=" + Path.Combine(directory.FullName, "test.db"))
+                    .AddInterceptors(reads))
+                .AddSingleton<INotificationSender>(sender).BuildServiceProvider();
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                await db.Database.EnsureCreatedAsync();
+                if (channelStatus != "missing")
+                {
+                    db.NotificationChannels.Add(new NotificationChannelEntity
+                    {
+                        Id = 1, Enabled = channelStatus == "enabled", Name = "fixture", Type = "webhook", ProtectedConfig = "unused",
+                    });
+                }
+
+                if (hasCooldown)
+                {
+                    db.MqNotificationStates.Add(new MqNotificationStateEntity
+                    {
+                        Id = 2, InstanceId = id, Topic = "fixture", ChannelId = 1, SuppressedCount = 4,
+                        SuppressedUntil = DateTimeOffset.UtcNow.AddHours(1), DeliveryStatus = "sent",
+                    });
+                }
+
+                await db.SaveChangesAsync();
+            }
+
+            using var worker = new MqNotificationWorker(services.GetRequiredService<IServiceScopeFactory>(),
+                settings, new DefaultIdProvider(1), NullLogger<MqNotificationWorker>.Instance);
+            reads.Count = 0;
+            MqFailureEvents.Publish(new(id, "fixture", "parse", "bad", "fixture", DateTimeOffset.UtcNow, 3));
+            await worker.RunOnceAsync(default);
+            Assert.Equal(hasCooldown ? 1 : 2, reads.Count);
+            Assert.Equal(channelStatus == "enabled" && !hasCooldown ? 1 : 0, sender.Messages.Count);
+
+            await using var readScope = services.CreateAsyncScope();
+            var store = readScope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            var state = await store.MqNotificationStates.SingleAsync(item => item.Topic == "fixture" && item.ChannelId == 1);
+            Assert.Equal(channelStatus == "enabled" ? (hasCooldown ? "sent" : "failed") : "disabled", state.DeliveryStatus);
+            Assert.Equal(hasCooldown ? (channelStatus == "enabled" ? 7 : 4) : (channelStatus == "enabled" ? 2 : 0),
+                state.SuppressedCount);
+        }
+        finally
+        {
+            Directory.Delete(directory.FullName, recursive: true);
+        }
+    }
+
+    private sealed class ReadCounter : DbCommandInterceptor
+    {
+        public int Count { get; set; }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                Count++;
+            }
+
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
     }
 
     [Fact]

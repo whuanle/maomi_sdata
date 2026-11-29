@@ -334,6 +334,13 @@ Feature: 数据接入
     Then 入队样本保留采集时的状态、计数及历史诊断 JSON
     And 每个有待落库规则的实例只发布一次本次写入器故障
 
+  @INGEST-MQ-DELIVERY-STATE-READ @auto:xunit
+  Scenario: 一次读取渠道可用性和已有冷却窗口
+    Given 渠道启用、停用或已删除，可能已有消息的冷却记录
+    When 工作器处理该渠道的消费告警
+    Then 一次 SQLite 查询同时读取渠道状态和冷却记录
+    And 首次创建冷却记录时单独检查容量，禁用和已删除的渠道记录为 disabled
+
   @INGEST-MQ-DELIVERY-RETRY @auto:xunit
   Scenario: SQLite 异常仅影响相应告警渠道任务
     Given 两条消费告警分别配置多个渠道
