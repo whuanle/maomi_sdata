@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using SData.Infra.Configuration;
 
@@ -11,12 +12,54 @@ public static class MqTopicMatcher
     /// <summary>选择实际主题命中的唯一规则.</summary>
     public static MqTopicOptions? Match(IEnumerable<MqTopicOptions> rules, string name)
     {
-        return rules.Where(rule => rule.MatchMode == "exact"
-                ? string.Equals(rule.Name, name, StringComparison.Ordinal)
-                : rule.MatchMode == "prefix" && name.StartsWith(rule.Name, StringComparison.Ordinal))
-            .OrderByDescending(rule => rule.MatchMode == "exact")
-            .ThenByDescending(rule => rule.Name.Length)
-            .FirstOrDefault();
+        ArgumentNullException.ThrowIfNull(rules);
+        if (rules is List<MqTopicOptions> configuredRules)
+        {
+            return MatchConfiguredRules(configuredRules, name);
+        }
+
+        MqTopicOptions? longestPrefix = null;
+        foreach (var rule in rules)
+        {
+            if (CheckRule(rule, name, ref longestPrefix))
+            {
+                return rule;
+            }
+        }
+
+        return longestPrefix;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static MqTopicOptions? MatchConfiguredRules(List<MqTopicOptions> rules, string name)
+    {
+        MqTopicOptions? longestPrefix = null;
+        foreach (var rule in rules)
+        {
+            if (CheckRule(rule, name, ref longestPrefix))
+            {
+                return rule;
+            }
+        }
+
+        return longestPrefix;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool CheckRule(MqTopicOptions rule, string name, ref MqTopicOptions? longestPrefix)
+    {
+        if (rule.MatchMode == "exact")
+        {
+            return string.Equals(rule.Name, name, StringComparison.Ordinal);
+        }
+
+        if (rule.MatchMode == "prefix" && name.StartsWith(rule.Name, StringComparison.Ordinal)
+            && (longestPrefix == null || rule.Name.Length > longestPrefix.Name.Length))
+        {
+            longestPrefix = rule;
+        }
+
+        return false;
     }
 
     /// <summary>Kafka 的 librdkafka 订阅表达式（仅前缀使用正则）.</summary>

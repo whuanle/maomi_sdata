@@ -13,8 +13,8 @@ public static class MqConsumerSupport
     public static async Task ProcessMessageAsync(MqInstanceOptions instance, MqTopicOptions topic, byte[] payload, string source,
         IIngestBuffer buffer, IMqLogDecoder decoder, Microsoft.Extensions.Logging.ILogger logger, CancellationToken cancellationToken)
     {
-        Received(instance, topic, payload.Length);
         var rule = MqTopicMatcher.Match(instance.Topics, topic.Name) ?? topic;
+        MqRuntime.Received(instance.Id, rule.Name, rule.MatchMode, topic.Name, payload.Length);
         var token = Guid.NewGuid();
         try
         {
@@ -36,7 +36,7 @@ public static class MqConsumerSupport
                     || records.Any(record => MqLogDecoder.GetParseError(record) != null))
                 {
                     MqRuntime.Blocked(instance.Id, rule.Name, rule.MatchMode, token);
-                    Decoded(instance, topic, true, error);
+                    RecordDecode(instance, topic, rule, true, error);
                     Microsoft.Extensions.Logging.LoggerExtensions.LogWarning(logger,
                         "MQ 消息解析失败，保持未确认并退避重试（实例={Instance}，topic={Topic}，格式={Format}）",
                         instance.Name, topic.Name, topic.Format);
@@ -44,10 +44,10 @@ public static class MqConsumerSupport
                     continue;
                 }
 
-                Decoded(instance, topic, false);
+                RecordDecode(instance, topic, rule, false, null);
                 try
                 {
-                    await PersistAsync(instance, topic, records, buffer, cancellationToken);
+                    await PersistAsync(instance, topic, rule, records, buffer, cancellationToken);
                     return;
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
@@ -73,24 +73,28 @@ public static class MqConsumerSupport
     }
 
     /// <summary>附加受信任来源属性并等待日志持久化.</summary>
-    public static async Task PersistAsync(MqInstanceOptions instance, MqTopicOptions topic, List<LogRecord> records, IIngestBuffer buffer, CancellationToken cancellationToken)
+    public static Task PersistAsync(MqInstanceOptions instance, MqTopicOptions topic, List<LogRecord> records, IIngestBuffer buffer, CancellationToken cancellationToken)
+        => PersistAsync(instance, topic, null, records, buffer, cancellationToken);
+
+    private static async Task PersistAsync(MqInstanceOptions instance, MqTopicOptions topic, MqTopicOptions? rule,
+        List<LogRecord> records, IIngestBuffer buffer, CancellationToken cancellationToken)
     {
         if (records.Count == 0 || records.Any(record => MqLogDecoder.GetParseError(record) != null))
             throw new InvalidOperationException("消息未完整解析，禁止持久化后确认");
-        var rule = MqTopicMatcher.Match(instance.Topics, topic.Name);
+        rule ??= MqTopicMatcher.Match(instance.Topics, topic.Name) ?? topic;
         foreach (var record in records)
         {
             var attributes = string.IsNullOrEmpty(record.AttributesJson)
                 ? new System.Text.Json.Nodes.JsonObject()
                 : System.Text.Json.Nodes.JsonNode.Parse(record.AttributesJson) as System.Text.Json.Nodes.JsonObject ?? new();
             attributes["_mq_instance"] = instance.Name;
-            attributes["_mq_rule"] = rule?.Name ?? topic.Name;
+            attributes["_mq_rule"] = rule.Name;
             attributes["_mq_topic"] = topic.Name;
             record.AttributesJson = attributes.ToJsonString();
         }
 
-        var name = rule?.Name ?? topic.Name;
-        var mode = rule?.MatchMode ?? topic.MatchMode;
+        var name = rule.Name;
+        var mode = rule.MatchMode;
         var persistenceToken = MqRuntime.BeginPersistence(instance.Id, name, mode);
         try
         {
@@ -121,8 +125,10 @@ public static class MqConsumerSupport
     }
 
     public static string? Decoded(MqInstanceOptions instance, MqTopicOptions topic, bool failed, string? error = null)
+        => RecordDecode(instance, topic, MqTopicMatcher.Match(instance.Topics, topic.Name) ?? topic, failed, error);
+
+    private static string? RecordDecode(MqInstanceOptions instance, MqTopicOptions topic, MqTopicOptions rule, bool failed, string? error)
     {
-        var rule = MqTopicMatcher.Match(instance.Topics, topic.Name) ?? topic;
         MqRuntime.Decoded(instance.Id, rule.Name, rule.MatchMode, failed);
         if (failed)
         {
