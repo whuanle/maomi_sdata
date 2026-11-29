@@ -18,6 +18,40 @@ namespace SData.Ingest.Tests;
 public class MqRetryNotificationTests
 {
     [Fact]
+    public void FailureEventsDrainOldestKeysFirstWhileMergingAtCapacity()
+    {
+        const int capacity = 2048;
+        const long id = 8_700_000_000_000_000_520;
+        var now = DateTimeOffset.UtcNow;
+        MqFailureEvents.Drain(capacity);
+        try
+        {
+            for (var index = 0; index < capacity; index++)
+            {
+                Assert.True(MqFailureEvents.TryPublish(new(id, $"old:{index}", "parse", "initial", "fixture", now)));
+            }
+
+            var newcomer = new MqFailureEvent(id, "new", "parse", "new", "fixture", now);
+            Assert.False(MqFailureEvents.TryPublish(newcomer));
+            var latest = new MqFailureEvent(id, "old:1", "persist", "updated", "new detail", now.AddSeconds(1), 5);
+            Assert.True(MqFailureEvents.TryPublish(latest));
+            Assert.Empty(MqFailureEvents.Drain(0));
+            Assert.Equal("old:0", Assert.Single(MqFailureEvents.Drain(1)).Topic);
+
+            Assert.True(MqFailureEvents.TryPublish(newcomer));
+            Assert.Equal(latest with { Count = 6 }, Assert.Single(MqFailureEvents.Drain(1)));
+            var remaining = MqFailureEvents.Drain(capacity);
+            Assert.Equal(Enumerable.Range(2, capacity - 2).Select(index => $"old:{index}").Append("new"),
+                remaining.Select(item => item.Topic));
+            Assert.Empty(MqFailureEvents.Drain());
+        }
+        finally
+        {
+            MqFailureEvents.Drain(capacity);
+        }
+    }
+
+    [Fact]
     public void BackoffCapsAndRemainsAtFixedMaximum()
         => Assert.Equal(new[] { 5, 10, 20, 40, 60, 60, 60, 60 },
             Enumerable.Range(1, 8).Select(attempt => MqRetry.DelaySeconds(attempt)));

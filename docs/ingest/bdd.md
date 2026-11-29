@@ -341,6 +341,13 @@ Feature: 数据接入
     Then 处理成功后清除跟踪状态，异常后重建 SQLite 上下文
     And 后续渠道读取当前启用状态，已成功预留的结果可在后续批次写回
 
+  @INGEST-MQ-FAILURE-FIFO @auto:xunit
+  Scenario: 告警队列持续补入新主题时先处理积压
+    Given 告警合并队列已满，排在前面的主题收到新的失败
+    When 工作器取出一条告警且新主题补入空位
+    Then 原来等待的主题按首次入队次序处理
+    And 同主题累计失败次数并保留最近一次提交的故障详情
+
   @INGEST-MQ-DELIVERY-QUERY @auto:xunit
   Scenario: 两个 SQLite 模型分别执行渠道查询并恢复取消的任务
     Given 同一进程内有两种 SQLite 上下文模型

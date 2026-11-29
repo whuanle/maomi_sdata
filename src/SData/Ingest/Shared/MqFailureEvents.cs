@@ -5,7 +5,9 @@ public record MqFailureEvent(long InstanceId, string Topic, string Stage, string
 
 public static class MqFailureEvents
 {
+    private const int Capacity = 2048;
     private static readonly Dictionary<(long, string), MqFailureEvent> Pending = new();
+    private static readonly Queue<(long, string)> Order = new();
     private static readonly object Gate = new();
 
     public static void Publish(MqFailureEvent item) => TryPublish(item);
@@ -19,9 +21,10 @@ public static class MqFailureEvents
             {
                 Pending[key] = item with { Count = previous.Count + item.Count };
             }
-            else if (Pending.Count < 2048)
+            else if (Pending.Count < Capacity)
             {
-                Pending[key] = item;
+                Pending.Add(key, item);
+                Order.Enqueue(key);
             }
             else
             {
@@ -41,15 +44,12 @@ public static class MqFailureEvents
                 return [];
             }
 
-            var result = new List<MqFailureEvent>(Math.Min(maximum, Pending.Count));
-            foreach (var (key, item) in Pending)
+            var result = new MqFailureEvent[Math.Min(maximum, Pending.Count)];
+            for (var index = 0; index < result.Length; index++)
             {
-                result.Add(item);
-                Pending.Remove(key);
-                if (result.Count == maximum)
-                {
-                    break;
-                }
+                // Each queued key has one pending entry, maintained under the same lock.
+                Pending.Remove(Order.Dequeue(), out var item);
+                result[index] = item!;
             }
 
             return result;
