@@ -1,6 +1,7 @@
 using System.Text.Json;
 using SData.Ingest.Consumers;
 using SData.Store;
+using SData.Store.Core;
 using SData.Store.Models;
 using Xunit;
 
@@ -125,6 +126,92 @@ public class MqConsumptionSamplerTests
         {
             MqRuntime.Remove(id);
             MqRuntime.Remove(idleId);
+        }
+    }
+
+    [Fact]
+    public void WriterIncidentNotifiesEachInstanceWhenItBeginsWaiting()
+    {
+        const long first = 8_300_000_000_000_000_300;
+        const long later = first + 1;
+        var buffer = new IngestBuffer(new TuningState());
+        using var sampler = new MqConsumptionSampler(buffer);
+        MqRuntime.Start(first, [("logs", "exact"), ("logs", "prefix")]);
+        MqRuntime.Start(later, [("logs", "exact")]);
+        try
+        {
+            buffer.WriterFailed(new IOException("private details"));
+            sampler.SampleOnce();
+            Assert.Empty(DrainIncidents());
+
+            MqRuntime.BeginPersistence(first, "logs", "exact");
+            MqRuntime.BeginPersistence(first, "logs", "prefix");
+            sampler.SampleOnce();
+            var firstEvent = Assert.Single(DrainIncidents());
+            Assert.Equal((first, "storage_io", 1L), (firstEvent.InstanceId, firstEvent.Code, firstEvent.Count));
+            Assert.DoesNotContain("private", firstEvent.Reason);
+
+            MqRuntime.BeginPersistence(later, "logs", "exact");
+            sampler.SampleOnce();
+            Assert.Equal(later, Assert.Single(DrainIncidents()).InstanceId);
+
+            buffer.WriterFailed(new IOException("retry"));
+            sampler.SampleOnce();
+            Assert.Empty(DrainIncidents());
+
+            buffer.WriterFailed(new InvalidOperationException("different classification"));
+            sampler.SampleOnce();
+            Assert.Equal(new[] { first, later }, DrainIncidents().Select(item => item.InstanceId).Order().ToArray());
+
+            buffer.WriterRecovered();
+            // The next incident can begin before the sampler sees recovery.
+            buffer.WriterFailed(new InvalidOperationException("recurrence"));
+            sampler.SampleOnce();
+            Assert.Equal(new[] { first, later }, DrainIncidents().Select(item => item.InstanceId).Order().ToArray());
+
+            buffer.WriterRecovered();
+            sampler.SampleOnce();
+            Assert.Empty(DrainIncidents());
+        }
+        finally
+        {
+            MqRuntime.Remove(first);
+            MqRuntime.Remove(later);
+            DrainIncidents();
+        }
+
+        static MqFailureEvent[] DrainIncidents()
+            => MqFailureEvents.Drain(2048).Where(item => item.InstanceId is first or later).ToArray();
+    }
+
+    [Fact]
+    public void WriterIncidentRetriesPublicationAfterTheEventQueueFreesCapacity()
+    {
+        const long id = 8_300_000_000_000_000_400;
+        MqFailureEvents.Drain(2048);
+        for (var index = 0; index < 2048; index++)
+        {
+            MqFailureEvents.Publish(new(index, "occupied", "parse", "busy", "fixture", DateTimeOffset.UtcNow));
+        }
+
+        var buffer = new IngestBuffer(new TuningState());
+        using var sampler = new MqConsumptionSampler(buffer);
+        MqRuntime.Start(id, [("logs", "exact")]);
+        try
+        {
+            MqRuntime.BeginPersistence(id, "logs", "exact");
+            buffer.WriterFailed(new IOException("writer failure"));
+            sampler.SampleOnce();
+            Assert.DoesNotContain(MqFailureEvents.Drain(2048), item => item.InstanceId == id);
+
+            sampler.SampleOnce();
+            sampler.SampleOnce();
+            Assert.Equal(1, Assert.Single(MqFailureEvents.Drain(2048), item => item.InstanceId == id).Count);
+        }
+        finally
+        {
+            MqRuntime.Remove(id);
+            MqFailureEvents.Drain(2048);
         }
     }
 

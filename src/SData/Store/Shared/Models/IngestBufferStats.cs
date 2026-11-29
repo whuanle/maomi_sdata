@@ -1,7 +1,10 @@
 namespace SData.Store.Models;
 
 /// <summary>共享写入器最近失败，原因已分类，不含载荷或凭据.</summary>
-public record IngestWriterFailure(string Code, string Reason, DateTimeOffset At, DateTimeOffset? RecoveredAt);
+public record IngestWriterFailure(string Code, string Reason, DateTimeOffset At, DateTimeOffset? RecoveredAt)
+{
+    internal object Incident { get; } = new();
+}
 
 
 /// <summary>

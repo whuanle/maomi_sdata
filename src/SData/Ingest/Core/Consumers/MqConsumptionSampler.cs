@@ -11,13 +11,15 @@ public class MqConsumptionSampler(IIngestBuffer buffer) : BackgroundService
     private readonly Dictionary<(long Id, string Rule, string Mode), (MqConsumptionRecord Sample, long Round)> _pending = new();
     private readonly List<(long Id, string Rule, string Mode)> _completed = new();
     private readonly List<(MqConsumptionRecord Record, MqConsumptionDiagnostics Diagnostics)> _samples = new();
-    private DateTimeOffset? _reportedWriterFailure;
+    private readonly HashSet<long> _reportedInstances = new();
+    private object? _reportedIncident;
     private long _round;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _pending.Clear();
-        _reportedWriterFailure = null;
+        _reportedIncident = null;
+        _reportedInstances.Clear();
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
@@ -28,21 +30,7 @@ public class MqConsumptionSampler(IIngestBuffer buffer) : BackgroundService
     internal void SampleOnce()
     {
         MqRuntime.CaptureConsumption(DateTimeOffset.UtcNow, _samples);
-        var writerFailure = buffer.GetStats().WriterFailure;
-        if (writerFailure is { RecoveredAt: null } && _reportedWriterFailure != writerFailure.At)
-        {
-            long? reportedInstance = null;
-            foreach (var (sample, diagnostics) in _samples)
-            {
-                if (diagnostics.PendingPersistence > 0 && sample.InstanceId != reportedInstance)
-                {
-                    MqFailureEvents.Publish(new(sample.InstanceId, "", "persist", writerFailure.Code, writerFailure.Reason, writerFailure.At));
-                    reportedInstance = sample.InstanceId;
-                }
-            }
-
-            _reportedWriterFailure = writerFailure.At;
-        }
+        ReportWriterFailure(buffer.GetWriterFailure());
 
         var hasPending = _pending.Count > 0;
         var round = unchecked(++_round);
@@ -80,6 +68,37 @@ public class MqConsumptionSampler(IIngestBuffer buffer) : BackgroundService
             }
 
             _completed.Clear();
+        }
+    }
+
+    private void ReportWriterFailure(IngestWriterFailure? failure)
+    {
+        var incident = failure is { RecoveredAt: null } ? failure.Incident : null;
+        if (!ReferenceEquals(_reportedIncident, incident))
+        {
+            _reportedIncident = incident;
+            _reportedInstances.Clear();
+        }
+
+        if (failure is not { RecoveredAt: null })
+        {
+            return;
+        }
+
+        long? attemptedInstance = null;
+        foreach (var (sample, diagnostics) in _samples)
+        {
+            if (diagnostics.PendingPersistence == 0 || sample.InstanceId == attemptedInstance)
+            {
+                continue;
+            }
+
+            attemptedInstance = sample.InstanceId;
+            if (_reportedInstances.Add(sample.InstanceId)
+                && !MqFailureEvents.TryPublish(new(sample.InstanceId, "", "persist", failure.Code, failure.Reason, failure.At)))
+            {
+                _reportedInstances.Remove(sample.InstanceId);
+            }
         }
     }
 }

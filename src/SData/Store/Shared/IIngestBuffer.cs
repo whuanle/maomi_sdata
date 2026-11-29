@@ -98,6 +98,9 @@ public interface IIngestBuffer
     /// <returns>统计.</returns>
     IngestBufferStats GetStats();
 
+    /// <summary>获取共享写入器的安全故障快照.</summary>
+    IngestWriterFailure? GetWriterFailure() => GetStats().WriterFailure;
+
     private static (long Accepted, long Dropped, IReadOnlyList<T> Rejected) EnqueueBatch<T>(IReadOnlyList<T> records, Func<T, bool> enqueue)
     {
         long accepted = 0;

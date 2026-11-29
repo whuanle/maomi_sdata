@@ -107,7 +107,18 @@ public class IngestBuffer : IIngestBuffer
     public void WriterFailed(Exception exception)
     {
         var (code, reason) = ClassifyFailure(exception);
-        Volatile.Write(ref _writerFailure, new IngestWriterFailure(code, reason, DateTimeOffset.UtcNow, null));
+        IngestWriterFailure? previous;
+        IngestWriterFailure failure;
+        do
+        {
+            previous = GetWriterFailure();
+            var now = DateTimeOffset.UtcNow;
+            // A retry updates the latest failure details while keeping the incident identity.
+            failure = previous is { RecoveredAt: null } && previous.Code == code
+                ? previous with { At = now, Reason = reason }
+                : new IngestWriterFailure(code, reason, now, null);
+        }
+        while (!ReferenceEquals(Interlocked.CompareExchange(ref _writerFailure, failure, previous), previous));
     }
 
     private static (string Code, string Reason) ClassifyFailure(Exception exception)
@@ -693,11 +704,14 @@ public class IngestBuffer : IIngestBuffer
     }
 
     /// <inheritdoc/>
+    public IngestWriterFailure? GetWriterFailure() => Volatile.Read(ref _writerFailure);
+
+    /// <inheritdoc/>
     public IngestBufferStats GetStats()
     {
         var stats = new IngestBufferStats
         {
-            WriterFailure = Volatile.Read(ref _writerFailure),
+            WriterFailure = GetWriterFailure(),
             TotalBuffered = _channel.Reader.Count,
         };
         for (var i = 0; i < KindNames.Length; i++)
