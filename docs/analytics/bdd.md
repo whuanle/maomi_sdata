@@ -30,16 +30,15 @@ Feature: 只读分析查询
 
   @ANALYTICS-S227 @auto:xunit
   Scenario: 统一搜索直查结果短 TTL 缓存
-    Given 配置 AnalyticsQueryCacheTtlSeconds 大于 0 且查询窗口尾端可向前对齐到 TTL 时间桶
-    When 同一 SQL 与参数在同一 TTL 桶内重复轮询
-    Then 第二次直接回放缓存结果不再触碰数据库，最坏数据陈旧度等于 TTL，窗口无法向前对齐或行数超上限时直通
+    Given 查询指定了起止时间，结果不超过 1000 行
+    When 五秒内重复提交相同 SQL、时间范围、参数及行数上限
+    Then 直接复用结果，起止时间发生变化时按新的完整范围执行
 
   @ANALYTICS-S228 @auto:xunit
-  Scenario: 缓存关闭与告警计数直通
-    Given 配置 AnalyticsQueryCacheTtlSeconds 为 0 或调用方为告警计数
-    When 执行统一搜索或告警计数
-    Then 每次都真实执行不经过缓存，告警语义与缓存开关无关
-
+  Scenario: 告警计数直通
+    Given 调用方发起告警计数
+    When 重复提交同一统计条件
+    Then 每次均执行统计以使用当次数据
 
   @ANALYTICS-S220 @manual
   Scenario: 从完整搜索条件创建告警

@@ -4,6 +4,7 @@
 
 | 场景 | 验证物 | 结果（日期） |
 |---|---|---|
+| @STORE-CACHE1 | `CachedQueryDslExecutorTests` | 2026-11-29：定向 2/2 通过，覆盖固定范围复用、滚动范围隔离与列式响应 |
 | @STORE-PF01 写入与维护观测 | `RollupTests.Backfill_Idempotent_Window`、`RollupRetention_RemovesExpiredBucketsButKeepsBoundaryAndPermanent`、`ArchiveTests.Archive_Idempotent_LedgerAndDrop`、`Retention_ThreeSegments_DropsOnlyArchivedExpired`、`LegacyMode_DropsDirectly_WithoutLedger` | 2026-11-21：Store Rollup/归档/保留定向测试 14/14；验证写/查/源/表锁、摄取阶段、rollup/归档/保留耗时及行/工作量计数器；Monitor 输出测试另 22 通过、1 平台跳过 |
 | @STORE-PF07 源切换独占锁持有时间与锁外冷对象删除 | `RollupTests.SourceSwitchLease_RecordsHoldDuration`、`ArchiveTests.Retention_ExpiredObjectDelete_DoesNotHoldSourceLockAndRetries`、`MonitorControllerTests.Metrics_ReportsGcAndAvailableStorageSamples` | 2026-11-21：持锁期间可观测；阻塞对象删除时新查询无需等待，删除目标在台账候选中暂时隐藏；故障后对象与台账恢复可见，第二轮重试清理成功。归档/保留类 17/17；p99 性能分布仍待 PF02/PF03 对照 |
 | @STORE-PF05 独立维护门 | `DuckDbResourceTests.MaintenanceBudget_SerializesAndCancellationReleasesPermit`、`ArchiveTests`、`RollupTests`、`DuckDbResourceTests.MixedWorkload_RepeatedQueriesRollupAndCheckpointRemainUsable` | 2026-11-21：维护门并发上限 1、取消释放、维护等待直方图可观测；Rollup/归档/保留三类定向回归 40/40。128 MB 混合低内存对照及 PF02 A/B 压测待后续 |

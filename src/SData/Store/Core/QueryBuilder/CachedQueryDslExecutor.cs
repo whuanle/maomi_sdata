@@ -1,22 +1,17 @@
 using System.Text.Json;
 using Microsoft.Extensions.Caching.Memory;
-using SData.Infra.Configuration;
-using SData.Store.Models;
 using SData.Store.QueryDsl;
 
 namespace SData.Store;
 
 /// <summary>
-/// 查询结果短 TTL 缓存装饰器：把 range 尾端对齐到 TTL 时间桶后缓存，
-/// 仪表盘/看板的重复轮询在 TTL 内直接命中；最坏数据陈旧度 = TTL。
-/// TTL ≤ 0 时直通内层执行器（缓存关闭）。
+/// DSL 查询结果短 TTL 缓存装饰器，按数据域和包含原始时间窗口的查询模型复用结果.
 /// </summary>
 public class CachedQueryDslExecutor : IQueryDslExecutor
 {
     private const int CacheMaxRows = 1000;
 
-    /// <summary>结果缓存 TTL（秒；压测择优，仪表盘轮询在 TTL 内命中）.</summary>
-    private const int CacheTtlSeconds = 5;
+    private static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(5);
 
     /// <summary>结果缓存最大条目数.</summary>
     private const int CacheMaxEntries = 256;
@@ -41,38 +36,25 @@ public class CachedQueryDslExecutor : IQueryDslExecutor
     public async Task<SearchDslResponse> ExecuteAsync(QueryDslModel model, DataDomain domain, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(model);
-        var ttlSeconds = CacheTtlSeconds;
-        if (ttlSeconds <= 0 || model.Range == null)
+        cancellationToken.ThrowIfCancellationRequested();
+        if (model.Range == null || model.Range.From >= model.Range.To)
         {
             return await _inner.ExecuteAsync(model, domain, cancellationToken);
         }
 
-        var ttl = TimeSpan.FromSeconds(ttlSeconds);
-        var duration = model.Range.To - model.Range.From;
-        var now = DateTimeOffset.UtcNow;
-        var flooredTo = new DateTimeOffset(now.UtcDateTime.Ticks - (now.UtcDateTime.Ticks % ttl.Ticks), TimeSpan.Zero);
-        var normalizedFrom = flooredTo - duration;
-
-        // 归一化后的窗口必须仍在原窗口之内或等于（只允许把 to 往前对齐），否则退回直通
-        if (duration <= TimeSpan.Zero || normalizedFrom > model.Range.From)
-        {
-            return await _inner.ExecuteAsync(model, domain, cancellationToken);
-        }
-
-        var cachedModel = CloneWithRange(model, normalizedFrom, flooredTo);
-        var key = JsonSerializer.Serialize(new { domain, model = cachedModel }, JsonOpts);
+        var key = JsonSerializer.Serialize(new { domain, model }, JsonOpts);
         if (_cache.TryGetValue(key, out SearchDslResponse? cached) && cached != null)
         {
             return cached;
         }
 
-        var response = await _inner.ExecuteAsync(cachedModel, domain, cancellationToken);
+        var response = await _inner.ExecuteAsync(model, domain, cancellationToken);
         if (TotalRows(response) <= CacheMaxRows)
         {
             _cache.Set(key, response, new MemoryCacheEntryOptions
             {
                 Size = 1,
-                AbsoluteExpirationRelativeToNow = ttl,
+                AbsoluteExpirationRelativeToNow = CacheTtl,
             });
         }
 
@@ -80,21 +62,6 @@ public class CachedQueryDslExecutor : IQueryDslExecutor
     }
 
     private static long TotalRows(SearchDslResponse response) => response.Rows.Count + (response.RowsArrays?.Count ?? 0);
-
-    private static QueryDslModel CloneWithRange(QueryDslModel model, DateTimeOffset from, DateTimeOffset to)
-    {
-        return new QueryDslModel
-        {
-            Range = new QueryRange { From = from, To = to },
-            Filters = model.Filters,
-            GroupBy = model.GroupBy,
-            Aggregations = model.Aggregations,
-            Bucket = model.Bucket,
-            Sort = model.Sort,
-            Limit = model.Limit,
-            Columnar = model.Columnar,
-        };
-    }
 
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.General);
 }
