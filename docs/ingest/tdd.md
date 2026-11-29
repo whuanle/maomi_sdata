@@ -51,7 +51,7 @@
 | @INGEST-MQ9 | 解析预览器：`MqLogDecoderTests.Previewer_RegexSample_ReturnsRecordsOrError`（命中 Success / 未命中 _parse_error） | 通过（2026-11-17） |
 | @INGEST-MQ5 | `tool/MqProducer/verify.py`，真实 Kafka SASL | 精确/前缀消费及重启续传通过；broker 重启故障注入未执行（2026-11-18） |
 | @INGEST-MQ6 | `tool/MqProducer/verify.py`，真实 RabbitMQ/Pulsar | 精确/前缀消费及服务重启续传通过；broker 故障注入未执行（2026-11-18） |
-| @INGEST-MQ10 | `MqTopicMatcherTests` | 精确优先/最长前缀/正则转义通过（2026-11-18） |
+| @INGEST-MQ10 | `MqTopicMatcherTests` | 2026-11-30 基线和候选均通过，覆盖精确优先、最长前缀、同优先级按顺序、大小写及正则转义；154 用真实写入器和 DuckDB 回读精确、短前缀和最长前缀三路记录 |
 | @INGEST-MQ11 | `tests/SData.Store.Tests/MqPersistenceTests.cs` | 回执、并发满载、取消 3/3；Store 全量 128/128（2026-11-18） |
 | @INGEST-MQ12 | `tool/MqProducer/verify.py` | 三类精确来源均增长，新主题/队列前缀各 30/30（2026-11-18） |
 | @INGEST-MQ13 / @INGEST-MQ14 | `MqRuntimeTests`（未知 JSON、并发/窗口、回执失败与取消） | 通过（2026-11-19，Ingest 73/73）；真实 broker 故障注入未执行 |
