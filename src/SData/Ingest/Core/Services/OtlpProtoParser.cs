@@ -1,5 +1,3 @@
-using System.Buffers;
-using System.Text;
 using System.Text.Json;
 using Google.Protobuf;
 using Google.Protobuf.Collections;
@@ -30,7 +28,7 @@ public static class OtlpProtoParser
     public static List<LogRecord> ParseLogs(ExportLogsServiceRequest request)
     {
         var records = new List<LogRecord>();
-        using var jsonOutput = new JsonOutput();
+        using var jsonOutput = new OtlpJsonOutput();
         foreach (var resourceLogs in request.ResourceLogs)
         {
             var resourceJson = ResourceToJson(resourceLogs.Resource, jsonOutput);
@@ -73,7 +71,7 @@ public static class OtlpProtoParser
     public static List<SpanRecord> ParseTraces(ExportTraceServiceRequest request)
     {
         var records = new List<SpanRecord>();
-        using var jsonOutput = new JsonOutput();
+        using var jsonOutput = new OtlpJsonOutput();
         foreach (var resourceSpans in request.ResourceSpans)
         {
             var resourceJson = ResourceToJson(resourceSpans.Resource, jsonOutput);
@@ -123,7 +121,7 @@ public static class OtlpProtoParser
     public static List<MetricPointRecord> ParseMetrics(ExportMetricsServiceRequest request)
     {
         var records = new List<MetricPointRecord>();
-        using var jsonOutput = new JsonOutput();
+        using var jsonOutput = new OtlpJsonOutput();
         foreach (var resourceMetrics in request.ResourceMetrics)
         {
             var resourceJson = ResourceToJson(resourceMetrics.Resource, jsonOutput);
@@ -164,7 +162,7 @@ public static class OtlpProtoParser
         string metricName,
         string kind,
         OtlpMetricLabelFormatter labels,
-        JsonOutput jsonOutput,
+        OtlpJsonOutput jsonOutput,
         List<MetricPointRecord> records)
     {
         foreach (var point in points)
@@ -190,7 +188,7 @@ public static class OtlpProtoParser
         }
     }
 
-    private static void ParseHistogram(RepeatedField<HistogramDataPoint> points, string metricName, JsonOutput jsonOutput, List<MetricPointRecord> records)
+    private static void ParseHistogram(RepeatedField<HistogramDataPoint> points, string metricName, OtlpJsonOutput jsonOutput, List<MetricPointRecord> records)
     {
         foreach (var point in points)
         {
@@ -254,7 +252,7 @@ public static class OtlpProtoParser
     /// <summary>
     /// resource → JSON 对象字符串（属性转 JSON，形状与 OtlpJson.AttributesToJson 一致）；无属性返回 null.
     /// </summary>
-    private static string? ResourceToJson(Resource? resource, JsonOutput output)
+    private static string? ResourceToJson(Resource? resource, OtlpJsonOutput output)
     {
         return resource == null ? null : AttributesToJson(resource.Attributes, output);
     }
@@ -262,7 +260,7 @@ public static class OtlpProtoParser
     /// <summary>
     /// proto KeyValue 属性列表 → JSON 对象字符串（{"key": value}）；空返回 null.
     /// </summary>
-    private static string? AttributesToJson(RepeatedField<KeyValue> attributes, JsonOutput output)
+    private static string? AttributesToJson(RepeatedField<KeyValue> attributes, OtlpJsonOutput output)
     {
         if (attributes.Count == 0)
         {
@@ -375,7 +373,7 @@ public static class OtlpProtoParser
     /// <summary>
     /// span 事件列表 → JSON 数组字符串；空返回 null（与 JSON parser 的 GetRawText 形状一致）.
     /// </summary>
-    private static string? EventsToJson(RepeatedField<Span.Types.Event> events, JsonOutput output)
+    private static string? EventsToJson(RepeatedField<Span.Types.Event> events, OtlpJsonOutput output)
     {
         if (events.Count == 0)
         {
@@ -459,35 +457,5 @@ public static class OtlpProtoParser
             <= 20 => "ERROR",
             _ => "FATAL",
         };
-    }
-
-    /// <summary>在一个请求内复用写出器和缓冲，每份文档在重置前复制为独立字符串.</summary>
-    private sealed class JsonOutput : IDisposable
-    {
-        private readonly ArrayBufferWriter<byte> _buffer = new();
-        private Utf8JsonWriter? _writer;
-
-        public Utf8JsonWriter BeginDocument()
-        {
-            if (_writer == null)
-            {
-                _writer = new Utf8JsonWriter(_buffer);
-            }
-            else
-            {
-                _buffer.ResetWrittenCount();
-                _writer.Reset();
-            }
-
-            return _writer;
-        }
-
-        public string FinishDocument()
-        {
-            _writer!.Flush();
-            return Encoding.UTF8.GetString(_buffer.WrittenSpan);
-        }
-
-        public void Dispose() => _writer?.Dispose();
     }
 }

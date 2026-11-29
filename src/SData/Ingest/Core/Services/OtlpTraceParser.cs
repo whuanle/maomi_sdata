@@ -26,10 +26,11 @@ public static class OtlpTraceParser
             return records;
         }
 
+        using var jsonOutput = new OtlpJsonOutput();
         foreach (var resourceSpan in resourceSpans.EnumerateArray())
         {
             var resourceJson = resourceSpan.TryGetProperty("resource", out var resource) && resource.TryGetProperty("attributes", out var resourceAttributes)
-                ? OtlpJson.AttributesToJson(resourceAttributes)
+                ? OtlpJson.AttributesToJson(resourceAttributes, jsonOutput)
                 : null;
             var service = OtlpJson.ExtractServiceName(resourceJson);
 
@@ -75,7 +76,7 @@ public static class OtlpTraceParser
                         Name = span.TryGetProperty("name", out var name) ? name.GetString() ?? string.Empty : string.Empty,
                         Kind = kind,
                         Status = status,
-                        AttributesJson = span.TryGetProperty("attributes", out var attributes) ? OtlpJson.AttributesToJson(attributes) : null,
+                        AttributesJson = span.TryGetProperty("attributes", out var attributes) ? OtlpJson.AttributesToJson(attributes, jsonOutput) : null,
                         EventsJson = eventsJson,
                         ResourceJson = resourceJson,
                     });

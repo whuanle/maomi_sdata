@@ -216,6 +216,13 @@ Feature: 数据接入
     When 依次映射日志、链路和指标的请求
     Then 每条资源、属性、事件或标签使用各自完整的 JSON 字符串，保留空值及 histogram 的 count 和 sum 标签
 
+  @INGEST-JSON-ATTRIBUTE-OUTPUT @auto:xunit
+  Scenario: 同一 OTLP JSON 批次独立写出每份属性对象
+    Given 批次内连续出现长短属性、空属性和嵌套属性
+    When 映射三种信号，复用本批属性的 JSON 写出器和缓冲
+    Then 每条记录只包含自身的属性文本，保留嵌套值与空值语义
+    And span 事件保留请求中的原始文本
+
   @INGEST-METRIC-LABELS @auto:xunit
   Scenario: 同一资源的指标点保留各自标签
     Given OTLP JSON 和 protobuf 批次包含多个资源组、带或不带点属性的 gauge 和 sum，以及 histogram
