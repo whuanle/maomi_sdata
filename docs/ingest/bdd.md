@@ -334,6 +334,13 @@ Feature: 数据接入
     Then 入队样本保留采集时的状态、计数及历史诊断 JSON
     And 每个有待落库规则的实例只发布一次本次写入器故障
 
+  @INGEST-MQ-DELIVERY-RETRY @auto:xunit
+  Scenario: SQLite 异常仅影响相应告警渠道任务
+    Given 两条消费告警分别配置多个渠道
+    When SQLite 拒绝一个渠道的冷却预留或拒绝写入发送结果
+    Then 预留前失败的渠道保留到后续轮次，其他渠道继续处理
+    And 已成功预留的渠道保留冷却窗口，结果暂时显示未知，后续采样不会因此重发
+
   @INGEST-MQ-WRITER-INCIDENT @auto:xunit
   Scenario: 写入器故障期间按实例通知并补发
     Given 共享写入器发生故障并以同一原因重试
