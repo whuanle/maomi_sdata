@@ -79,13 +79,17 @@ public static class MqRuntime
 
     public static IReadOnlyList<MqRuntimeItem> Snapshot(DateTimeOffset now)
     {
-        return Items.OrderBy(x => x.Key).Select(pair =>
+        // Use the dictionary's own snapshot before sorting. LINQ's Count and CopyTo can see different memberships.
+        var entries = Items.ToArray();
+        Array.Sort(entries, static (left, right) => left.Key.CompareTo(right.Key));
+        var items = new List<MqRuntimeItem>(entries.Length);
+        foreach (var pair in entries)
         {
-            lock (pair.Value)
+            var entry = pair.Value;
+            lock (entry)
             {
-                var entry = pair.Value;
                 var topics = entry.Topics.Values.Select(topic => Copy(topic, entry.State, now)).ToList();
-                return new MqRuntimeItem
+                items.Add(new MqRuntimeItem
                 {
                     InstanceId = pair.Key, SessionId = entry.SessionId,
                     RetryAttempt = entry.RetryAttempt, NextRetryAt = entry.NextRetryAt,
@@ -99,9 +103,11 @@ public static class MqRuntime
                     LastPersistedAt = topics.Select(t => t.LastPersistedAt).Append(entry.LastPersistedAt).Max(),
                     LastError = entry.Error ?? topics.Select(t => t.LastError).FirstOrDefault(e => e != null),
                     Topics = topics,
-                };
+                });
             }
-        }).ToList();
+        }
+
+        return items;
     }
 
     public static void SetState(long id, string state, string? error = null)
@@ -346,8 +352,23 @@ public static class MqRuntime
     private static MqTopicRuntimeItem Copy(TopicEntry topic, string state, DateTimeOffset now)
     {
         var second = now.ToUnixTimeSeconds();
-        var window = topic.Window.Where(b => b.Second > second - 60 && b.Second <= second).ToList();
-        var messages = window.Sum(b => b.Messages);
+        var cutoff = second - 60;
+        long messages = 0;
+        long records = 0;
+        long bytes = 0;
+        foreach (var bucket in topic.Window)
+        {
+            if (bucket.Second > cutoff && bucket.Second <= second)
+            {
+                checked
+                {
+                    messages += bucket.Messages;
+                    records += bucket.Records;
+                    bytes += bucket.Bytes;
+                }
+            }
+        }
+
         if (state == "connected" && topic.States.Count > 0)
             state = topic.States.Values.Any(x => x == "error") ? "error"
                 : topic.States.Values.Any(x => x == "starting") ? "starting" : "connected";
@@ -367,8 +388,8 @@ public static class MqRuntime
             ConfirmedMessages = topic.Confirmed,
             ConfirmationFailures = topic.ConfirmationFailures,
             MessagesPerSecond = messages / 60d,
-            RecordsPerSecond = window.Sum(b => b.Records) / 60d,
-            BytesPerSecond = window.Sum(b => b.Bytes) / 60d,
+            RecordsPerSecond = records / 60d,
+            BytesPerSecond = bytes / 60d,
             LastPersistedAt = topic.LastPersistedAt, LastError = topic.PersistenceError ? "日志持久化失败，请检查存储日志" : topic.Error,
         };
     }

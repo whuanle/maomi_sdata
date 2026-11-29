@@ -313,6 +313,13 @@ Feature: 数据接入
     When 管理器读取实例列表计算期望集（指纹 = 配置 JSON）
     Then 仅可运行实例进入期望集且指纹稳定；配置变化产生新指纹触发对应实例消费者重启，其余实例不受影响
 
+  @INGEST-MQ-SNAPSHOT @auto:xunit
+  Scenario: 实例增删期间持续查询 MQ 运行态
+    Given 一个已配置且连接的实例保持运行，其它实例同时加入和移除
+    When 连续读取运行态快照和消费状态
+    Then 快照成员按实例 ID 严格升序且无重复，持续运行实例的会话和主题稳定
+    And 消费状态继续按配置列表合并运行态，正确显示禁用实例
+
   @INGEST-MQ9 @auto:xunit
   Scenario: 解析规则测试预览
     When 设置页提交样例文本与解析规则（POST /api/settings/mq-instances/parse-preview）
