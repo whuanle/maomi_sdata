@@ -124,7 +124,7 @@ public class IngestService : IIngestIngestor
                 Kind = string.IsNullOrEmpty(item.Kind) ? "internal" : item.Kind,
                 Status = string.IsNullOrEmpty(item.Status) ? "unset" : item.Status,
                 AttributesJson = IngestJsonSerializer.Serialize(item.Attributes),
-                ResourceJson = null,
+                ResourceJson = IngestJsonSerializer.Serialize(item.Resource),
             });
         }
 

@@ -73,6 +73,12 @@ Feature: 数据接入
     When 提交批量简单 JSON
     Then 四类记录经单次批量缓冲提交并返回各自接受数与丢弃数，缓冲满仍逐条计数丢弃
 
+  @INGEST-SPAN-RESOURCE @auto:xunit
+  Scenario: 简单 JSON 链路记录保留资源
+    Given 批量链路中同时有携带资源及未携带资源的记录
+    When 提交简单 JSON 链路记录
+    Then 携带资源的记录可查回原始资源，未携带资源的记录正常接收
+
   @INGEST-PF12 @auto:xunit
   Scenario: OTLP HTTP 压缩与非压缩请求保持一致解析
     Given OTLP/HTTP 接收 JSON 或 protobuf 请求体

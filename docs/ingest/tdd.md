@@ -4,6 +4,7 @@
 
 | 场景 | 验证物 | 结果（日期） |
 |---|---|---|
+| @INGEST-SPAN-RESOURCE | `IngestSpanResourceTests` | 2026-11-29：定向回归覆盖原始资源和缺省资源 |
 | @INGEST-S8 Go 值级映射 | `go/internal/ingest/mapper_test.go`：三信号 JSON/protobuf/gRPC 值比较、64 位整数、微秒边界、倒序时间、资源/属性/事件、全部 gauge/sum 点及 histogram | 2026-11-22：`go test -count=1 ./internal/ingest` 通过；保留 C# JSON/proto 格式差异，非整站迁移验收 |
 | @INGEST-S9 Go 传输边界 | `go/internal/ingest/transport_test.go`：HTTP gzip/Content-Type/响应、坏报文、字节预算、体积上限、缺失缓冲；bufconn 三信号 gzip 与 4 MiB 拒绝 | 2026-11-22：上述 Go ingest 专项通过；HTTP 首次拒绝停止，gRPC 按信号返回拒绝数，超限不入队 |
 | @INGEST-S10 Go 认证 | `go/cmd/sdata/ingest_auth_test.go`：`TestOTLPGRPCRequiresIngestCredentials` | 2026-11-22：由宿主集成任务独立执行与回填；本切片未修改认证/路由 |
