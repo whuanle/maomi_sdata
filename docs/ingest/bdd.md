@@ -216,6 +216,13 @@ Feature: 数据接入
     When 依次映射日志、链路和指标的请求
     Then 每条资源、属性、事件或标签使用各自完整的 JSON 字符串，保留空值及 histogram 的 count 和 sum 标签
 
+  @INGEST-HTTP-UTF8 @auto:xunit
+  Scenario: OTLP HTTP 在请求字节中解析 JSON 并保留编码行为
+    Given 标准和旧路径收到普通或 gzip JSON 请求
+    When 接入日志、链路或指标
+    Then 多字节字段和 span 事件原文按现有规则映射，非法 UTF-8 字符串按原规则替换字符
+    And 带前导 BOM 或结构不合法的 JSON 返回 400
+
   @INGEST-JSON-ATTRIBUTE-OUTPUT @auto:xunit
   Scenario: 同一 OTLP JSON 批次独立写出每份属性对象
     Given 批次内连续出现长短属性、空属性和嵌套属性

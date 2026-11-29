@@ -113,6 +113,12 @@ public interface IOtlpParser
     /// <returns>日志记录.</returns>
     List<SData.Store.Models.LogRecord> ParseLogs(string json);
 
+    /// <summary>解析已解压的 OTLP logs UTF-8 JSON.</summary>
+    /// <param name="utf8">有效请求字节的只读切片.</param>
+    /// <returns>日志记录.</returns>
+    List<SData.Store.Models.LogRecord> ParseLogsUtf8(ReadOnlyMemory<byte> utf8) =>
+        ParseLogs(System.Text.Encoding.UTF8.GetString(utf8.Span));
+
     /// <summary>
     /// 解析 OTLP traces JSON.
     /// </summary>
@@ -120,12 +126,24 @@ public interface IOtlpParser
     /// <returns>span 记录.</returns>
     List<SData.Store.Models.SpanRecord> ParseTraces(string json);
 
+    /// <summary>解析已解压的 OTLP traces UTF-8 JSON.</summary>
+    /// <param name="utf8">有效请求字节的只读切片.</param>
+    /// <returns>span 记录.</returns>
+    List<SData.Store.Models.SpanRecord> ParseTracesUtf8(ReadOnlyMemory<byte> utf8) =>
+        ParseTraces(System.Text.Encoding.UTF8.GetString(utf8.Span));
+
     /// <summary>
     /// 解析 OTLP metrics JSON.
     /// </summary>
     /// <param name="json">请求体.</param>
     /// <returns>指标点.</returns>
     List<SData.Store.Models.MetricPointRecord> ParseMetrics(string json);
+
+    /// <summary>解析已解压的 OTLP metrics UTF-8 JSON.</summary>
+    /// <param name="utf8">有效请求字节的只读切片.</param>
+    /// <returns>指标点.</returns>
+    List<SData.Store.Models.MetricPointRecord> ParseMetricsUtf8(ReadOnlyMemory<byte> utf8) =>
+        ParseMetrics(System.Text.Encoding.UTF8.GetString(utf8.Span));
 }
 
 /// <summary>

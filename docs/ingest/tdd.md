@@ -4,6 +4,7 @@
 
 | 场景 | 验证物 | 结果（日期） |
 |---|---|---|
+| @INGEST-HTTP-UTF8 | `OtlpHttpUtf8Tests`、`OtlpHttpBodyTests` | 2026-11-30 新增 10 例在基线和候选均通过，核对普通、gzip、替换字符、BOM 及原始事件。候选本地 Monitor 复跑 101/101，154 Linux 100 项通过并跳过 1 项 macOS 专属用例 |
 | @INGEST-JSON-ATTRIBUTE-OUTPUT | `OtlpJsonAttributeOutputTests` | 2026-11-30 三项在基线和候选均通过，覆盖长短和空属性、嵌套值、原始 span 事件及 histogram 标签。本地 Monitor 91/91，154 Linux 通过 90 项并跳过 1 项 macOS 专属用例 |
 | @INGEST-METRIC-LABELS | `OtlpMetricResourceLabelTests` | 2026-11-30 JSON 与 protobuf 两例在基线和候选均通过，覆盖转义、多资源、gauge/sum、histogram 及无资源标签。本地 Monitor 88/88，154 Linux 通过 87 项并跳过 1 项 macOS 专属测试 |
 | @INGEST-PROTO-JSON | `OtlpProtoJsonWriterTests` | 2026-11-30 三项在基线和候选通过，核对长短和空属性、嵌套值、事件及指标标签。本地 Monitor 86/86，154 Linux 通过 85 项并跳过 1 项 macOS 专属测试 |

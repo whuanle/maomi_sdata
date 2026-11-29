@@ -17,9 +17,19 @@ public static class OtlpTraceParser
     /// <returns>span 记录.</returns>
     public static List<SpanRecord> Parse(string json)
     {
-        var records = new List<SpanRecord>();
         using var document = JsonDocument.Parse(json);
-        var root = document.RootElement;
+        return ParseDocument(document.RootElement);
+    }
+
+    internal static List<SpanRecord> ParseUtf8(ReadOnlyMemory<byte> utf8)
+    {
+        using var document = OtlpJson.ParseUtf8Document(utf8);
+        return ParseDocument(document.RootElement);
+    }
+
+    private static List<SpanRecord> ParseDocument(JsonElement root)
+    {
+        var records = new List<SpanRecord>();
 
         if (!root.TryGetProperty("resourceSpans", out var resourceSpans))
         {
