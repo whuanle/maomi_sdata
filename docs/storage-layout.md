@@ -11,7 +11,7 @@
 | `saved_query` | 保存的分析查询 |
 | `setting` | 系统键值 |
 
-- 建库：`EnsureCreated`（幂等，**对已存在的库不补新表**）+ `SchemaReconciler`（按 EF 模型补齐缺失表和列，为已有 `ColdArchives` 回填批次标记并补建批次定位、到期范围的非唯一索引）+ 种子（admin / 默认 key）。
+- 建库：`EnsureCreated`（幂等，**对已存在的库不补新表**）+ `SchemaReconciler`（按 EF 模型补齐缺失表和列，为已有 `ColdArchives` 回填批次标记并补建批次定位、到期范围和对象键的非唯一索引）+ 种子（admin / 默认 key）。
 - Schema 工具：`dotnet run --project tool/SchemaSync -- script|apply|diff`。
 
 ## DuckDB（观测数据，`SData:DuckDb:Path`，默认 data/sdata.duckdb）

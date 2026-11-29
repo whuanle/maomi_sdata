@@ -37,7 +37,7 @@
 | 单个归档批次失败 | 从 `Archive candidate failed` 日志定位域、UTC 日期与表名，结合轮末错误排查。独立日期和域继续归档，同域同日后续对象等待下一轮。修复目的地或冻结依赖后核对重试台账 |
 | 归档发布时查询等待 | 对照 `sdata_store_source_switch_lock_hold_seconds` 和 `sdata_store_source_lock_wait_seconds`。首次全量加载在源切换锁外，随后每批只合入该批的台账；外部变更由台账全量重载同步 |
 | 大台账中归档恢复查找变慢 | 核对启动日志和 SQLite 的 `IX_ColdArchives_Domain_lookup_batch_id`。旧库首次升级会回填标记并建索引；有多个标记或外部修改过对象键的记录可继续按对象键匹配 |
-| 保留任务扫描大台账 | 核对 SQLite 是否有 `IX_ColdArchives_Domain_Day`。旧库启动时补建，到期候选按域和 UTC 截止日期定位。实际删除及遗留隐藏项仍可能触发快照刷新 |
+| 保留任务扫描大台账 | 核对 SQLite 是否有 `IX_ColdArchives_Domain_Day` 和 `IX_ColdArchives_ObjectKey`。到期候选按域和 UTC 截止日期定位，删除后以对象键查仍存活的引用并增量更新快照 |
 | 冻结视图清理失败 | 核对 DuckDB 报错中的冻结视图与伴生表。删除事务失败后可以按同一冻结表重试，重启也会重新登记已有冻结对象 |
 | 旧链路物理日表冻结遇到索引依赖 | 事务失败后原日表和索引仍在线。核对 DuckDB 的依赖错误和 `duckdb_indexes()` 中的额外索引，解除阻塞后可重新冻结 |
 | 冷层查询报 No files found | 现版本已修复（@STORE-COLD4）：台账为空时兜底通配先经 glob() 验存，零命中/端点不可达一律跳过冷层分支，本地天表查询不受空桶影响；若仍复现说明运行的是旧版本，升级后重启即可 |

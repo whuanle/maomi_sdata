@@ -68,4 +68,5 @@
 | @STORE-COLD22 | `ArchiveWarmsColdLedgerBeforeTakingSourceWriteLease`、`ArchivePublishesOnlyItsBatchAndPreservesPreviousSnapshotAndSuppression`、`ArchiveRecoversPersistedBatchAfterCancellationBeforePublication` | SQLite 拦截计数与并发源读取验证首次加载不占写锁、单批发布、隐藏对象、全量刷新和提交后取消恢复 |
 | @STORE-COLD23 | `SchemaReconcilerBackfillsBatchLookupAndInvalidatesChangedObjectKeys`、`StandardBatchLookupRecoversHistoricalRowAcrossDates`、`ManuallyRestoredNonstandardBatchKeepsHistoricalLedgerLookup` | SQLite 验证存量表缺列及索引时迁移、单一标记和模糊键、外部修改后失效，以及实际归档对跨日期与非标准历史批次的恢复 |
 | @STORE-COLD24 | 保留候选索引、UTC 边界及隐藏项专项，及 S3 保留和删除重试回归 | 验证真实 SQLite 读次数、旧库补建索引、无效日期和关闭冷层的域保持可用、遗留隐藏项可恢复 |
+| @STORE-COLD25 | 保留台账增量更新、同键跨域、部分取消和 SQLite 失败重试专项 | 验证对象存在性查询走非唯一索引，按行号移除已提交删除的记录并更新归档索引，保留有效快照和同键隐藏 |
 | 四类归档、迟到补报、失败重试与重启恢复 | `ArchiveLifecycleTests.cs` + Store 全量；设置页/API 测试 | 2026-11-19：Store 153/153、Metrics 46/46，前端相关 7/7，前端构建通过；未重启部署新后端，真实 S3 四类验收待部署 |

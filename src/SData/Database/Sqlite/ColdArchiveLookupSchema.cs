@@ -47,12 +47,15 @@ internal static class ColdArchiveLookupSchema
             logger.LogInformation("Schema reconcile: indexed cold archive batch lookup ({Rows} ledger rows)", updated);
         }
 
-        var expiryIndex = FindIndexStatement(statements, DatabaseContext.ColdArchiveExpiryIndexName);
-        if (expiryIndex is not null)
+        command.Parameters.Clear();
+        foreach (var secondaryIndex in new[] { DatabaseContext.ColdArchiveExpiryIndexName, DatabaseContext.ColdArchiveObjectKeyIndexName })
         {
-            command.Parameters.Clear();
-            command.CommandText = "CREATE INDEX IF NOT EXISTS " + expiryIndex[CreateIndexPrefix.Length..];
-            command.ExecuteNonQuery();
+            var statement = FindIndexStatement(statements, secondaryIndex);
+            if (statement is not null)
+            {
+                command.CommandText = "CREATE INDEX IF NOT EXISTS " + statement[CreateIndexPrefix.Length..];
+                command.ExecuteNonQuery();
+            }
         }
 
         transaction.Commit();

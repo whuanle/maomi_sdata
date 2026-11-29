@@ -158,6 +158,31 @@ public class ColdArchiveTests : IDisposable
             $"""SELECT name AS "Value" FROM pragma_index_info({indexName}) ORDER BY seqno""").ToListAsync();
     }
 
+    [Fact]
+    public async Task SchemaReconcilerAddsNonUniqueObjectKeyIndexToExistingLedger()
+    {
+        const string indexName = "IX_ColdArchives_ObjectKey";
+        Assert.Equal(1, await IndexCountAsync());
+        await _dbContext.Database.ExecuteSqlRawAsync("""DROP INDEX "IX_ColdArchives_ObjectKey" """);
+        for (var i = 0; i < 2; i++)
+        {
+            _dbContext.ColdArchives.Add(new ColdArchiveEntity
+            {
+                Domain = "logs", Day = "20210101", ObjectKey = "data/cold/logs/20210101.parquet", RowCount = 1,
+            });
+        }
+
+        await _dbContext.SaveChangesAsync();
+        SchemaReconciler.Apply(_dbContext, NullLogger.Instance);
+        SchemaReconciler.Apply(_dbContext, NullLogger.Instance);
+        Assert.Equal(1, await IndexCountAsync());
+        Assert.Equal(2, await _dbContext.ColdArchives.CountAsync());
+
+        Task<int> IndexCountAsync() => _dbContext.Database.SqlQuery<int>(
+            $"""SELECT COUNT(*) AS "Value" FROM pragma_index_list('ColdArchives') WHERE name = {indexName} AND "unique" = 0""")
+            .SingleAsync();
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
