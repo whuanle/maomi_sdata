@@ -13,5 +13,7 @@
 | @METRICS-PROM15 | `PromqlExecutorTests.RankedWithout_SelectsKPerGroupAndKeepsInputLabels` | 2026-11-30：基线两个排名用例只返回一个全局结果，候选验证即时和范围每组各选一个，保留原序列标签。纳入同一 104 项回归 |
 | @METRICS-PROM16 | `PromqlExecutorTests.RankedBy_*` 和 `RankedQueries_SortBySamplesWhenGroupLabelSharesAColumnName` | 2026-11-30：本地及 154 Metrics 各 111/111，覆盖按组排序、原标签、Parquet、部分末桶、跨批次 rate、缺失标签和嵌套投影 |
 | @METRICS-PROM17 | `PromqlExecutorTests.Rankings_PlaceNanAfterComparableSamples` | 2026-11-30：即时和范围的全局、by、without 排名验证 NaN 与正负无穷，纳入同一 111 项回归 |
+| @METRICS-PROM18 | `PromqlExecutorTests.CanonicalSeries_PicksOneLatestSampleFromHotAndColdData`、`CanonicalSeries_AggregatesLogicalSeriesAfterSelection` 与 `CanonicalSeries_KeepsHistoricalDuplicateKeysDistinct` | 2026-11-30：本地及 154 Metrics 各 117/117，覆盖冷热时间戳、空值、历史兼容和计数、求和、排名 |
+| @METRICS-PROM19 | `PromqlExecutorTests.CanonicalSeries_MergesRateExtremaAcrossRawLabelsAndBatches` | 2026-11-30：对照每窗口极值、实际尾桶及批次数，纳入同一 117 项回归 |
 | @METRICS-S1 | `ui/src/design-system/__tests__/charts.test.tsx`、`Chart.test.tsx` | 2026-11-18：全量前端 209/209，构建通过；指标页缩放的浏览器交互验收待完成 |
 | @METRICS-GO1 | `go/cmd/sdata/prometheus_parity_test.go` | 2026-11-22：真实临时 DuckDB 定向通过，selector/aggregate=70、rate=0.5、bad_data 与面板毫秒精度；PromQL 仅对齐当前 C# 子集 |

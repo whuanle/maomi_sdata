@@ -15,6 +15,12 @@ public static class PromqlSqlTranslator
 {
     private const int MaxLiteralAlternatives = 8;
 
+    // 历史非对象、重复键及无效 JSON 保留原文。DuckDB 按原标签去重后执行关联子查询。
+    private const string CanonicalSeriesLabels = """
+        coalesce((SELECT try(to_json(map_from_entries(
+            list_sort(map_entries(raw.labels::JSON::MAP(VARCHAR, JSON))))))::VARCHAR), raw.labels)
+        """;
+
     // 析取符可分隔字面量，其他正则元字符由 RE2 处理。
     private static readonly SearchValues<char> RegexSyntax = SearchValues.Create(@"\.^$?*+()[]{}");
 
@@ -92,9 +98,12 @@ public static class PromqlSqlTranslator
                 FROM membership
                 WHERE first_bucket < end_bucket
                 GROUP BY name, labels, first_bucket, end_bucket
+            ), series_fragments AS (
+                SELECT * REPLACE ({CanonicalSeriesLabels} AS labels)
+                FROM fragments AS raw
             )
             SELECT bucket, name, labels, (max(high) - min(low)) / $range_seconds AS value
-            FROM (SELECT unnest(range(first_bucket, end_bucket)) AS bucket, name, labels, low, high FROM fragments)
+            FROM (SELECT unnest(range(first_bucket, end_bucket)) AS bucket, name, labels, low, high FROM series_fragments)
             GROUP BY bucket, name, labels
             {(sortBuckets ? "ORDER BY bucket" : string.Empty)}
             """;
@@ -113,33 +122,44 @@ public static class PromqlSqlTranslator
         }
 
         var (parameters, predicate) = BuildSelectorFilter(selector, from, to);
+        string sampleExpr;
         string valueExpr;
         if (rateRange is { } range)
         {
             var seconds = Math.Max(1, (long)range.TotalSeconds);
             parameters.Add(new DuckDBParameter("range_seconds", seconds));
-            valueExpr = "(max(value) - min(value)) / $range_seconds";
+            sampleExpr = "min(value) AS low, max(value) AS high";
+            valueExpr = "(max(high) - min(low)) / $range_seconds";
         }
         else
         {
-            valueExpr = "arg_max(value, ts)";
+            // 旧 Parquet 可能包含空值。两级聚合都以最近一条非空样本为准。
+            sampleExpr = "arg_max(value, ts) AS value, max(ts) FILTER (WHERE value IS NOT NULL) AS sample_time";
+            valueExpr = "arg_max(value, sample_time)";
         }
 
         var bucketProjection = string.Empty;
+        var bucketOut = string.Empty;
         var bucketGroup = string.Empty;
         var orderBy = string.Empty;
         if (bucketMicroseconds.HasValue)
         {
             parameters.Add(new DuckDBParameter("bucket_us", bucketMicroseconds.Value));
             bucketProjection = "((epoch_us(ts) - epoch_us($from::TIMESTAMP)) // $bucket_us) AS bucket, ";
+            bucketOut = "bucket, ";
             bucketGroup = ", bucket";
             orderBy = sortBuckets ? "ORDER BY bucket" : string.Empty;
         }
 
         var sql = $"""
-            SELECT {bucketProjection}name, labels, {valueExpr} AS value
-            FROM {sqlTables}
-            WHERE {predicate}
+            WITH raw_samples AS (
+                SELECT {bucketProjection}name, labels, {sampleExpr}
+                FROM {sqlTables}
+                WHERE {predicate}
+                GROUP BY name, labels{bucketGroup}
+            )
+            SELECT {bucketOut}name, labels, {valueExpr} AS value
+            FROM (SELECT * REPLACE ({CanonicalSeriesLabels} AS labels) FROM raw_samples AS raw)
             GROUP BY name, labels{bucketGroup}
             {orderBy}
             """;
