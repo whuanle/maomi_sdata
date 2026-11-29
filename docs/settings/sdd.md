@@ -40,7 +40,7 @@
 - **消费重试与通知**：实例包含初始/封顶重试秒数（默认5/60）、告警开关（默认关闭）、渠道ID列表和冷却分钟数（默认10）。保存时验证渠道存在且启用，发送前再次核对；通知冷却元数据独立存SQLite，不属于配置JSON。运行及投递语义见 [Ingest设计](../ingest/sdd.md)。
 - **消费类型页签**：Status/Kafka/RabbitMQ/Pulsar 使用设计系统 Tabs；Status 为实例/配置主题消费状态和速度总览（详见 Monitor），其余三个页签保留连接与队列配置详情。数量含停用实例，新建默认当前协议，Status 默认 Kafka。
 - **解析预览跨域**：接口 `IMqLogPreviewer` 在 Settings.Shared，实现 `MqLogPreviewer` 在 Ingest.Core（包装 `IMqLogDecoder`），DI 跨域经接口（符合分层）。
-- **S3 SECRET 即时生效** `S3SecretManager`（Store.Core，实现 Settings.Shared 契约 `IS3SecretManager`）：保存 S3 后重建 DuckDB SECRET；连接测试 = 临时 SECRET + `COPY (SELECT 1) TO 's3://bucket/[prefix/].sdata-conn-test.parquet'`（数百字节对象保留在桶内）。
+- **S3 SECRET 即时生效** `S3SecretManager`（Store.Core，实现 Settings.Shared 契约 `IS3SecretManager`）：在同一更新锁内合并掩码和设置，等待在途查询完成后应用新 SECRET，再保存设置供 SDK 使用。请求可取消等待；提交开始后完成两段更新，SQLite 写入失败则恢复上一条 SECRET。连接测试继续使用临时 SECRET 和独立测试对象。
 - **读侧接入**：`ArchiveService`（保留/S3 对象键/归档压缩编码每轮 tick 重读）、`RetentionService`（每轮重读）、`MqConsumerManagerService`（每 10s 重读实例列表，指纹 diff 热更新）、`ConfigureOpenTelemetryModule`（宿主构建期尽力读 `setting` 表的 `system:otlp`，失败回退文件）。
 - **密钥掩码**：S3 GET 返回 `******`，空/掩码保留原 SecretKey；MQ GET 克隆配置后将 SASL、管理密码和 AMQP 密码置为 `********`，保存同一实例掩码时恢复已存值（空值表示清除），不修改运行中配置快照。
 

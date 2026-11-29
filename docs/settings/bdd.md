@@ -213,6 +213,15 @@ Feature: 系统设置
     Then 新的下载和验存使用当前设置，已发出的下载可以完成
     And 运行中改端点或关闭 S3 时保留待清理的归档对象及台账以待核对
 
+  @SET-S58 @auto:xunit
+  Scenario: S3 设置保存、取消与并发应用保持一致
+    Given 一个 S3 查询正在使用原端点，两个保存请求可能修改连接或使用密钥掩码
+    When 请求等待查询或前一个设置时取消
+    Then 当前运行和 SQLite 中的配置保持一致，已取消的请求不更新设置
+    When 已开始提交时请求中断，或 SQLite 拒绝写入
+    Then 中断的提交继续完成，写入失败的提交恢复上一个生效的 DuckDB SECRET
+    And 并发保存按实际提交顺序合并掩码，重复保存相同配置继续复用查询结果缓存
+
   @SET-S4 @manual
   Scenario: S3 连接测试
     When admin 在 S3 卡片点「测试连接」（POST /api/settings/s3/test）

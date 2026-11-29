@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using DuckDB.NET.Data;
 using SData.Infra;
 using SData.Infra.Configuration;
+using SData.Infra.Exceptions;
 using SData.Store;
 using SData.Settings;
 using System.Diagnostics;
@@ -24,6 +25,8 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     private readonly SemaphoreSlim _maintenanceLock = new(1, 1);
     private readonly SemaphoreSlim _s3SecretLock = new(1, 1);
     private S3Route? _appliedS3Route;
+    private string? _appliedS3SecretSql;
+    private bool _s3SecretNeedsRecovery;
     private long _s3SourceGeneration;
     private readonly ConcurrentDictionary<string, string[]> _logColumns = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _tables = new(StringComparer.OrdinalIgnoreCase);
@@ -471,35 +474,83 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
 
     /// <summary>
     /// 按给定 S3 配置重建冷存储 SECRET，停用时移除运行 SECRET.
-    /// 初始化时按文件配置调用；设置页保存 S3 后由 <see cref="S3SecretManager"/> 调用实现立即生效.
+    /// 初始化时由启动过程调用.
     /// </summary>
     /// <param name="s3">S3 配置.</param>
     /// <param name="cancellationToken">取消.</param>
     /// <returns>Task.</returns>
     public async Task ApplyS3SecretAsync(S3Options s3, CancellationToken cancellationToken = default)
+        => await UpdateS3SecretAsync(() => s3, null, cancellationToken);
+
+    internal async Task<S3Options> UpdateS3SecretAsync(Func<S3Options> buildOptions, Func<S3Options, Task>? persist, CancellationToken cancellationToken)
     {
         using var lease = await LockS3SecretsAsync(cancellationToken);
-        var endpointKey = S3SecretBuilder.GetEndpointKey(s3.GetConfiguredEndpoint());
-        if (endpointKey is null && AppliedS3Route is null)
+        var s3 = buildOptions();
+        var endpoint = s3.GetConfiguredEndpoint();
+        var endpointKey = S3SecretBuilder.GetEndpointKey(endpoint);
+        if (persist is not null && endpoint is not null && endpointKey is null)
         {
-            return;
+            throw BusinessException.Throw(400, "S3 端点格式无效：请填写 host[:port]");
         }
 
-        // 冷查询从表解析到执行均持有源读锁，切换 SECRET 必须等当前查询结束。
-        using var sourceLease = await ChangeSourcesAsync(cancellationToken);
-        if (endpointKey is null)
+        var route = endpointKey is null ? null : new S3Route(endpointKey, s3.Endpoint, s3.Bucket, s3.Prefix);
+        var secretSql = route is null ? null : S3SecretBuilder.BuildCreateSql("sdata_s3", s3);
+        var secretChanged = _s3SecretNeedsRecovery || secretSql != _appliedS3SecretSql;
+        var sourceChanged = secretChanged || route != AppliedS3Route;
+        using var sourceLease = sourceChanged ? await ChangeSourcesAsync(cancellationToken) : null;
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // 等锁时可取消。此后让 DuckDB 更新和 SQLite 写入一起收尾，防止请求断开留下半次更新。
+        if (secretChanged)
         {
-            await ExecuteWriteAsync("DROP SECRET IF EXISTS sdata_s3", cancellationToken: cancellationToken);
-            Volatile.Write(ref _appliedS3Route, null);
+            await SetS3SecretAsync(secretSql);
+        }
+
+        if (sourceChanged)
+        {
             Interlocked.Increment(ref _s3SourceGeneration);
-            return;
         }
 
-        await ExecuteWriteAsync(S3SecretBuilder.BuildCreateSql("sdata_s3", s3), cancellationToken: cancellationToken);
-        Volatile.Write(ref _appliedS3Route, new S3Route(endpointKey, s3.Endpoint, s3.Bucket, s3.Prefix));
-        Interlocked.Increment(ref _s3SourceGeneration);
-        _logger.LogInformation("S3 SECRET created for cold storage (bucket={Bucket}, endpoint={Endpoint})", s3.Bucket, s3.Endpoint);
+        try
+        {
+            if (persist is not null)
+            {
+                await persist(s3);
+            }
+        }
+        catch when (secretChanged)
+        {
+            // SQLite 未提交时恢复上一个实际应用的 SECRET，包括原凭据和禁用状态。
+            try
+            {
+                await SetS3SecretAsync(_appliedS3SecretSql);
+            }
+            catch (Exception rollbackError)
+            {
+                // 归属无法确认时暂停 DuckDB 冷读和归档，下一次保存重新应用 SECRET。
+                Volatile.Write(ref _appliedS3Route, null);
+                _s3SecretNeedsRecovery = true;
+                _logger.LogError("恢复 S3 SECRET 失败（{ErrorType}），冷存储待重新应用设置", rollbackError.GetType().Name);
+            }
+
+            throw;
+        }
+
+        if (sourceChanged)
+        {
+            _appliedS3SecretSql = secretSql;
+            _s3SecretNeedsRecovery = false;
+            Volatile.Write(ref _appliedS3Route, route);
+            if (route is not null)
+            {
+                _logger.LogInformation("S3 SECRET created for cold storage (bucket={Bucket}, endpoint={Endpoint})", route.Bucket, route.Endpoint);
+            }
+        }
+
+        return s3;
     }
+
+    private Task SetS3SecretAsync(string? sql) => ExecuteWriteAsync(sql ?? "DROP SECRET IF EXISTS sdata_s3");
 
     /// <summary>
     /// 按天确保表存在（建表 + 建索引），并缓存.

@@ -8,7 +8,7 @@ namespace SData.Store.Core;
 
 /// <summary>
 /// S3 SECRET 管理（IS3SecretManager 实现，契约在 Settings.Shared）：
-/// 应用 S3 配置重建 SECRET（设置页保存后立即生效）与连接测试（临时 SECRET + 写测试对象）.
+/// 管理 S3 配置保存与 SECRET 应用，并使用独立的临时 SECRET 测试连接.
 /// </summary>
 public class S3SecretManager : IS3SecretManager
 {
@@ -34,6 +34,10 @@ public class S3SecretManager : IS3SecretManager
     {
         return _connectionManager.ApplyS3SecretAsync(s3, cancellationToken);
     }
+
+    /// <inheritdoc/>
+    public Task<S3Options> SaveAndApplyS3SecretAsync(Func<S3Options> buildOptions, Func<S3Options, Task> persist, CancellationToken cancellationToken)
+        => _connectionManager.UpdateS3SecretAsync(buildOptions, persist, cancellationToken);
 
     /// <inheritdoc/>
     public async Task TestConnectionAsync(S3Options s3, CancellationToken cancellationToken)

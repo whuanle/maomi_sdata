@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using DuckDB.NET.Data;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -28,6 +29,34 @@ namespace SData.Store.Tests;
 public sealed class S3ReadReloadTests
 {
     private const string ObjectKey = "s3://fixture-bucket/logs/sample.parquet";
+
+    [Fact]
+    public async Task SaveCancelledWhileWaitingForQueriesKeepsPreviousSettings()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.VerifyCancelledSaveAsync();
+    }
+
+    [Fact]
+    public async Task ConcurrentSavesMergeMaskedSecretInAppliedOrder()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.VerifyConcurrentSaveAsync();
+    }
+
+    [Fact]
+    public async Task SaveCancelledAfterCommitStartsCompletesBothChanges()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.VerifyInFlightCommitAsync();
+    }
+
+    [Fact]
+    public async Task SQLiteWriteFailureRestoresPreviouslyAppliedSecret()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.VerifyFailedPersistenceAsync();
+    }
 
     [Fact]
     public async Task ColdQueryKeepsAppliedRouteThroughExecutionAndExcludesPreviousLedger()
@@ -300,6 +329,147 @@ public sealed class S3ReadReloadTests
                 .OrderBy(x => x.ObjectKey).Select(x => x.ObjectKey).ToArrayAsync(Token);
         }
 
+        public async Task VerifyCancelledSaveAsync()
+        {
+            await SaveAsync(Previous.Endpoint, "fixture-key");
+            var settings = _services.GetRequiredService<ISystemSettingsProvider>();
+            var options = _services.GetRequiredService<SystemOptions>();
+            options.DuckDb.Path = Path.Combine(Root.FullName, "save-cancellation.duckdb");
+            await using var manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
+            await manager.InitializeAsync(Token);
+            var handler = new SaveS3SettingsCommandHandler(settings, new S3SecretManager(manager, NullLogger<S3SecretManager>.Instance));
+            using var request = CancellationTokenSource.CreateLinkedTokenSource(Token);
+            using (await manager.ReadSourcesAsync(Token))
+            {
+                var saving = handler.Handle(new SaveS3SettingsCommand
+                {
+                    Endpoint = Replacement.Endpoint, Bucket = "fixture-bucket", AccessKey = "fixture-key", SecretKey = "fixture-secret",
+                }, request.Token).AsTask();
+                Assert.False(saving.IsCompleted);
+                request.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await saving);
+            }
+
+            Assert.Equal(Previous.Endpoint, settings.GetS3().Endpoint);
+            using var scope = _services.CreateScope();
+            var stored = await scope.ServiceProvider.GetRequiredService<DatabaseContext>().Settings.SingleAsync(Token);
+            Assert.Contains(Previous.Endpoint, stored.Value, StringComparison.Ordinal);
+            Assert.Equal(Previous.Endpoint, manager.AppliedS3Route?.Endpoint);
+        }
+
+        public async Task VerifyConcurrentSaveAsync()
+        {
+            var settings = _services.GetRequiredService<ISystemSettingsProvider>();
+            await using var manager = CreateSettingsManager();
+            await manager.InitializeAsync(Token);
+            var handler = new SaveS3SettingsCommandHandler(settings, new S3SecretManager(manager, NullLogger<S3SecretManager>.Instance));
+            Task<S3SettingsModel> first;
+            Task<S3SettingsModel> second;
+            var firstCommand = CreateSaveCommand(Replacement.Endpoint);
+            firstCommand.SecretKey = "rotated-fixture-secret";
+            var secondCommand = CreateSaveCommand(Previous.Endpoint);
+            secondCommand.SecretKey = S3SettingsModel.SecretMask;
+            using (await manager.ReadSourcesAsync(Token))
+            {
+                first = handler.Handle(firstCommand, Token).AsTask();
+                second = handler.Handle(secondCommand, Token).AsTask();
+                Assert.False(first.IsCompleted);
+                Assert.False(second.IsCompleted);
+                Assert.Equal(Previous.Endpoint, settings.GetS3().Endpoint);
+            }
+
+            await Task.WhenAll(first, second);
+            Assert.Equal(Replacement.Endpoint, (await first).Endpoint);
+            Assert.Equal(Previous.Endpoint, (await second).Endpoint);
+            Assert.Equal(Previous.Endpoint, manager.AppliedS3Route?.Endpoint);
+            Assert.Equal(firstCommand.SecretKey, settings.GetS3().SecretKey);
+
+            // 保存相同配置不等待冷查询结束，也不使查询结果缓存失效。
+            var generation = manager.S3SourceGeneration;
+            using (await manager.ReadSourcesAsync(Token))
+            {
+                await handler.Handle(secondCommand, Token);
+                Assert.Equal(generation, manager.S3SourceGeneration);
+            }
+        }
+
+        public async Task VerifyInFlightCommitAsync()
+        {
+            var settings = _services.GetRequiredService<ISystemSettingsProvider>();
+            await using var manager = CreateSettingsManager();
+            await manager.InitializeAsync(Token);
+            var secrets = new S3SecretManager(manager, NullLogger<S3SecretManager>.Instance);
+            using var request = CancellationTokenSource.CreateLinkedTokenSource(Token);
+            var enteredCommit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseCommit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var next = settings.GetS3();
+            var saving = secrets.SaveAndApplyS3SecretAsync(
+                () => new S3Options { Endpoint = Replacement.Endpoint, Bucket = next.Bucket, AccessKey = next.AccessKey, SecretKey = next.SecretKey },
+                async s3 =>
+                {
+                    enteredCommit.SetResult();
+                    await releaseCommit.Task.WaitAsync(Token);
+                    await settings.SaveAsync(SettingKeys.S3, JsonSerializer.Serialize(s3), CancellationToken.None);
+                },
+                request.Token);
+
+            try
+            {
+                await enteredCommit.Task.WaitAsync(Token);
+                request.Cancel();
+                Assert.False(saving.IsCompleted);
+                Assert.Equal(Previous.Endpoint, settings.GetS3().Endpoint);
+            }
+            finally
+            {
+                releaseCommit.TrySetResult();
+            }
+
+            Assert.Equal(Replacement.Endpoint, (await saving).Endpoint);
+            Assert.Equal(Replacement.Endpoint, settings.GetS3().Endpoint);
+            Assert.Equal(Replacement.Endpoint, manager.AppliedS3Route?.Endpoint);
+        }
+
+        public async Task VerifyFailedPersistenceAsync()
+        {
+            await SaveAsync(Previous.Endpoint, "fixture-key");
+            var settings = _services.GetRequiredService<ISystemSettingsProvider>();
+            await using var manager = CreateSettingsManager();
+            await manager.InitializeAsync(Token);
+            var handler = new SaveS3SettingsCommandHandler(settings, new S3SecretManager(manager, NullLogger<S3SecretManager>.Instance));
+            var previousBytes = await CreateMarkerAsync(manager, "old-source");
+            var replacementBytes = await CreateMarkerAsync(manager, "new-source");
+            Previous.AddParquet(ObjectKey, previousBytes);
+            Replacement.AddParquet(ObjectKey, replacementBytes);
+
+            using var scope = _services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            await db.Database.ExecuteSqlRawAsync(
+                "CREATE TRIGGER deny_settings_update BEFORE UPDATE ON setting BEGIN SELECT RAISE(ABORT, 'test write failure'); END", Token);
+            await Assert.ThrowsAsync<DbUpdateException>(async () => await handler.Handle(CreateSaveCommand(Replacement.Endpoint), Token));
+
+            Assert.Equal(Previous.Endpoint, settings.GetS3().Endpoint);
+            Assert.Equal(Previous.Endpoint, manager.AppliedS3Route?.Endpoint);
+            Assert.Equal("old-source", await ReadMarkerAsync(manager, ObjectKey));
+            var downloaded = Path.Combine(Root.FullName, "after-failure.parquet");
+            await Store.DownloadAsync(ObjectKey, downloaded, Token);
+            Assert.Equal("old-source", await ReadMarkerAsync(manager, downloaded));
+
+            await db.Database.ExecuteSqlRawAsync("DROP TRIGGER deny_settings_update", Token);
+            await handler.Handle(CreateSaveCommand(Replacement.Endpoint), Token);
+            Assert.Equal("new-source", await ReadMarkerAsync(manager, ObjectKey));
+        }
+
+        private DuckDbConnectionManager CreateSettingsManager()
+        {
+            var options = _services.GetRequiredService<SystemOptions>();
+            options.DuckDb.Path = Path.Combine(Root.FullName, "save-settings.duckdb");
+            return new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
+        }
+
+        private static SaveS3SettingsCommand CreateSaveCommand(string endpoint) =>
+            new() { Endpoint = endpoint, Bucket = "fixture-bucket", AccessKey = "fixture-key", SecretKey = "fixture-secret" };
+
         public async Task VerifyColdQuerySwitchAsync()
         {
             const string legacyKey = "s3://fixture-bucket/logs/legacy.parquet";
@@ -315,11 +485,8 @@ public sealed class S3ReadReloadTests
             var ledger = new ColdLedgerCache(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<ColdLedgerCache>.Instance);
             var resolver = new TableResolver(manager, ledger, cache, NullLogger<TableResolver>.Instance);
 
-            var path = Path.Combine(Root.FullName, "marker.parquet").Replace("'", "''", StringComparison.Ordinal);
-            await manager.ExecuteWriteAsync($"COPY (SELECT 'old-source' AS marker) TO '{path}' (FORMAT PARQUET)", cancellationToken: Token);
-            var previousBytes = await File.ReadAllBytesAsync(Path.Combine(Root.FullName, "marker.parquet"), Token);
-            await manager.ExecuteWriteAsync($"COPY (SELECT 'new-source' AS marker) TO '{path}' (FORMAT PARQUET)", cancellationToken: Token);
-            var replacementBytes = await File.ReadAllBytesAsync(Path.Combine(Root.FullName, "marker.parquet"), Token);
+            var previousBytes = await CreateMarkerAsync(manager, "old-source");
+            var replacementBytes = await CreateMarkerAsync(manager, "new-source");
             Previous.AddParquet(ObjectKey, previousBytes);
             Previous.AddParquet(legacyKey, previousBytes);
             Replacement.AddParquet(ObjectKey, replacementBytes);
@@ -333,8 +500,8 @@ public sealed class S3ReadReloadTests
                 Assert.False(applying.IsCompleted);
                 var original = await resolver.ResolveAsync(DataDomain.Logs, day, day.AddDays(1), cancellationToken: Token);
                 Assert.Contains(ObjectKey, original.ColdFiles);
-                Assert.Equal("old-source", await ReadMarkerAsync(ObjectKey));
-                Assert.Equal("old-source", await ReadMarkerAsync(legacyKey));
+                Assert.Equal("old-source", await ReadMarkerAsync(manager, ObjectKey));
+                Assert.Equal("old-source", await ReadMarkerAsync(manager, legacyKey));
             }
 
             await applying;
@@ -343,7 +510,7 @@ public sealed class S3ReadReloadTests
                 var switched = await resolver.ResolveAsync(DataDomain.Logs, day, day.AddDays(1), cancellationToken: Token);
                 Assert.Equal(legacyKey, Assert.Single(switched.ColdFiles));
                 Assert.Empty(switched.ColdParquetGlobs);
-                Assert.Equal("new-source", await ReadMarkerAsync(legacyKey));
+                Assert.Equal("new-source", await ReadMarkerAsync(manager, legacyKey));
             }
 
             await SaveAsync(string.Empty, string.Empty);
@@ -351,15 +518,24 @@ public sealed class S3ReadReloadTests
             var disabled = await resolver.ResolveAsync(DataDomain.Logs, day, day.AddDays(1), cancellationToken: Token);
             Assert.Empty(disabled.ColdFiles);
             Assert.Empty(disabled.ColdParquetGlobs);
+        }
 
-            Task<string> ReadMarkerAsync(string objectKey) => manager.QueryAsync(
-                "SELECT marker FROM read_parquet($path)", [new DuckDBParameter("path", objectKey)],
+        private async Task<byte[]> CreateMarkerAsync(DuckDbConnectionManager manager, string marker)
+        {
+            var path = Path.Combine(Root.FullName, "marker.parquet");
+            var destination = path.Replace("'", "''", StringComparison.Ordinal);
+            await manager.ExecuteWriteAsync($"COPY (SELECT $marker AS marker) TO '{destination}' (FORMAT PARQUET)",
+                [new DuckDBParameter("marker", marker)], Token);
+            return await File.ReadAllBytesAsync(path, Token);
+        }
+
+        private Task<string> ReadMarkerAsync(DuckDbConnectionManager manager, string path) => manager.QueryAsync(
+                "SELECT marker FROM read_parquet($path)", [new DuckDBParameter("path", path)],
                 async reader =>
                 {
                     Assert.True(await reader.ReadAsync(Token));
                     return reader.GetString(0);
                 }, Token);
-        }
 
         public async Task RunRetentionAfterRestartAsync()
         {
@@ -596,6 +772,15 @@ public sealed class S3ReadReloadTests
     private sealed class AcceptingSecretManager : IS3SecretManager
     {
         public Task ApplyS3SecretAsync(S3Options s3, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public async Task<S3Options> SaveAndApplyS3SecretAsync(Func<S3Options> buildOptions, Func<S3Options, Task> persist, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var s3 = buildOptions();
+            await persist(s3);
+            return s3;
+        }
+
         public Task TestConnectionAsync(S3Options s3, CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 }
