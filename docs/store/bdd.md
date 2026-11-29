@@ -346,6 +346,12 @@ Feature: 冷存档与三段保留（T512，契约 C4/C5）
     When Warm A 命中后 Warm B
     Then A/B 均落 data/cache/cold 镜像；容量超限后最久未访问的 A 被淘汰、B 存活；Invalidate 删除缓存
 
+  @STORE-COLD10 @auto:xunit
+  Scenario: 冷缓存预热按对象合并
+    Given 缓存未命中且同一对象被反复请求预热
+    When 该对象排队或正在下载，其他对象也请求预热
+    Then 同一对象只占一个预热位置，其他对象仍能入队；满队列丢弃及下载失败的对象可以在下次请求时重试
+
   @STORE-COLD3 @auto:xunit
   Scenario: 关键词候选分片裁剪（词项索引）
     Given 两天台账、仅 day1 有索引镜像（含 '超时'）

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Threading.Channels;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -28,8 +29,9 @@ public sealed class ColdCacheService : BackgroundService
     {
         SingleReader = true,
         SingleWriter = false,
-        FullMode = BoundedChannelFullMode.DropWrite,
+        FullMode = BoundedChannelFullMode.Wait,
     });
+    private readonly ConcurrentDictionary<string, byte> _pendingWarms = new(StringComparer.Ordinal);
     private readonly object _lock = new();
     private readonly Dictionary<string, CacheEntry> _entries = new(StringComparer.Ordinal);
     private long _totalBytes;
@@ -101,12 +103,24 @@ public sealed class ColdCacheService : BackgroundService
     /// <param name="objectKey">归档对象键.</param>
     public void Warm(string objectKey)
     {
-        if (!_settings.GetRuntime().ColdCache.Enabled || TryGetLocalPath(objectKey) != null)
+        if (!_settings.GetRuntime().ColdCache.Enabled || !_pendingWarms.TryAdd(objectKey, 0))
         {
             return;
         }
 
-        _queue.Writer.TryWrite(objectKey);
+        var queued = false;
+        try
+        {
+            // TryWrite 在满队列时返回 false，调用方仍直接读对象存储。
+            queued = TryGetLocalPath(objectKey) == null && _queue.Writer.TryWrite(objectKey);
+        }
+        finally
+        {
+            if (!queued)
+            {
+                _pendingWarms.TryRemove(objectKey, out _);
+            }
+        }
     }
 
     /// <summary>
@@ -149,7 +163,14 @@ public sealed class ColdCacheService : BackgroundService
                 await _queue.Reader.WaitToReadAsync(stoppingToken);
                 while (_queue.Reader.TryRead(out var objectKey))
                 {
-                    await DownloadAsync(objectKey, stoppingToken);
+                    try
+                    {
+                        await DownloadAsync(objectKey, stoppingToken);
+                    }
+                    finally
+                    {
+                        _pendingWarms.TryRemove(objectKey, out _);
+                    }
                 }
 
                 // 每批下载后检查容量（低于上限时为廉价判断；空闲期容量只增于下载/TryGet 重建两处，均已触发检查）
