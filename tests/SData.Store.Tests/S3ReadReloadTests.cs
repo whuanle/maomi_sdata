@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -6,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SData.Database;
+using SData.Database.Entities;
 using SData.Infra;
 using SData.Infra.Configuration;
 using SData.Infra.Exceptions;
@@ -57,15 +59,89 @@ public sealed class S3ReadReloadTests
     public async Task RetentionRefusesToDeleteAfterEndpointChangeOrDisable()
     {
         await using var fixture = await Fixture.StartAsync();
-        await fixture.Store.DeleteAsync(ObjectKey, fixture.Token);
+        var endpointKey = S3SecretBuilder.GetEndpointKey(fixture.Previous.Endpoint);
+        await Assert.ThrowsAsync<BusinessException>(() => fixture.Store.DeleteAsync(ObjectKey, fixture.Token));
+        await fixture.Store.DeleteArchivedAsync(ObjectKey, endpointKey, fixture.Token);
         Assert.Equal(1, fixture.Previous.DeleteCount);
         await fixture.SaveAsync(fixture.Replacement.Endpoint, "fixture-key");
-        await Assert.ThrowsAsync<BusinessException>(() => fixture.Store.DeleteAsync(ObjectKey, fixture.Token));
+        await Assert.ThrowsAsync<BusinessException>(() => fixture.Store.DeleteArchivedAsync(ObjectKey, endpointKey, fixture.Token));
         await fixture.SaveAsync(string.Empty, string.Empty);
-        await Assert.ThrowsAsync<BusinessException>(() => fixture.Store.DeleteAsync(ObjectKey, fixture.Token));
+        await Assert.ThrowsAsync<BusinessException>(() => fixture.Store.DeleteArchivedAsync(ObjectKey, endpointKey, fixture.Token));
         Assert.False(await fixture.Store.ExistsAsync(ObjectKey, fixture.Token));
         Assert.Equal(1, fixture.Previous.DeleteCount);
         Assert.Equal(0, fixture.Replacement.DeleteCount);
+    }
+
+    [Fact]
+    public async Task RetentionKeepsLegacyLedgerAfterEndpointChangeAndRestart()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        var previousRoot = AppConst.ContentRoot;
+        AppConst.ContentRoot = fixture.Root.FullName;
+        try
+        {
+            await fixture.AddExpiredArchiveAsync(ObjectKey);
+            await fixture.SaveAsync(fixture.Replacement.Endpoint, "fixture-key");
+
+            await fixture.RunRetentionAfterRestartAsync();
+
+            Assert.Equal(0, fixture.Previous.DeleteCount);
+            Assert.Equal(0, fixture.Replacement.DeleteCount);
+            Assert.Equal(new[] { ObjectKey }, await fixture.ReadArchiveKeysAsync());
+        }
+        finally
+        {
+            AppConst.ContentRoot = previousRoot;
+        }
+    }
+
+    [Fact]
+    public async Task RetentionDeletesOnlyObjectsAttributedToCurrentEndpoint()
+    {
+        const string previous = "s3://fixture-bucket/logs/previous.parquet";
+        const string current = "s3://fixture-bucket/logs/current.parquet";
+        await using var fixture = await Fixture.StartAsync();
+        var previousRoot = AppConst.ContentRoot;
+        AppConst.ContentRoot = fixture.Root.FullName;
+        try
+        {
+            await fixture.AddExpiredArchiveAsync(previous, fixture.Previous.Endpoint);
+            await fixture.AddExpiredArchiveAsync(current, fixture.Replacement.Endpoint);
+            await fixture.SaveAsync(fixture.Replacement.Endpoint, "fixture-key");
+
+            await fixture.RunRetentionAfterRestartAsync();
+
+            Assert.Equal(0, fixture.Previous.DeleteCount);
+            Assert.Equal(2, fixture.Replacement.DeleteCount);
+            Assert.Equal(new[] { previous }, await fixture.ReadArchiveKeysAsync());
+        }
+        finally
+        {
+            AppConst.ContentRoot = previousRoot;
+        }
+    }
+
+    [Fact]
+    public async Task ArchiveChecksAppliedRouteBeforeUploadAndRecordsActualEndpoint()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        var previousRoot = AppConst.ContentRoot;
+        AppConst.ContentRoot = fixture.Root.FullName;
+        try
+        {
+            var rows = await fixture.ArchiveMetricAfterSwitchAsync();
+
+            var remote = Assert.Single(rows, row => row.ObjectKey.StartsWith("s3://", StringComparison.Ordinal));
+            Assert.Equal(S3SecretBuilder.GetEndpointKey(fixture.Replacement.Endpoint), remote.S3EndpointKey);
+            Assert.Equal(1L, remote.RowCount);
+            Assert.Null(Assert.Single(rows, row => !row.ObjectKey.StartsWith("s3://", StringComparison.Ordinal)).S3EndpointKey);
+            Assert.Equal(0, fixture.Previous.ArchivedFiles);
+            Assert.Equal(1, fixture.Replacement.ArchivedFiles);
+        }
+        finally
+        {
+            AppConst.ContentRoot = previousRoot;
+        }
     }
 
     [Fact]
@@ -196,6 +272,86 @@ public sealed class S3ReadReloadTests
             }, Token);
         }
 
+        public async Task AddExpiredArchiveAsync(string objectKey, string? endpoint = null)
+        {
+            using var scope = _services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            db.ColdArchives.Add(new ColdArchiveEntity
+            {
+                Domain = "logs", Day = "20200101", ObjectKey = objectKey, RowCount = 1, ArchivedTime = DateTimeOffset.UtcNow,
+                S3EndpointKey = S3SecretBuilder.GetEndpointKey(endpoint),
+            });
+            await db.SaveChangesAsync(Token);
+        }
+
+        public async Task<string[]> ReadArchiveKeysAsync()
+        {
+            using var scope = _services.CreateScope();
+            return await scope.ServiceProvider.GetRequiredService<DatabaseContext>().ColdArchives
+                .OrderBy(x => x.ObjectKey).Select(x => x.ObjectKey).ToArrayAsync(Token);
+        }
+
+        public async Task RunRetentionAfterRestartAsync()
+        {
+            var settings = _services.GetRequiredService<ISystemSettingsProvider>();
+            var options = new SystemOptions { S3 = settings.GetS3() };
+            options.DuckDb.Path = Path.Combine(Root.FullName, "retention.duckdb");
+            // 此实例模拟 StoreInitializer 重启后按当前有效设置建立客户端。
+            using var restartedStore = new S3ObjectStore(settings, NullLogger<S3ObjectStore>.Instance);
+            var objects = new CompositeObjectStore(new LocalObjectStore(), restartedStore);
+            using var cache = new ColdCacheService(settings, new TuningState(), objects, NullLogger<ColdCacheService>.Instance);
+            await using var manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
+            await manager.InitializeAsync(Token);
+            var bootstrapper = new DuckDbSchemaBootstrapper(manager, NullLogger<DuckDbSchemaBootstrapper>.Instance);
+            await bootstrapper.ApplyAsync(Token);
+            var factory = _services.GetRequiredService<IServiceScopeFactory>();
+            var ledger = new ColdLedgerCache(factory, NullLogger<ColdLedgerCache>.Instance);
+            using var retention = new RetentionService(manager, options, settings, objects, cache, ledger, factory, NullLogger<RetentionService>.Instance);
+            await retention.RunOnceAsync(Token);
+        }
+
+        public async Task<ColdArchiveEntity[]> ArchiveMetricAfterSwitchAsync()
+        {
+            var settings = _services.GetRequiredService<ISystemSettingsProvider>();
+            var options = _services.GetRequiredService<SystemOptions>();
+            options.DuckDb.Path = Path.Combine(Root.FullName, "archive.duckdb");
+            await using var manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
+            await manager.InitializeAsync(Token);
+            var day = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            await manager.EnsureDayTablesAsync(TimeTables.MetricsPrefix, [day], Token);
+            await manager.ExecuteWriteAsync("INSERT INTO metrics_20200101 (name, ts, value, kind) VALUES ('fixture', TIMESTAMP '2020-01-01', 42, 'gauge')", cancellationToken: Token);
+            var factory = _services.GetRequiredService<IServiceScopeFactory>();
+            var ledger = new ColdLedgerCache(factory, NullLogger<ColdLedgerCache>.Instance);
+            using var archive = new ArchiveService(manager, options, settings, ledger, factory, NullLogger<ArchiveService>.Instance);
+
+            await SaveAsync(Replacement.Endpoint, "fixture-key");
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => archive.RunOnceAsync(Token));
+            Assert.Contains("S3 SECRET", failure.Message);
+            Assert.Empty(await ReadArchiveKeysAsync());
+            Assert.Equal(0, Previous.ArchivedFiles);
+            Assert.Equal(0, Replacement.ArchivedFiles);
+
+            await manager.ApplyS3SecretAsync(settings.GetS3(), Token);
+            Replacement.HoldUpload = true;
+            var archiveTask = Task.Run(() => archive.RunOnceAsync(Token), Token);
+            Task applyNext = Task.CompletedTask;
+            try
+            {
+                var first = await Task.WhenAny(archiveTask, Replacement.UploadStarted.Task).WaitAsync(Token);
+                Assert.Same(Replacement.UploadStarted.Task, first);
+                applyNext = manager.ApplyS3SecretAsync(options.S3, Token);
+                Assert.False(applyNext.IsCompleted);
+            }
+            finally
+            {
+                Replacement.ReleaseUpload.TrySetResult();
+                Assert.Equal(1, await archiveTask);
+                await applyNext;
+            }
+            using var scope = _services.CreateScope();
+            return await scope.ServiceProvider.GetRequiredService<DatabaseContext>().ColdArchives.ToArrayAsync(Token);
+        }
+
         public async ValueTask DisposeAsync()
         {
             Previous.Release.TrySetResult();
@@ -217,6 +373,8 @@ public sealed class S3ReadReloadTests
             {
                 S3 = new S3Options { Endpoint = Previous.Endpoint, Bucket = "fixture-bucket", AccessKey = "fixture-key", SecretKey = "fixture-secret" },
             };
+            options.Retention.Logs.HotDays = 1;
+            options.Retention.Logs.ColdDays = 1;
             _services = new ServiceCollection().AddLogging().AddSingleton(options)
                 .AddSingleton<IIdProvider>(new DefaultIdProvider(1))
                 .AddDbContext<DatabaseContext>(builder => builder.UseSqlite($"Data Source={path};Pooling=False"))
@@ -232,6 +390,8 @@ public sealed class S3ReadReloadTests
     private sealed class EndpointServer : IAsyncDisposable
     {
         private readonly WebApplication _app;
+        private readonly ConcurrentDictionary<string, byte[]> _objects = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, byte[]> _uploadParts = new(StringComparer.Ordinal);
         private int _gets;
         private int _heads;
         private int _deletes;
@@ -243,14 +403,70 @@ public sealed class S3ReadReloadTests
             builder.Logging.ClearProviders();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
             _app = builder.Build();
-            _app.MapMethods("/fixture-bucket/logs/{file}", ["GET", "HEAD", "DELETE"], async context =>
+            _app.MapMethods("/fixture-bucket/{**file}", ["GET", "HEAD", "DELETE", "POST", "PUT"], async context =>
             {
+                var key = context.Request.Path.Value!;
+                if (HttpMethods.IsPost(context.Request.Method))
+                {
+                    context.Response.ContentType = "application/xml";
+                    if (context.Request.Query.ContainsKey("uploads"))
+                    {
+                        await WaitForUploadReleaseAsync(context.RequestAborted);
+                        var uploadId = Guid.NewGuid().ToString("N");
+                        await context.Response.WriteAsync($"<InitiateMultipartUploadResult><UploadId>{uploadId}</UploadId></InitiateMultipartUploadResult>");
+                    }
+                    else
+                    {
+                        var uploadId = context.Request.Query["uploadId"].ToString();
+                        if (!_uploadParts.TryRemove(uploadId, out var bytes))
+                        {
+                            context.Response.StatusCode = StatusCodes.Status404NotFound;
+                            return;
+                        }
+
+                        _objects[key] = bytes;
+                        await context.Response.WriteAsync("<CompleteMultipartUploadResult><ETag>fixture-etag</ETag></CompleteMultipartUploadResult>");
+                    }
+
+                    return;
+                }
+
+                if (HttpMethods.IsPut(context.Request.Method))
+                {
+                    await WaitForUploadReleaseAsync(context.RequestAborted);
+                    using var bytes = new MemoryStream();
+                    await context.Request.Body.CopyToAsync(bytes, context.RequestAborted);
+                    if (context.Request.Query.TryGetValue("uploadId", out var uploadId))
+                    {
+                        _uploadParts[uploadId.ToString()] = bytes.ToArray();
+                    }
+                    else
+                    {
+                        _objects[key] = bytes.ToArray();
+                    }
+
+                    context.Response.Headers.ETag = "\"fixture-etag\"";
+                    return;
+                }
+
+                if ((HttpMethods.IsHead(context.Request.Method) || HttpMethods.IsGet(context.Request.Method)) &&
+                    _objects.TryGetValue(key, out var archived))
+                {
+                    await Results.File(archived, "application/octet-stream", enableRangeProcessing: true).ExecuteAsync(context);
+                    return;
+                }
+
                 if (HttpMethods.IsHead(context.Request.Method))
                 {
                     Interlocked.Increment(ref _heads);
                     if (context.Request.Headers.Authorization.ToString().Contains("Credential=rotated-key/", StringComparison.Ordinal))
                     {
                         Interlocked.Exchange(ref _rotatedKey, 1);
+                    }
+
+                    if (!key.EndsWith("/logs/sample.parquet", StringComparison.Ordinal))
+                    {
+                        context.Response.StatusCode = StatusCodes.Status404NotFound;
                     }
 
                     return;
@@ -278,11 +494,24 @@ public sealed class S3ReadReloadTests
         public int GetCount => Volatile.Read(ref _gets);
         public int HeadCount => Volatile.Read(ref _heads);
         public int DeleteCount => Volatile.Read(ref _deletes);
+        public int ArchivedFiles => _objects.Count;
         public bool UsedRotatedKey => Volatile.Read(ref _rotatedKey) == 1;
+        public bool HoldUpload { get; set; }
+        public TaskCompletionSource UploadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseUpload { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task StartAsync(CancellationToken cancellationToken) => _app.StartAsync(cancellationToken);
+
+        private async Task WaitForUploadReleaseAsync(CancellationToken cancellationToken)
+        {
+            if (HoldUpload)
+            {
+                UploadStarted.TrySetResult();
+                await ReleaseUpload.Task.WaitAsync(cancellationToken);
+            }
+        }
 
         public async ValueTask DisposeAsync()
         {

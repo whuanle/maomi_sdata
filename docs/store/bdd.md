@@ -274,6 +274,13 @@ Feature: DuckDB 观测数据存储
 
 Feature: 冷存档与三段保留（T512，契约 C4/C5）
 
+  @STORE-ARCH15 @auto:xunit
+  Scenario: 只有归档台账已证实的 S3 来源才能执行过期删除
+    Given S3 有来源未知的历史台账、来自旧端点的对象和来自当前端点的对象
+    When 切换端点并重启后运行过期清理
+    Then 仅当前端点匹配的主对象和索引可删除，其余台账和文件都保留
+    And 写入新归档前校验已应用的 DuckDB SECRET，写入、行数校验与台账登记使用同一端点
+
   @STORE-ARCH7 @auto:xunit
   Scenario: 一天热存期归档上一完整日期的数据
     Given 日志启用冷存储且本地保留一天，昨天与今天均有数据

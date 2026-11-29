@@ -22,6 +22,8 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     private SemaphoreSlim _queryLock;
     private readonly SemaphoreSlim _alertQueryLock = new(1, 1);
     private readonly SemaphoreSlim _maintenanceLock = new(1, 1);
+    private readonly SemaphoreSlim _s3SecretLock = new(1, 1);
+    private (string EndpointKey, string Bucket)? _appliedS3Route;
     private readonly ConcurrentDictionary<string, string[]> _logColumns = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _tables = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> _views = new(StringComparer.OrdinalIgnoreCase);
@@ -126,6 +128,24 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
         command.CommandText = sql;
         ApplyParameters(command, parameters);
         return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task<IDisposable> LockS3SecretsAsync(CancellationToken cancellationToken)
+    {
+        await _s3SecretLock.WaitAsync(cancellationToken);
+        return new ArchiveCoordination.Lease(() => _s3SecretLock.Release());
+    }
+
+    internal async Task<IDisposable> LockS3ArchiveRouteAsync(string? endpointKey, string bucket, CancellationToken cancellationToken)
+    {
+        var lease = await LockS3SecretsAsync(cancellationToken);
+        if (endpointKey is not null && _appliedS3Route == (endpointKey, bucket))
+        {
+            return lease;
+        }
+
+        lease.Dispose();
+        throw new InvalidOperationException("当前 S3 SECRET 与归档计划的端点或存储桶不一致，保留冻结批次待重试");
     }
 
     internal void RecordIngestAppend(long started) => _performanceMetrics.RecordIngestAppend(started);
@@ -438,7 +458,7 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     }
 
     /// <summary>
-    /// 按给定 S3 配置重建冷存储 SECRET（Endpoint/Bucket 为空时跳过 = 关闭冷层）.
+    /// 按给定 S3 配置重建冷存储 SECRET，停用时移除运行 SECRET.
     /// 初始化时按文件配置调用；设置页保存 S3 后由 <see cref="S3SecretManager"/> 调用实现立即生效.
     /// </summary>
     /// <param name="s3">S3 配置.</param>
@@ -446,18 +466,21 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     /// <returns>Task.</returns>
     public async Task ApplyS3SecretAsync(S3Options s3, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(s3.Endpoint) || string.IsNullOrWhiteSpace(s3.Bucket))
+        using var lease = await LockS3SecretsAsync(cancellationToken);
+        var endpointKey = S3SecretBuilder.GetEndpointKey(s3.GetConfiguredEndpoint());
+        if (endpointKey is null)
         {
-            return;
-        }
+            if (_appliedS3Route is not null)
+            {
+                await ExecuteWriteAsync("DROP SECRET IF EXISTS sdata_s3", cancellationToken: cancellationToken);
+                _appliedS3Route = null;
+            }
 
-        if (S3SecretBuilder.NormalizeEndpoint(s3.Endpoint).Length == 0)
-        {
-            _logger.LogWarning("S3 端点仅含协议头（{Endpoint}），无法构造 SECRET，冷层保持关闭", s3.Endpoint);
             return;
         }
 
         await ExecuteWriteAsync(S3SecretBuilder.BuildCreateSql("sdata_s3", s3), cancellationToken: cancellationToken);
+        _appliedS3Route = (endpointKey, s3.Bucket);
         _logger.LogInformation("S3 SECRET created for cold storage (bucket={Bucket}, endpoint={Endpoint})", s3.Bucket, s3.Endpoint);
     }
 
@@ -731,6 +754,7 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
 
         await _alertQueryLock.WaitAsync();
         await _maintenanceLock.WaitAsync();
+        await _s3SecretLock.WaitAsync();
         await _writeLock.WaitAsync();
         try
         {
@@ -744,6 +768,8 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
         {
             _writeLock.Release();
             _writeLock.Dispose();
+            _s3SecretLock.Release();
+            _s3SecretLock.Dispose();
             _maintenanceLock.Release();
             _maintenanceLock.Dispose();
             _alertQueryLock.Release();
