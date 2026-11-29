@@ -58,6 +58,12 @@ Feature: DuckDB 观测数据存储
     When 五秒内重复查询相同范围和条件，随后改变其中一个时间边界
     Then 相同查询可直接复用结果，改变边界的查询按新的完整范围执行
 
+  @STORE-PF21 @auto:xunit
+  Scenario: 成功写入后按入队时的预留量释放字节预算
+    Given 同一个记录对象在两次入队时的载荷长度不同
+    When 写入器成功提交包含两条队列项的事务
+    Then 两项按各自入队时的大小释放预算，缓冲字节归零
+
   @STORE-S39 @auto:xunit
   Scenario: DSL 查询可选列式响应
     Given 查询请求 columnar 为 true

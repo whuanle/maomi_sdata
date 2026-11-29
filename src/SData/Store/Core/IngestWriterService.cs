@@ -142,8 +142,10 @@ public class IngestWriterService : BackgroundService
         // 按（类型，天）分组；同一类型同一天复用表名，避免每条记录重复拼接字符串
         var groups = new Dictionary<(IngestKind Kind, string Table), List<object>>();
         var tableNames = new Dictionary<(IngestKind Kind, DateOnly Day), string>();
+        long reservedBytes = 0;
         foreach (var item in batch)
         {
+            reservedBytes += item.ReservedBytes;
             var time = GetTimestamp(item.Kind, item.Record);
             var day = DateOnly.FromDateTime(time.UtcDateTime);
             if (!tableNames.TryGetValue((item.Kind, day), out var table))
@@ -209,8 +211,10 @@ public class IngestWriterService : BackgroundService
 
             foreach (var group in groups)
             {
-                _buffer.MarkProcessed(group.Key.Kind, group.Value);
+                _buffer.MarkProcessed(group.Key.Kind, group.Value.Count);
             }
+
+            _buffer.ReleaseBufferedBytes(reservedBytes);
         }
         finally
         {
