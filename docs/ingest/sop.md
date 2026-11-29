@@ -36,6 +36,7 @@
 | ES Bulk 返回 200 且 `errors: true` | 按 `items` 原顺序核对状态。201 已入队，400 需修正请求，单项 429 稍后单独重试。顶层 429 携带 `Retry-After: 1`，可重试整条请求。 |
 | ES Bulk 解析开销 | 对照相同批大小、文档大小与换行格式的样本，分别记录解析分配和 HTTP 完整请求耗时。坏文档和单项背压可用固定动作顺序的回归核对。 |
 | C# OTLP protobuf 映射开销 | 使用同批大小和相同属性、事件的 protobuf 样本，对照已解码请求的处理器分配和完整 RPC 往返。资源、记录、事件和指标标签用长短交替样本核对字段。 |
+| OTLP JSON 属性写出开销 | 用相同点数、属性数量和嵌套形状对照每批托管分配。验证属性长短交替、多资源切换及 span 事件原文。 |
 | OTLP 指标标签或映射开销 | 用相同 gauge、sum 点数及点属性比例比较 JSON 与 protobuf 请求。按资源核对带点属性、仅服务名和无资源三种标签形状，另查 histogram 的 count/sum。 |
 | OTLP 请求 400 | 检查 JSON/AnyValue 形状、数值枚举与 Content-Type；protobuf 用 application/x-protobuf，gzip 内容须完整；JSON histogram count 使用数字 |
 | C# OTLP gRPC 成功但存在拒绝计数 | 按信号读取 `partialSuccess` 的拒绝计数，核对缓冲条数和字节预算及 writer 写入。性能对照固定三信号批大小，分别记录处理器开销和进程内 h2c 往返；DuckDB 落库独立验收。 |

@@ -25,10 +25,11 @@ public static class OtlpMetricParser
             return records;
         }
 
+        using var jsonOutput = new OtlpJsonOutput();
         foreach (var resourceMetric in resourceMetrics.EnumerateArray())
         {
             var resourceJson = resourceMetric.TryGetProperty("resource", out var resource) && resource.TryGetProperty("attributes", out var resourceAttributes)
-                ? OtlpJson.AttributesToJson(resourceAttributes)
+                ? OtlpJson.AttributesToJson(resourceAttributes, jsonOutput)
                 : null;
 
             if (!resourceMetric.TryGetProperty("scopeMetrics", out var scopeMetrics))
@@ -54,17 +55,17 @@ public static class OtlpMetricParser
 
                     if (metric.TryGetProperty("gauge", out var gauge) && gauge.TryGetProperty("dataPoints", out var gaugePoints))
                     {
-                        ParsePoints(gaugePoints, metricName, "gauge", labels ??= new OtlpMetricLabelFormatter(resourceJson), records);
+                        ParsePoints(gaugePoints, metricName, "gauge", labels ??= new OtlpMetricLabelFormatter(resourceJson), jsonOutput, records);
                     }
 
                     if (metric.TryGetProperty("sum", out var sum) && sum.TryGetProperty("dataPoints", out var sumPoints))
                     {
-                        ParsePoints(sumPoints, metricName, "sum", labels ??= new OtlpMetricLabelFormatter(resourceJson), records);
+                        ParsePoints(sumPoints, metricName, "sum", labels ??= new OtlpMetricLabelFormatter(resourceJson), jsonOutput, records);
                     }
 
                     if (metric.TryGetProperty("histogram", out var histogram) && histogram.TryGetProperty("dataPoints", out var histogramPoints))
                     {
-                        ParseHistogram(histogramPoints, metricName, records);
+                        ParseHistogram(histogramPoints, metricName, jsonOutput, records);
                     }
                 }
             }
@@ -73,7 +74,7 @@ public static class OtlpMetricParser
         return records;
     }
 
-    private static void ParsePoints(JsonElement points, string metricName, string kind, OtlpMetricLabelFormatter labels, List<MetricPointRecord> records)
+    private static void ParsePoints(JsonElement points, string metricName, string kind, OtlpMetricLabelFormatter labels, OtlpJsonOutput jsonOutput, List<MetricPointRecord> records)
     {
         foreach (var point in points.EnumerateArray())
         {
@@ -84,7 +85,7 @@ public static class OtlpMetricParser
             }
 
             var timestampMs = OtlpJson.UnixNanoToMs(Get(point, "timeUnixNano")) ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var pointLabels = point.TryGetProperty("attributes", out var attributes) ? OtlpJson.AttributesToJson(attributes) : null;
+            var pointLabels = point.TryGetProperty("attributes", out var attributes) ? OtlpJson.AttributesToJson(attributes, jsonOutput) : null;
 
             records.Add(new MetricPointRecord
             {
@@ -97,12 +98,12 @@ public static class OtlpMetricParser
         }
     }
 
-    private static void ParseHistogram(JsonElement points, string metricName, List<MetricPointRecord> records)
+    private static void ParseHistogram(JsonElement points, string metricName, OtlpJsonOutput jsonOutput, List<MetricPointRecord> records)
     {
         foreach (var point in points.EnumerateArray())
         {
             var timestampMs = OtlpJson.UnixNanoToMs(Get(point, "timeUnixNano")) ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var labelsJson = point.TryGetProperty("attributes", out var attributes) ? OtlpJson.AttributesToJson(attributes) ?? "{}" : "{}";
+            var labelsJson = point.TryGetProperty("attributes", out var attributes) ? OtlpJson.AttributesToJson(attributes, jsonOutput) ?? "{}" : "{}";
             if (point.TryGetProperty("count", out var count) && count.TryGetInt64(out var countValue))
             {
                 records.Add(new MetricPointRecord

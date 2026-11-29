@@ -14,36 +14,13 @@ public static class OtlpJson
     /// <returns>JSON 对象字符串；空返回 null.</returns>
     public static string? AttributesToJson(JsonElement element)
     {
-        if (element.ValueKind != JsonValueKind.Array || element.GetArrayLength() == 0)
+        if (!HasAttributes(element))
         {
             return null;
         }
 
-        using var buffer = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            writer.WriteStartObject();
-            foreach (var attribute in element.EnumerateArray())
-            {
-                var key = attribute.TryGetProperty("key", out var keyElement) ? keyElement.GetString() : null;
-                if (string.IsNullOrEmpty(key))
-                {
-                    continue;
-                }
-
-                if (!attribute.TryGetProperty("value", out var valueElement))
-                {
-                    writer.WriteNull(key);
-                    continue;
-                }
-
-                WriteAnyValue(writer, key, valueElement);
-            }
-
-            writer.WriteEndObject();
-        }
-
-        return System.Text.Encoding.UTF8.GetString(buffer.ToArray());
+        using var output = new OtlpJsonOutput();
+        return WriteAttributes(element, output);
     }
 
     /// <summary>
@@ -114,6 +91,39 @@ public static class OtlpJson
         }
 
         return "unknown";
+    }
+
+    internal static string? AttributesToJson(JsonElement element, OtlpJsonOutput output)
+    {
+        return HasAttributes(element) ? WriteAttributes(element, output) : null;
+    }
+
+    private static bool HasAttributes(JsonElement element) =>
+        element.ValueKind == JsonValueKind.Array && element.GetArrayLength() > 0;
+
+    private static string WriteAttributes(JsonElement element, OtlpJsonOutput output)
+    {
+        var writer = output.BeginDocument();
+        writer.WriteStartObject();
+        foreach (var attribute in element.EnumerateArray())
+        {
+            var key = attribute.TryGetProperty("key", out var keyElement) ? keyElement.GetString() : null;
+            if (string.IsNullOrEmpty(key))
+            {
+                continue;
+            }
+
+            if (!attribute.TryGetProperty("value", out var valueElement))
+            {
+                writer.WriteNull(key);
+                continue;
+            }
+
+            WriteAnyValue(writer, key, valueElement);
+        }
+
+        writer.WriteEndObject();
+        return output.FinishDocument();
     }
 
     private static void WriteAnyValue(Utf8JsonWriter writer, string key, JsonElement value)
