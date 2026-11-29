@@ -35,6 +35,65 @@ public class MqConsumptionTests
     }
 
     [Fact]
+    public async Task SnapshotsAndConsumptionQueriesSurviveConcurrentInstanceChanges()
+    {
+        const long stableId = 8_500_000_000_000_000_001;
+        const int changingInstances = 64;
+        using var stop = new CancellationTokenSource();
+        using var started = new Barrier(3);
+        MqRuntime.Start(stableId, [("logs", "exact")]);
+        MqRuntime.Connected(stableId);
+        var expectedSession = Assert.Single(MqRuntime.Snapshot(), item => item.InstanceId == stableId).SessionId;
+        var writerA = StartWriter(stableId + 1000);
+        var writerB = StartWriter(stableId + 2000);
+        try
+        {
+            var handler = new QueryMqConsumptionCommandHandler(new Settings(stableId), new History(stableId));
+            var query = new QueryMqConsumptionCommand();
+            started.SignalAndWait();
+            for (var index = 0; index < 1_024; index++)
+            {
+                var snapshot = MqRuntime.Snapshot();
+                Assert.Equal(expectedSession, Assert.Single(snapshot, item => item.InstanceId == stableId).SessionId);
+                for (var position = 1; position < snapshot.Count; position++)
+                {
+                    Assert.True(snapshot[position - 1].InstanceId < snapshot[position].InstanceId);
+                }
+
+                var response = await handler.Handle(query, CancellationToken.None);
+                Assert.Equal(2, response.Instances.Count);
+                Assert.Equal(expectedSession, response.Instances[0].SessionId);
+                Assert.Equal("idle", response.Instances[0].State);
+                Assert.Equal("logs", Assert.Single(response.Instances[0].Topics).Name);
+                Assert.Equal("disabled", response.Instances[1].State);
+            }
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await Task.WhenAll(writerA, writerB);
+            MqRuntime.Remove(stableId);
+        }
+
+        Task StartWriter(long firstId) => Task.Factory.StartNew(() =>
+        {
+            started.SignalAndWait();
+            while (!stop.IsCancellationRequested)
+            {
+                for (var index = 0; index < changingInstances; index++)
+                {
+                    MqRuntime.Start(firstId + index, [("changing", "exact")]);
+                }
+
+                for (var index = 0; index < changingInstances; index++)
+                {
+                    MqRuntime.Remove(firstId + index);
+                }
+            }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
+
+    [Fact]
     public void HistoryRequiresPairedBoundedRange()
     {
         var validator = new InlineValidator<QueryMqConsumptionCommand>();

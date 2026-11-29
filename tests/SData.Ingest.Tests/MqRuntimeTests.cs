@@ -33,9 +33,18 @@ public class MqRuntimeTests
             Assert.Equal(1, topic.ParseFailures);
             Assert.NotNull(topic.LastError);
             Assert.Equal(121 / 60d, topic.MessagesPerSecond);
+            Assert.Equal(243 / 60d, topic.RecordsPerSecond);
+            Assert.Equal(1210 / 60d, topic.BytesPerSecond);
+            var beforeReceive = MqRuntime.Snapshot(DateTimeOffset.UtcNow.AddMinutes(-2)).Single(x => x.InstanceId == id);
+            Assert.Equal(0, beforeReceive.Topics[0].MessagesPerSecond);
+            Assert.Equal(0, beforeReceive.Topics[0].RecordsPerSecond);
+            Assert.Equal(0, beforeReceive.Topics[0].BytesPerSecond);
             var expired = MqRuntime.Snapshot(DateTimeOffset.UtcNow.AddMinutes(2)).Single(x => x.InstanceId == id);
             Assert.Equal("error", expired.State);
             Assert.Equal(0, expired.Topics[0].MessagesPerSecond);
+            Assert.Equal(0, expired.Topics[0].RecordsPerSecond);
+            Assert.Equal(0, expired.Topics[0].BytesPerSecond);
+            Assert.Equal(1210, expired.Topics[0].ReceivedBytes);
             Assert.Equal(243, expired.PersistedRecords);
             MqRuntime.Confirmed(id, "logs-", "prefix", 121);
             Assert.Null(MqRuntime.Snapshot().Single(x => x.InstanceId == id).Topics[0].LastError);
