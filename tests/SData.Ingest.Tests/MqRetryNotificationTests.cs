@@ -797,6 +797,69 @@ public class MqRetryNotificationTests
     }
 
     [Fact]
+    public async Task ReconcileDetectsInPlaceFileRuleChangesWithReusableFingerprints()
+    {
+        const long firstId = 8_700_000_000_000_000_560;
+        const long secondId = firstId + 1;
+        var parser = new MqParserOptions { Pattern = "(?<msg>甲)", SeverityMap = new() { ["级别"] = "INFO" } };
+        var options = new SystemOptions
+        {
+            Mq = [
+                new()
+                {
+                    Id = firstId, Enabled = true, BootstrapServers = "unused",
+                    Topics = [new() { Name = "规则\"甲", Format = MqLogFormat.Regex, Parser = parser }],
+                },
+                new()
+                {
+                    Id = secondId, Enabled = true, BootstrapServers = "unused",
+                    Topics = [new() { Name = "other" }],
+                },
+            ],
+        };
+        var originalFingerprints = MqConsumerManagerService.ComputeDesired(options.Mq);
+        foreach (var instance in options.Mq)
+        {
+            Assert.Equal(originalFingerprints[instance.Id].Fingerprint,
+                JsonSerializer.Serialize(instance, MqInstanceFingerprintJsonContext.Default.MqInstanceOptions));
+        }
+
+        using var manager = new MqConsumerManagerService(SystemSettingsProvider.FileOnly(options),
+            new SData.Store.IngestBuffer(new SData.Store.TuningState()), new MqLogDecoder(new SData.Ingest.Services.OtlpProtoParserService()),
+            NullLogger<MqConsumerManagerService>.Instance);
+        var entries = (Dictionary<string, Func<MqInstanceOptions, CancellationToken, Task>>)typeof(MqConsumerManagerService)
+            .GetField("_consumerEntries", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(manager)!;
+        entries["kafka"] = (_, token) => Task.Delay(Timeout.Infinite, token);
+        try
+        {
+            await manager.ReconcileAsync();
+            var first = Session(firstId);
+            var second = Session(secondId);
+            await manager.ReconcileAsync();
+            Assert.Equal(first, Session(firstId));
+            Assert.Equal(second, Session(secondId));
+
+            parser.Pattern = "(?<msg>乙)";
+            await manager.ReconcileAsync();
+            Assert.NotEqual(first, Session(firstId));
+            Assert.Equal(second, Session(secondId));
+
+            first = Session(firstId);
+            options.Mq[1].Topics[0].Service = "new service";
+            await manager.ReconcileAsync();
+            Assert.Equal(first, Session(firstId));
+            Assert.NotEqual(second, Session(secondId));
+        }
+        finally
+        {
+            options.Mq.Clear();
+            await manager.ReconcileAsync();
+        }
+
+        static string Session(long id) => MqRuntime.Snapshot().Single(item => item.InstanceId == id).SessionId;
+    }
+
+    [Fact]
     public async Task ReconcileReusesSavedConfigurationAndRestartsOnlyTheChangedInstance()
     {
         const long firstId = 8_700_000_000_000_000_550;
