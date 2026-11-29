@@ -46,25 +46,6 @@ public static class EsBulkParser
         return result;
     }
 
-    /// <summary>
-    /// 逐条入缓冲（控制器 429 背压决策的纯函数形态）.
-    /// </summary>
-    /// <param name="result">解析结果.</param>
-    /// <param name="enqueue">单条入缓冲委托（false = 缓冲满）.</param>
-    /// <returns>false = 任一条缓冲满，整批应拒绝（HTTP 429）.</returns>
-    public static bool EnqueueAll(EsBulkParseResult result, Func<SData.Store.Models.LogRecord, bool> enqueue)
-    {
-        foreach (var item in result.Items)
-        {
-            if (item.Success && !enqueue(item.Record!))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
     private static EsBulkItem ParseActionLine(EsBulkParseResult result, string line, string? urlIndex)
     {
         var item = new EsBulkItem();
@@ -268,7 +249,4 @@ public class EsBulkParserService : IEsBulkParser
 {
     /// <inheritdoc/>
     public EsBulkParseResult Parse(string ndjson, string? urlIndex = null) => EsBulkParser.Parse(ndjson, urlIndex);
-
-    /// <inheritdoc/>
-    public bool EnqueueAll(EsBulkParseResult result, Func<SData.Store.Models.LogRecord, bool> enqueue) => EsBulkParser.EnqueueAll(result, enqueue);
 }

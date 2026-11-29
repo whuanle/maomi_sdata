@@ -33,6 +33,7 @@
 | 401 | 缺失、错误、停用或已撤销的接入 Key；服务器推送始终要求凭据 |
 | 429 partialSuccess | 缓冲满：调大 `Ingest:BufferCapacity`，检查落库是否受阻（看 writer 日志） |
 | 429 且 Retry-After | 字节预算或条数预算超限：先检查 `SData:Ingest:BufferByteBudgetBytes`（默认 256 MiB）与 `BufferCapacity`，确认缓冲落库恢复后再重试，不删除 WAL |
+| ES Bulk 返回 200 且 `errors: true` | 按 `items` 原顺序核对状态。201 已入队，400 需修正请求，单项 429 稍后单独重试。顶层 429 携带 `Retry-After: 1`，可重试整条请求。 |
 | OTLP 请求 400 | 检查 JSON/AnyValue 形状、数值枚举与 Content-Type；protobuf 用 application/x-protobuf，gzip 内容须完整；JSON histogram count 使用数字 |
 | Go OTLP 请求 413 / gRPC ResourceExhausted | 请求超过体积上限，减小批次；压缩请求按解压后大小检查，不能依靠高压缩比绕过 |
 | 数据延迟可见 | 缓冲批量 ~200ms 落库属正常 |
