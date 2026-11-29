@@ -174,9 +174,12 @@ public class ArchiveService : BackgroundService
         {
             var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
             var marker = "/" + batchId + "/";
-            var published = await db.ColdArchives.AsNoTracking()
-                .Where(x => x.Domain == domainName && x.ObjectKey.Contains(marker))
-                .ToListAsync(cancellationToken);
+            var sameDomain = db.ColdArchives.AsNoTracking().Where(x => x.Domain == domainName);
+            var publishedQuery = batchId.Length == 32 && Guid.TryParseExact(batchId, "N", out _)
+                ? sameDomain.Where(x => x.LookupBatchId == batchId)
+                    .Concat(sameDomain.Where(x => x.LookupBatchId == null && x.ObjectKey.Contains(marker)))
+                : sameDomain.Where(x => x.ObjectKey.Contains(marker));
+            var published = await publishedQuery.ToListAsync(cancellationToken);
             if (published.Count != 0)
             {
                 await _ledgerCache.EnsureLoadedAsync(cancellationToken);
@@ -454,6 +457,7 @@ public class ArchiveService : BackgroundService
                 Domain = domainName,
                 Day = dayString,
                 ObjectKey = objectKey,
+                LookupBatchId = ColdArchiveEntity.FindLookupBatchId(objectKey),
                 S3EndpointKey = objectKey.StartsWith("s3://", StringComparison.Ordinal) ? s3EndpointKey : null,
                 RowCount = rowCount,
                 ArchivedTime = DateTimeOffset.UtcNow,

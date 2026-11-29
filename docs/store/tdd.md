@@ -66,4 +66,5 @@
 | @STORE-COLD20 | `BlockedLegacyTraceFreezePreservesIndexesAndAllowsRetryAfterRestart`、`LegacyTraceFreezeKeepsArchivedRowsAndReleasesHotIndexName` | 实际旧宽表复现额外 ART 索引阻塞，覆盖失败、取消、重启、重试和活动日表重建 |
 | @STORE-COLD21 | `ArchiveSweepIsolationTests` | 实际 DuckDB、SQLite 和 Parquet 验证单批失败、同日迟到数据延后、其他日期与域继续、合并报告多批错误、取消及重试无重复发布 |
 | @STORE-COLD22 | `ArchiveWarmsColdLedgerBeforeTakingSourceWriteLease`、`ArchivePublishesOnlyItsBatchAndPreservesPreviousSnapshotAndSuppression`、`ArchiveRecoversPersistedBatchAfterCancellationBeforePublication` | SQLite 拦截计数与并发源读取验证首次加载不占写锁、单批发布、隐藏对象、全量刷新和提交后取消恢复 |
+| @STORE-COLD23 | `SchemaReconcilerBackfillsBatchLookupAndInvalidatesChangedObjectKeys`、`StandardBatchLookupRecoversHistoricalRowAcrossDates`、`ManuallyRestoredNonstandardBatchKeepsHistoricalLedgerLookup` | SQLite 验证存量表缺列及索引时迁移、单一标记和模糊键、外部修改后失效，以及实际归档对跨日期与非标准历史批次的恢复 |
 | 四类归档、迟到补报、失败重试与重启恢复 | `ArchiveLifecycleTests.cs` + Store 全量；设置页/API 测试 | 2026-11-19：Store 153/153、Metrics 46/46，前端相关 7/7，前端构建通过；未重启部署新后端，真实 S3 四类验收待部署 |

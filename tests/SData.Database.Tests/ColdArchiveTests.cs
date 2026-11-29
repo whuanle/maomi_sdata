@@ -84,6 +84,57 @@ public class ColdArchiveTests : IDisposable
         Assert.Null(history.S3EndpointKey);
     }
 
+    [Fact]
+    public async Task SchemaReconcilerBackfillsBatchLookupAndInvalidatesChangedObjectKeys()
+    {
+        const string indexName = "IX_ColdArchives_Domain_lookup_batch_id";
+        const string batchId = "a3a2efc622ef4bfa8900de678df6b08e";
+        const string anotherBatch = "e685ab5233ce4f16986783e3cb641e6c";
+        var freshIndex = await _dbContext.Database.SqlQuery<int>(
+            $"""SELECT COUNT(*) AS "Value" FROM pragma_index_list('ColdArchives') WHERE name = {indexName} AND "unique" = 0""")
+            .SingleAsync();
+        Assert.Equal(1, freshIndex);
+        var single = Add($"data/cold/logs/{batchId}/imported/20200101.parquet");
+        var repeated = Add($"data/cold/logs/{batchId}/{batchId}/20200101.parquet");
+        var ambiguous = Add($"s3://bucket/{anotherBatch}/logs/{batchId}/20200101.parquet");
+        var unmarked = Add("data/cold/logs/20200101.parquet");
+        await _dbContext.SaveChangesAsync();
+        _dbContext.ChangeTracker.Clear();
+        await _dbContext.Database.ExecuteSqlRawAsync("""DROP TRIGGER "TR_ColdArchives_InvalidateLookupBatch" """);
+        await _dbContext.Database.ExecuteSqlRawAsync("""DROP INDEX "IX_ColdArchives_Domain_lookup_batch_id" """);
+        await _dbContext.Database.ExecuteSqlRawAsync("""ALTER TABLE "ColdArchives" DROP COLUMN "lookup_batch_id" """);
+
+        SchemaReconciler.Apply(_dbContext, NullLogger.Instance);
+        SchemaReconciler.Apply(_dbContext, NullLogger.Instance);
+
+        var indexedColumns = await _dbContext.Database.SqlQuery<string>(
+            $"""SELECT name AS "Value" FROM pragma_index_info({indexName}) ORDER BY seqno""")
+            .ToListAsync();
+        Assert.Equal(["Domain", "lookup_batch_id"], indexedColumns);
+        Assert.Equal(batchId, await LookupAsync(single.Id));
+        Assert.Equal(batchId, await LookupAsync(repeated.Id));
+        Assert.Equal("<fallback>", await LookupAsync(ambiguous.Id));
+        Assert.Equal(string.Empty, await LookupAsync(unmarked.Id));
+        Assert.Equal(4, await _dbContext.ColdArchives.CountAsync());
+
+        await _dbContext.Database.ExecuteSqlInterpolatedAsync(
+            $"""UPDATE "ColdArchives" SET "ObjectKey" = {$"data/cold/logs/{anotherBatch}/20200101.parquet"} WHERE "Id" = {single.Id}""");
+        Assert.Equal("<fallback>", await LookupAsync(single.Id));
+
+        ColdArchiveEntity Add(string path)
+        {
+            var row = new ColdArchiveEntity
+            {
+                Domain = "logs", Day = "20200101", ObjectKey = path, RowCount = 1,
+            };
+            _dbContext.ColdArchives.Add(row);
+            return row;
+        }
+
+        Task<string> LookupAsync(long id) => _dbContext.Database.SqlQuery<string>(
+            $"""SELECT COALESCE("lookup_batch_id", '<fallback>') AS "Value" FROM "ColdArchives" WHERE "Id" = {id}""").SingleAsync();
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
