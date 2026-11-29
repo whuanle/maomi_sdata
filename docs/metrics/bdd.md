@@ -88,6 +88,13 @@ Feature: 指标查询
     Then 普通选择器先为每条序列取桶末样本，速率先为每条序列计算所在窗口
     And 聚合只比较同一桶的结果，保留分组标签和实际桶结束时间
 
+  @METRICS-PROM13 @auto:xunit
+  Scenario: PromQL 聚合保留与存储字段同名的分组标签
+    Given 序列同时有 name、labels、__name__ 标签，labels 的值可以是普通字符串或 JSON 文本
+    When 按这些标签做普通聚合或排名
+    Then 即时和范围结果保留三个独立标签及其原始字符串值
+    And 聚合值、时间和分组身份各自保留
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列
