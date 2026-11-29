@@ -121,6 +121,96 @@ public class MqRetryNotificationTests
         Assert.Equal(3, sender.Messages.Count);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SqliteFailureIsolatesTheChannelAndProtectsDurableReservations(bool afterSend)
+    {
+        const long id = 8_700_000_000_000_000_001;
+        var directory = Directory.CreateTempSubdirectory("sdata-notification-retry-");
+        var settings = new Settings(id);
+        settings.Instance.NotificationChannelIds = ["1", "2", "3"];
+        var sender = new Sender();
+        try
+        {
+            await using var services = new ServiceCollection()
+                .AddDbContext<DatabaseContext>(builder => builder.UseSqlite("Data Source=" + Path.Combine(directory.FullName, "test.db")))
+                .AddSingleton<INotificationSender>(sender).BuildServiceProvider();
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                await db.Database.EnsureCreatedAsync();
+                db.NotificationChannels.AddRange(Enumerable.Range(1, 3).Select(value => new NotificationChannelEntity
+                {
+                    Id = value, Enabled = true, Name = $"fixture-{value}", Type = "webhook", ProtectedConfig = "unused",
+                }));
+                await db.SaveChangesAsync();
+                if (afterSend)
+                {
+                    await db.Database.ExecuteSqlRawAsync("""
+                        CREATE TRIGGER fault AFTER UPDATE OF delivery_status ON mq_notification_state
+                        WHEN NEW.topic = 'faulty' AND NEW.channel_id = 2 AND NEW.delivery_status = 'failed'
+                        BEGIN SELECT RAISE(ABORT, 'fixture completion failure'); END
+                        """);
+                }
+                else
+                {
+                    await db.Database.ExecuteSqlRawAsync("""
+                        CREATE TRIGGER fault BEFORE INSERT ON mq_notification_state
+                        WHEN NEW.topic = 'faulty' AND NEW.channel_id = 2
+                        BEGIN SELECT RAISE(ABORT, 'fixture reservation failure'); END
+                        """);
+                }
+            }
+
+            using var worker = new MqNotificationWorker(services.GetRequiredService<IServiceScopeFactory>(),
+                settings, new DefaultIdProvider(1), NullLogger<MqNotificationWorker>.Instance);
+            MqFailureEvents.Publish(new(id, "faulty", "parse", "bad", "fixture", DateTimeOffset.UtcNow));
+            MqFailureEvents.Publish(new(id, "healthy", "parse", "bad", "fixture", DateTimeOffset.UtcNow));
+            await worker.RunOnceAsync(default);
+
+            Assert.Equal(new long[] { 1, 2, 3 }, ChannelsFor("healthy"));
+            Assert.Equal(afterSend ? new long[] { 1, 2, 3 } : [1, 3], ChannelsFor("faulty"));
+            if (afterSend)
+            {
+                Assert.Contains(MqNotificationRuntime.Snapshot(), item => item.InstanceId == id &&
+                    item.Topic == "faulty" && item.ChannelId == "2" && item.Status == "unknown");
+            }
+
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                await db.Database.ExecuteSqlRawAsync("DROP TRIGGER fault");
+            }
+
+            await worker.RunOnceAsync(default);
+            await worker.RunOnceAsync(default);
+            Assert.Equal(new long[] { 1, 2, 3 }, ChannelsFor("faulty"));
+            Assert.Equal(new long[] { 1, 2, 3 }, ChannelsFor("healthy"));
+            await using var readScope = services.CreateAsyncScope();
+            var store = readScope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            var state = await store.MqNotificationStates.SingleAsync(item => item.Topic == "faulty" && item.ChannelId == 2);
+            Assert.Equal(afterSend ? "sending" : "failed", state.DeliveryStatus);
+            Assert.Equal(0, state.SuppressedCount);
+            if (afterSend)
+            {
+                MqFailureEvents.Publish(new(id, "faulty", "parse", "bad", "fixture", DateTimeOffset.UtcNow));
+                await worker.RunOnceAsync(default);
+                Assert.Equal(new long[] { 1, 2, 3 }, ChannelsFor("faulty"));
+                Assert.Contains(MqNotificationRuntime.Snapshot(), item => item.InstanceId == id &&
+                    item.Topic == "faulty" && item.ChannelId == "2" && item.Status == "unknown" && item.SuppressedCount == 1);
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory.FullName, recursive: true);
+        }
+
+        long[] ChannelsFor(string topic) => sender.Deliveries
+            .Where(item => item.Message.Body.Contains($"主题：{topic}\n"))
+            .Select(item => item.ChannelId).Order().ToArray();
+    }
+
     [Fact]
     public async Task ImmediateRetryCoalescesRequestsAndNeverOverlapsConsumers()
     {
@@ -174,9 +264,12 @@ public class MqRetryNotificationTests
     private sealed class Sender : INotificationSender
     {
         public List<NotificationMessage> Messages { get; } = [];
+
+        public List<(long ChannelId, NotificationMessage Message)> Deliveries { get; } = [];
         public Task<NotificationSendResult> SendAsync(long channelId, NotificationMessage message, CancellationToken token)
         {
             Messages.Add(message);
+            Deliveries.Add((channelId, message));
             return Task.FromResult(new NotificationSendResult(false, "fake delivery failure"));
         }
     }

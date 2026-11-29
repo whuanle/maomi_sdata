@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 namespace SData.Ingest;
 
 /// <summary>有界合并事件，不保存载荷；通知故障不阻塞消费.</summary>
@@ -7,7 +5,7 @@ public record MqFailureEvent(long InstanceId, string Topic, string Stage, string
 
 public static class MqFailureEvents
 {
-    private static readonly ConcurrentDictionary<(long, string), MqFailureEvent> Pending = new();
+    private static readonly Dictionary<(long, string), MqFailureEvent> Pending = new();
     private static readonly object Gate = new();
 
     public static void Publish(MqFailureEvent item) => TryPublish(item);
@@ -38,9 +36,22 @@ public static class MqFailureEvents
     {
         lock (Gate)
         {
-            var result = new List<MqFailureEvent>();
-            foreach (var key in Pending.Keys.Take(maximum))
-                if (Pending.TryRemove(key, out var item)) result.Add(item);
+            if (maximum <= 0 || Pending.Count == 0)
+            {
+                return [];
+            }
+
+            var result = new List<MqFailureEvent>(Math.Min(maximum, Pending.Count));
+            foreach (var (key, item) in Pending)
+            {
+                result.Add(item);
+                Pending.Remove(key);
+                if (result.Count == maximum)
+                {
+                    break;
+                }
+            }
+
             return result;
         }
     }

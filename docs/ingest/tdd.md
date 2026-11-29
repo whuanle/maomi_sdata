@@ -47,6 +47,7 @@
 | @INGEST-MQ-RUNTIME-UPDATES | `MqRuntimeTests.UpdatesKeepRuleKeysAndConcurrentPersistenceWaitsIndependent` | 2026-11-30 基线及候选通过；覆盖同名不同匹配方式、区分大小写、并发累计、逆序结束和重复释放。154 真实写入器核对接收、提交回执和确认计数 |
 | @INGEST-MQ-SAMPLER-SESSION | `MqConsumptionSamplerTests` | 2026-11-30 基线复现重启后继承 2 个缺口。候选覆盖同会话累计、重启清零、重试和移除规则；154 真实缓冲及 DuckDB 回读核对两个会话 |
 | @INGEST-MQ-SAMPLER-DIAGNOSTICS | `MqConsumptionSamplerTests.PreservesDiagnosticAndCounterSnapshotWhenRuntimeChangesBeforeEnqueue` | 2026-11-30 基线及候选均通过。核对同名不同匹配模式、故障恢复时的快照隔离和实例通知去重；154 真实 DuckDB 回读核对故障以及重启后样本的历史 JSON |
+| @INGEST-MQ-DELIVERY-RETRY | `MqRetryNotificationTests.SqliteFailureIsolatesTheChannelAndProtectsDurableReservations` | 2026-11-30 使用真实 SQLite 触发器复现基线整轮中断；候选验证预留前按渠道重试，结果写入失败显示未知，已预留的渠道保持冷却 |
 | @INGEST-MQ-WRITER-INCIDENT | `MqConsumptionSamplerTests.WriterIncident*` | 2026-11-30 基线复现后到实例漏报、队列满后不重试。候选覆盖首个与后到实例、同类重试、分类变化、故障恢复和事件队列腾位。154 真实写入器复现写入失败并成功恢复 |
 | @INGEST-MQ-SNAPSHOT | `MqConsumptionTests.SnapshotsAndConsumptionQueriesSurviveConcurrentInstanceChanges`、`MqRuntimeTests.WindowExpiresWithoutLosingSessionCounters` | 2026-11-30 未修改基线复现，候选本地通过 102 项，154 Linux 通过 101 项并跳过 1 项 macOS 专属用例。覆盖并发增删、快照排序、配置过滤、窗口速率与会话累计值 |
 | @INGEST-MQ9 | 解析预览器：`MqLogDecoderTests.Previewer_RegexSample_ReturnsRecordsOrError`（命中 Success / 未命中 _parse_error） | 通过（2026-11-17） |

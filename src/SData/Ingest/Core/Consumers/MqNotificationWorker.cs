@@ -1,9 +1,11 @@
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using SData.Database;
 using SData.Database.Entities;
+using SData.Infra.Configuration;
 using SData.Infra.Services;
 using SData.Settings;
 
@@ -13,6 +15,10 @@ namespace SData.Ingest.Consumers;
 public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsProvider settings,
     IIdProvider ids, ILogger<MqNotificationWorker> logger) : BackgroundService
 {
+    private const int BatchSize = 100;
+    private readonly Queue<PendingDelivery> _pending = new();
+    private int _running;
+
     public static bool Reserve(MqNotificationStateEntity state, DateTimeOffset now, int minutes, long count)
     {
         if (now < state.SuppressedUntil)
@@ -49,63 +55,157 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
 
     public async Task RunOnceAsync(CancellationToken token)
     {
-        var instances = settings.GetMqInstances().Where(x => x.AlertsEnabled && x.Enabled).ToDictionary(x => x.Id);
-        foreach (var failure in MqFailureEvents.Drain(100))
+        if (Interlocked.CompareExchange(ref _running, 1, 0) != 0)
         {
-            if (!instances.TryGetValue(failure.InstanceId, out var instance)) continue;
-            foreach (var channel in instance.NotificationChannelIds.Distinct())
+            return;
+        }
+
+        try
+        {
+            var instances = settings.GetMqInstances().Where(instance => instance.AlertsEnabled && instance.Enabled)
+                .ToDictionary(instance => instance.Id);
+            foreach (var failure in MqFailureEvents.Drain(Math.Max(0, BatchSize - _pending.Count)))
             {
-                if (!long.TryParse(channel, out var channelId)) continue;
-                await using var scope = scopes.CreateAsyncScope();
-                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-                var state = await db.MqNotificationStates.SingleOrDefaultAsync(x =>
-                    x.InstanceId == instance.Id && x.Topic == failure.Topic && x.ChannelId == channelId, token);
-                if (state == null)
+                if (!instances.TryGetValue(failure.InstanceId, out var instance))
                 {
-                    if (await db.MqNotificationStates.CountAsync(token) >= 4096)
-                    {
-                        MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, null, 0, "capacity");
-                        continue;
-                    }
-                    state = new MqNotificationStateEntity { Id = ids.GetLongId(), InstanceId = instance.Id, Topic = failure.Topic, ChannelId = channelId };
-                    db.MqNotificationStates.Add(state);
-                }
-                if (!await db.NotificationChannels.AnyAsync(x => x.Id == channelId && x.Enabled, token))
-                {
-                    state.DeliveryStatus = "disabled";
-                    await db.SaveChangesAsync(token);
-                    MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, state.SuppressedUntil, state.SuppressedCount, "disabled");
-                    continue;
-                }
-                var suppressed = state.SuppressedCount;
-                var send = Reserve(state, DateTimeOffset.UtcNow, Math.Clamp(instance.AlertCooldownMinutes, 1, 1440), failure.Count);
-                state.LastFailureId = failure.Code;
-                await db.SaveChangesAsync(token);
-                if (!send)
-                {
-                    MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, state.SuppressedUntil, state.SuppressedCount, state.DeliveryStatus);
                     continue;
                 }
 
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                deadline.CancelAfter(TimeSpan.FromSeconds(12));
+                foreach (var channel in instance.NotificationChannelIds.Distinct())
+                {
+                    if (long.TryParse(channel, out var channelId))
+                    {
+                        _pending.Enqueue(new(failure, channel, channelId));
+                    }
+                }
+            }
+
+            Exception? firstFailure = null;
+            for (var remaining = _pending.Count; remaining > 0; remaining--)
+            {
+                token.ThrowIfCancellationRequested();
+                var delivery = _pending.Dequeue();
+                if (!instances.TryGetValue(delivery.Failure.InstanceId, out var instance)
+                    || !instance.NotificationChannelIds.Contains(delivery.Channel, StringComparer.Ordinal))
+                {
+                    continue;
+                }
+
                 try
                 {
-                    var sender = scope.ServiceProvider.GetRequiredService<INotificationSender>();
-                    var result = await sender.SendAsync(channelId, new NotificationMessage
-                    {
-                        Title = "SData 消费失败：" + instance.Name,
-                        Body = $"实例：{instance.Name}\n队列/主题：{(failure.Topic.Length == 0 ? "实例连接" : failure.Topic)}\n阶段：{failure.Stage}\n原因：{failure.Reason}\n时间：{failure.At:O}\n本批失败：{failure.Count}；上个窗口抑制：{suppressed}\n失败消息保持未确认并按配置退避重试；完整解析和落库前不会推进消费位置。",
-                        Level = "error", Time = failure.At, Link = "/log-consumption",
-                    }, deadline.Token);
-                    state.DeliveryStatus = result.Success ? "sent" : "failed";
+                    await DeliverAsync(instance, delivery, token);
                 }
-                catch (OperationCanceledException) when (!token.IsCancellationRequested) { state.DeliveryStatus = "timeout"; }
-                catch (Exception) when (!token.IsCancellationRequested) { state.DeliveryStatus = "failed"; }
-                state.SuppressedCount = Math.Max(0, failure.Count - 1);
-                await db.SaveChangesAsync(token);
-                MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, state.SuppressedUntil, state.SuppressedCount, state.DeliveryStatus);
+                catch (Exception exception)
+                {
+                    if (!delivery.Handled)
+                    {
+                        _pending.Enqueue(delivery);
+                    }
+
+                    if (exception is OperationCanceledException && token.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+
+                    firstFailure ??= exception;
+                    if (IsDatabaseBusy(exception))
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if (firstFailure is not null)
+            {
+                logger.LogWarning(firstFailure, "消费告警部分处理失败，待下一轮处理的渠道任务 {PendingCount}", _pending.Count);
             }
         }
+        finally
+        {
+            Volatile.Write(ref _running, 0);
+        }
+    }
+
+    private static bool IsDatabaseBusy(Exception exception)
+        => (exception is DbUpdateException ? exception.InnerException : exception) is SqliteException
+            { SqliteErrorCode: 5 or 6 }; // SQLITE_BUSY / SQLITE_LOCKED
+
+    private async Task DeliverAsync(MqInstanceOptions instance, PendingDelivery delivery, CancellationToken token)
+    {
+        var (failure, channel, channelId) = delivery;
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+        var state = await db.MqNotificationStates.SingleOrDefaultAsync(x =>
+            x.InstanceId == instance.Id && x.Topic == failure.Topic && x.ChannelId == channelId, token);
+        if (state == null)
+        {
+            if (await db.MqNotificationStates.CountAsync(token) >= 4096)
+            {
+                MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, null, 0, "capacity");
+                return;
+            }
+            state = new MqNotificationStateEntity { Id = ids.GetLongId(), InstanceId = instance.Id, Topic = failure.Topic, ChannelId = channelId };
+            db.MqNotificationStates.Add(state);
+        }
+        if (!await db.NotificationChannels.AnyAsync(x => x.Id == channelId && x.Enabled, token))
+        {
+            state.DeliveryStatus = "disabled";
+            await db.SaveChangesAsync(token);
+            delivery.Handled = true;
+            MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, state.SuppressedUntil, state.SuppressedCount, "disabled");
+            return;
+        }
+        var suppressed = state.SuppressedCount;
+        var send = Reserve(state, DateTimeOffset.UtcNow, Math.Clamp(instance.AlertCooldownMinutes, 1, 1440), failure.Count);
+        state.LastFailureId = failure.Code;
+        await db.SaveChangesAsync(token);
+        delivery.Handled = true;
+        if (!send)
+        {
+            var status = state.DeliveryStatus == "sending" ? "unknown" : state.DeliveryStatus;
+            MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, state.SuppressedUntil, state.SuppressedCount, status);
+            return;
+        }
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(12));
+        try
+        {
+            var sender = scope.ServiceProvider.GetRequiredService<INotificationSender>();
+            var result = await sender.SendAsync(channelId, new NotificationMessage
+            {
+                Title = "SData 消费失败：" + instance.Name,
+                Body = $"实例：{instance.Name}\n队列/主题：{(failure.Topic.Length == 0 ? "实例连接" : failure.Topic)}\n阶段：{failure.Stage}\n原因：{failure.Reason}\n时间：{failure.At:O}\n本批失败：{failure.Count}；上个窗口抑制：{suppressed}\n失败消息保持未确认并按配置退避重试；完整解析和落库前不会推进消费位置。",
+                Level = "error", Time = failure.At, Link = "/log-consumption",
+            }, deadline.Token);
+            state.DeliveryStatus = result.Success ? "sent" : "failed";
+        }
+        catch (Exception) when (token.IsCancellationRequested)
+        {
+            PublishUnknown();
+            throw;
+        }
+        catch (OperationCanceledException) { state.DeliveryStatus = "timeout"; }
+        catch (Exception) when (!token.IsCancellationRequested) { state.DeliveryStatus = "failed"; }
+        state.SuppressedCount = Math.Max(0, failure.Count - 1);
+        try
+        {
+            await db.SaveChangesAsync(token);
+        }
+        catch
+        {
+            PublishUnknown();
+            throw;
+        }
+
+        MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, state.SuppressedUntil, state.SuppressedCount, state.DeliveryStatus);
+
+        void PublishUnknown() => MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel,
+            state.SuppressedUntil, suppressed, "unknown");
+    }
+
+    private sealed record PendingDelivery(MqFailureEvent Failure, string Channel, long ChannelId)
+    {
+        public bool Handled { get; set; }
     }
 }
