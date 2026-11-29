@@ -162,6 +162,48 @@ public sealed class ArchiveSweepIsolationTests
         Assert.DoesNotContain(visible, entry => entry.ObjectKey == hiddenKey);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ArchiveSaveDoesNotBlockFrozenSourceOrExposeStagedRows(bool afterCommit)
+    {
+        var pause = new PauseArchiveSave(afterCommit);
+        await using var fixture = new ArchiveFixture(pause);
+        await fixture.Ledger.RefreshAsync();
+        await fixture.AddMetricAsync(Day, 42);
+        var frozen = await fixture.FreezeMetricsAsync(Day);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var sweep = Task.Run(() => fixture.Archive.RunOnceAsync(deadline.Token));
+        Task<IDisposable>? reader = null;
+        try
+        {
+            await pause.Reached.Task.WaitAsync(deadline.Token);
+            Assert.Equal(afterCommit ? 1 : 0, (await fixture.ReadPersistedKeysAsync()).Count);
+            await fixture.Ledger.RefreshAsync(deadline.Token);
+            Assert.Empty(await fixture.Ledger.GetAsync("metrics", deadline.Token));
+            reader = fixture.Manager.ReadSourcesAsync(deadline.Token);
+            Assert.True(reader.IsCompletedSuccessfully);
+            Assert.Equal(frozen, Assert.Single(fixture.Manager.GetDayTables(TimeTables.MetricsPrefix, Day, Day.AddDays(1))));
+            Assert.Equal(1, await fixture.Manager.CountAsync(frozen, deadline.Token));
+        }
+        finally
+        {
+            pause.Resume.TrySetResult();
+            if (reader is not null)
+            {
+                (await reader).Dispose();
+            }
+
+            await sweep;
+        }
+
+        Assert.Equal(1, await sweep);
+        var entry = Assert.Single(await fixture.Ledger.GetAsync("metrics"));
+        Assert.Single(await fixture.ReadPersistedKeysAsync());
+        Assert.Equal(42, await fixture.ReadParquetAsync(entry.ObjectKey, "value"));
+        Assert.Empty(fixture.Manager.GetDayTables(TimeTables.MetricsPrefix, Day, Day.AddDays(1)));
+    }
+
     [Fact]
     public async Task ArchiveRecoversPersistedBatchAfterCancellationBeforePublication()
     {
@@ -174,10 +216,11 @@ public sealed class ArchiveSweepIsolationTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.Archive.RunOnceAsync(cancel.Token));
 
+        await fixture.Ledger.RefreshAsync();
         Assert.Empty(await fixture.Ledger.GetAsync("metrics"));
         Assert.Equal(1, await fixture.Manager.CountAsync(frozen, default));
         Assert.Equal(1, await fixture.Archive.RunOnceAsync(default));
-        Assert.Equal(1, reads.FullReadCount);
+        Assert.Equal(2, reads.FullReadCount);
         var entry = Assert.Single(await fixture.Ledger.GetAsync("metrics"));
         Assert.Equal(42, await fixture.ReadParquetAsync(entry.ObjectKey, "value"));
         Assert.Empty(fixture.Manager.GetManagedTables(TimeTables.MetricsPrefix));
@@ -701,6 +744,40 @@ public sealed class ArchiveSweepIsolationTests
         {
             await beforeDelete(key);
             await _inner.DeleteAsync(key, token);
+        }
+    }
+
+    private sealed class PauseArchiveSave(bool afterCommit) : SaveChangesInterceptor
+    {
+        public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (!afterCommit)
+            {
+                await PauseAsync(cancellationToken);
+            }
+
+            return result;
+        }
+
+        public override async ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData eventData,
+            int result, CancellationToken cancellationToken = default)
+        {
+            if (afterCommit)
+            {
+                await PauseAsync(cancellationToken);
+            }
+
+            return result;
+        }
+
+        private async Task PauseAsync(CancellationToken cancellationToken)
+        {
+            Reached.TrySetResult();
+            await Resume.Task.WaitAsync(cancellationToken);
         }
     }
 

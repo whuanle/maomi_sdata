@@ -29,6 +29,7 @@ public sealed class ColdLedgerCache
     private readonly ILogger<ColdLedgerCache> _logger;
     private readonly SemaphoreSlim _loadLock = new(1, 1);
     private readonly ConcurrentDictionary<string, byte> _suppressedObjectKeys = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Domain, string Batch), string[]> _stagedArchives = new();
     private volatile Snapshot? _snapshot;
 
     internal sealed record DomainLedger(ShardEntry[] Entries, ImmutableDictionary<string, ImmutableList<string>> ArchiveKeys);
@@ -139,8 +140,23 @@ public sealed class ColdLedgerCache
     internal Task EnsureLoadedAsync(CancellationToken cancellationToken)
         => _snapshot is null ? ReloadAsync(cancellationToken) : Task.CompletedTask;
 
+    // SQLite 提交前登记。并发重载继续使用冻结表，直到源锁内发布该批次。
+    internal async Task StageArchiveAsync(string domainName, string batchId, IReadOnlyList<ColdArchiveEntity> rows, CancellationToken cancellationToken)
+    {
+        var keys = rows.Select(row => row.ObjectKey).ToArray();
+        await _loadLock.WaitAsync(cancellationToken);
+        try
+        {
+            _stagedArchives[(domainName, batchId)] = keys;
+        }
+        finally
+        {
+            _loadLock.Release();
+        }
+    }
+
     // 调用方持有源切换锁，并且 SQLite 已提交。合入批次不延长全量重载的 TTL。
-    internal async Task PublishArchiveAsync(string domainName, IReadOnlyList<ColdArchiveEntity> rows, CancellationToken cancellationToken)
+    internal async Task PublishArchiveAsync(string domainName, string batchId, IReadOnlyList<ColdArchiveEntity> rows, CancellationToken cancellationToken)
     {
         await _loadLock.WaitAsync(cancellationToken);
         try
@@ -164,6 +180,7 @@ public sealed class ColdLedgerCache
 
             if (additions.Count == 0)
             {
+                _stagedArchives.Remove((domainName, batchId));
                 return;
             }
 
@@ -191,6 +208,7 @@ public sealed class ColdLedgerCache
                 [domainName] = new DomainLedger(entries, keys),
             };
             _snapshot = new Snapshot(domains, snapshot.LoadedAt);
+            _stagedArchives.Remove((domainName, batchId));
         }
         finally
         {
@@ -313,12 +331,19 @@ public sealed class ColdLedgerCache
                 .Select(x => new { x.Id, x.Domain, x.Day, x.ObjectKey, x.RowCount, x.S3EndpointKey, x.DeletePending })
                 .ToListAsync(cancellationToken);
 
+            var stagedKeys = _stagedArchives.Count == 0
+                ? null : _stagedArchives.SelectMany(batch => batch.Value.Select(key => (batch.Key.Domain, Key: key))).ToHashSet();
             var domains = new Dictionary<string, (List<ShardEntry> Entries, Dictionary<string, List<string>> Archives)>(StringComparer.Ordinal);
             foreach (var row in rows)
             {
                 if (row.DeletePending)
                 {
                     _suppressedObjectKeys.TryAdd(row.ObjectKey, 0);
+                }
+
+                if (stagedKeys?.Contains((row.Domain, row.ObjectKey)) == true)
+                {
+                    continue;
                 }
 
                 var entry = CreateEntry(row.Id, row.Day, row.ObjectKey, row.RowCount, row.S3EndpointKey, out var parts);
@@ -352,6 +377,11 @@ public sealed class ColdLedgerCache
                     .SelectMany(domain => domain.Entries)
                     .Select(entry => entry.ObjectKey)
                     .ToHashSet(StringComparer.Ordinal);
+                if (stagedKeys is not null)
+                {
+                    retainedKeys.UnionWith(stagedKeys.Select(entry => entry.Key));
+                }
+
                 foreach (var objectKey in _suppressedObjectKeys.Keys)
                 {
                     if (!retainedKeys.Contains(objectKey))
