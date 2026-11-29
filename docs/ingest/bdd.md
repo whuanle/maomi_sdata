@@ -55,6 +55,12 @@ Feature: 数据接入
     When 属性、事件与 resource 转为 JSON 字符串
     Then 同一请求共用一个写出缓冲逐条复用，trace/span id 以查表直写小写 hex，输出形状与既有契约一致
 
+  @INGEST-HTTP-BATCH @auto:xunit
+  Scenario: 简单 JSON 和 OTLP HTTP 的整批重试不重复入队
+    Given 批大小达到或超过缓冲条数限制、字节不足或物理通道被 MQ 占用
+    When 提交无法整批放入的请求
+    Then HTTP 429 与 Retry-After 表示本批零入队，余量足够后可重试原批
+
   @INGEST-PF17 @auto:config
   Scenario: 链路热表 trace_id 索引可按配置省略
     Given 配置 Ingest:TraceIndexEnabled

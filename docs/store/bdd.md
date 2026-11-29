@@ -60,6 +60,12 @@ Feature: DuckDB 观测数据存储
     Then 字节预算扩到最小符合条件的等待记录估算值，按原有写入流程返回回执
     And 已取消的请求不再参与决定；普通水位扩容沿用原规则
 
+  @STORE-PF30 @auto:xunit
+  Scenario: 批量准入在通道不足时归还全部预留
+    Given MQ 或其他单条生产者可占用物理通道空间
+    When 已通过条数和字节闸门的批次无法完整放入通道
+    Then 不发布任何记录，归还本批全部预留，按批次总条数统计拒绝
+
   @STORE-PF04 @auto:xunit
   Scenario: Rollup 仅重算前进水位附近固定迟到窗口内的桶
     Given 首轮回填已将水位写入 DuckDB，随后 DuckDB 连接管理器重启且水位前固定迟到窗口（10 分钟）内的桶又收到迟到指标

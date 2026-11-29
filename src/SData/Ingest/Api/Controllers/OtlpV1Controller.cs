@@ -126,15 +126,11 @@ public class OtlpV1Controller : ControllerBase
             return new BadRequestObjectResult(new { message = "OTLP 报文解析失败，请检查协议格式与 Content-Type/Content-Encoding" });
         }
 
-        // 批量入缓冲：部分接受（dropped>0）时返回 429 并在 partialSuccess 中提示
+        // 背压拒绝整批，客户端可重试原请求。
         var (_, dropped) = enqueueBatch(records);
         if (dropped > 0)
         {
-            request.HttpContext.Response.Headers["Retry-After"] = "1";
-            return new ObjectResult(new { partialSuccess = new { errorMessage = "buffer full, data dropped" } })
-            {
-                StatusCode = 429,
-            };
+            return BufferFull(request.HttpContext);
         }
 
         return new OkObjectResult(new { partialSuccess = (object?)null });

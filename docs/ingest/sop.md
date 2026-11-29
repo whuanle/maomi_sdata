@@ -37,7 +37,7 @@
 | OTLP 请求 400 | 检查 JSON/AnyValue 形状、数值枚举与 Content-Type；protobuf 用 application/x-protobuf，gzip 内容须完整；JSON histogram count 使用数字 |
 | Go OTLP 请求 413 / gRPC ResourceExhausted | 请求超过体积上限，减小批次；压缩请求按解压后大小检查，不能依靠高压缩比绕过 |
 | 数据延迟可见 | 缓冲批量 ~200ms 落库属正常 |
-| 简单 JSON 批量接入丢数计数异常 | 核对响应 accepted/dropped；批量接口仍逐项受同一有界 Channel 容量限制，满载时 dropped 为拒绝条数，不代表整批原子提交 |
+| 简单 JSON 或 OTLP/HTTP 整批 429 | 本批零入队，可按 Retry-After 重试。请求条数或估算字节数超过空缓冲可提供的额度时，按发送端的批量设置拆分。 |
 | MQ 消费未启动 | 实例 `Enabled=true` 且连接串与 Topics/Queues 非空；管理器日志有「MQ 消费者已启动/已停止」记录；实例被过滤（禁用/缺连接/无有效 topic）则不出现在期望集 |
 | MQ 配置改了没生效 | 多实例热更新检测周期 10s；确认保存成功（PUT /settings/mq-instances 200）且实例指纹变化（改的是已启用实例）；旧单实例键在保存过 system:mq 后不再读取 |
 | 解析结果字段不对 | 日志消费页该 topic「测试解析」试跑样例；检查字段映射/时间格式/级别别名；失败行按 `_parse_error` 标记过滤 |

@@ -1,7 +1,8 @@
+using System.Diagnostics;
+using System.Text;
 using System.Threading.Channels;
 using DuckDB.NET.Data;
 using SData.Store.Models;
-using System.Text;
 
 namespace SData.Store;
 
@@ -90,6 +91,8 @@ public class IngestBuffer : IIngestBuffer
     private static readonly string[] KindNames = Enum.GetNames<IngestKind>().Select(name => name.ToLowerInvariant()).ToArray();
 
     private readonly Channel<IngestItem> _channel;
+    private readonly int _channelCapacity;
+    private readonly object _publishGate = new();
     private readonly int[] _buffered = new int[KindNames.Length];
     private BatchWaiter? _batchWaiter;
     private int _capacity;
@@ -154,7 +157,8 @@ public class IngestBuffer : IIngestBuffer
     public IngestBuffer(ITuningState tuning)
     {
         // 安全网容量 = 条数硬顶 × 2：正常流量由动态闸门拒绝，通道满仅是极端兜底
-        _channel = Channel.CreateBounded<IngestItem>(new BoundedChannelOptions(Math.Max(1024, tuning.BufferCapacityCeiling * 2))
+        _channelCapacity = Math.Max(1024, tuning.BufferCapacityCeiling * 2);
+        _channel = Channel.CreateBounded<IngestItem>(new BoundedChannelOptions(_channelCapacity)
         {
             SingleReader = true,
             SingleWriter = false,
@@ -206,76 +210,72 @@ public class IngestBuffer : IIngestBuffer
 
     private (long Accepted, long Dropped, IReadOnlyList<T> Rejected) TryEnqueueBatch<T>(IngestKind kind, IReadOnlyList<T> records)
     {
-        long accepted = 0;
-        long dropped = 0;
-        var rejected = new List<T>();
-        if (records.Count == 0)
+        var count = records.Count;
+        if (count == 0)
         {
-            return (0, 0, rejected);
+            return (0, 0, Array.Empty<T>());
         }
 
-        if (records.Count >= Capacity)
+        if (count > Capacity)
         {
-            // 批次不小于动态容量：永远无法整批接受，退回逐条语义避免客户端无限重试
-            for (var i = 0; i < records.Count; i++)
-            {
-                if (TryEnqueue(kind, records[i]!))
-                {
-                    accepted++;
-                }
-                else
-                {
-                    dropped++;
-                    rejected.Add(records[i]!);
-                }
-            }
-
-            return (accepted, dropped, rejected);
+            return RejectBatch(kind, records);
         }
 
-        // 先在闸门外计算各条记录的预留值，成功入队后由对应条目持有。
-        var estimates = new long[records.Count];
+        // 在发布闸门外计算各条记录的预留值，成功入队后由对应条目持有。
+        var estimates = new long[count];
         long totalEstimated = 0;
-        for (var i = 0; i < records.Count; i++)
+        for (var i = 0; i < count; i++)
         {
             estimates[i] = EstimateRecord(records[i]!);
             totalEstimated += estimates[i];
         }
 
-        // 整批原子：名额与字节都放得下才入队；否则整批拒绝（accepted=0）。
-        // 客户端对 429 整批重试时不会与已接受部分重复（压测实测消除 0.68% 的重复落库）。
-        if (!TryReserveSlots(records.Count))
+        if (!TryReserveSlots(count))
         {
-            Interlocked.Add(ref _dropped[(int)kind], records.Count);
-            rejected.AddRange(records);
-            return (0, records.Count, rejected);
+            return RejectBatch(kind, records);
         }
 
         if (!TryReserveBytes(totalEstimated))
         {
-            ReleaseSlots(records.Count);
-            Interlocked.Add(ref _dropped[(int)kind], records.Count);
-            rejected.AddRange(records);
-            return (0, records.Count, rejected);
+            ReleaseSlots(count);
+            return RejectBatch(kind, records);
         }
 
-        for (var i = 0; i < records.Count; i++)
+        if (!TryWriteBatch(kind, records, estimates))
         {
-            if (!TryWriteBuffered(new IngestItem(kind, records[i]!, estimates[i])))
+            ReleaseSlots(count);
+            ReleaseBufferedBytes(totalEstimated);
+            return RejectBatch(kind, records);
+        }
+
+        return (count, 0, Array.Empty<T>());
+    }
+
+    private (long Accepted, long Dropped, IReadOnlyList<T> Rejected) RejectBatch<T>(IngestKind kind, IReadOnlyList<T> records)
+    {
+        Interlocked.Add(ref _dropped[(int)kind], records.Count);
+        return (0, records.Count, records.ToArray());
+    }
+
+    private bool TryWriteBatch<T>(IngestKind kind, IReadOnlyList<T> records, long[] estimates)
+    {
+        lock (_publishGate)
+        {
+            // MQ 不占动态条数预算，所以需要在所有生产者共用的发布闸门内再检查通道空间。
+            if (estimates.Length > _channelCapacity - _channel.Reader.Count)
             {
-                // 通道硬顶为容量×2，名额已预留时理论不可达；防御性回滚
-                ReleaseSlot();
-                ReleaseBufferedBytes(estimates[i]);
-                Interlocked.Increment(ref _dropped[(int)kind]);
-                dropped++;
-                rejected.Add(records[i]!);
-                continue;
+                return false;
             }
 
-            accepted++;
-        }
+            // 通道由本类持有且不会关闭。预检后只有读者能够并发改变通道空间。
+            for (var i = 0; i < estimates.Length; i++)
+            {
+                var written = TryWriteBufferedCore(new IngestItem(kind, records[i]!, estimates[i]));
+                Debug.Assert(written, "A reserved ingest batch item must fit in the channel.");
+            }
 
-        return (accepted, dropped, rejected);
+            return true;
+        }
     }
 
     /// <inheritdoc/>
@@ -348,6 +348,14 @@ public class IngestBuffer : IIngestBuffer
     }
 
     private bool TryWriteBuffered(IngestItem item)
+    {
+        lock (_publishGate)
+        {
+            return TryWriteBufferedCore(item);
+        }
+    }
+
+    private bool TryWriteBufferedCore(IngestItem item)
     {
         // 先计数再发布，读者可能在 TryWrite 返回前取走条目。
         ref var buffered = ref _buffered[(int)item.Kind];
@@ -520,7 +528,7 @@ public class IngestBuffer : IIngestBuffer
         while (true)
         {
             var current = Volatile.Read(ref _count);
-            if (current + count > Volatile.Read(ref _capacity))
+            if (count > Volatile.Read(ref _capacity) - current)
             {
                 return false;
             }

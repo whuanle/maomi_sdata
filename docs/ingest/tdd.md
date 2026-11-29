@@ -4,6 +4,7 @@
 
 | 场景 | 验证物 | 结果（日期） |
 |---|---|---|
+| @INGEST-HTTP-BATCH | `HttpIngestBatchAdmissionTests` | 2026-11-30 基线逐项复现六例。候选本地与 154 均验证简单 JSON 和 OTLP/HTTP 拒绝时零接收，额度恢复后整批可重试 |
 | @INGEST-SPAN-RESOURCE | `IngestSpanResourceTests` | 2026-11-29：定向回归覆盖原始资源和缺省资源 |
 | @INGEST-S8 Go 值级映射 | `go/internal/ingest/mapper_test.go`：三信号 JSON/protobuf/gRPC 值比较、64 位整数、微秒边界、倒序时间、资源/属性/事件、全部 gauge/sum 点及 histogram | 2026-11-22：`go test -count=1 ./internal/ingest` 通过；保留 C# JSON/proto 格式差异，非整站迁移验收 |
 | @INGEST-S9 Go 传输边界 | `go/internal/ingest/transport_test.go`：HTTP gzip/Content-Type/响应、坏报文、字节预算、体积上限、缺失缓冲；bufconn 三信号 gzip 与 4 MiB 拒绝 | 2026-11-22：上述 Go ingest 专项通过；HTTP 首次拒绝停止，gRPC 按信号返回拒绝数，超限不入队 |
