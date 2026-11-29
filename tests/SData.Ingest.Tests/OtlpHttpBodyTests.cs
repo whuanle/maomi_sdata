@@ -23,15 +23,15 @@ public class OtlpHttpBodyTests
             context.Request.Headers.ContentEncoding = "gzip";
         }
 
-        string? parsed = null;
+        byte[]? parsed = null;
         var result = await OtlpV1Controller.ExportAsync(
             context.Request,
             (_, _, _) => throw new InvalidOperationException("JSON request was parsed as protobuf"),
-            text => { parsed = text; return new List<string> { text }; },
+            payload => { parsed = payload.ToArray(); return new List<int> { payload.Length }; },
             records => ((long)records.Count, 0L));
 
         Assert.IsType<OkObjectResult>(result);
-        Assert.Equal(json, parsed);
+        Assert.Equal(Encoding.UTF8.GetBytes(json), parsed);
     }
 
     [Theory]

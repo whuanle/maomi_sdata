@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json;
+using System.Text.Unicode;
 
 namespace SData.Ingest.Services;
 
@@ -91,6 +93,14 @@ public static class OtlpJson
         }
 
         return "unknown";
+    }
+
+    internal static JsonDocument ParseUtf8Document(ReadOnlyMemory<byte> utf8)
+    {
+        // 保留 Encoding.UTF8.GetString 对非法字节使用替换字符的旧路径。
+        return Utf8.IsValid(utf8.Span)
+            ? JsonDocument.Parse(utf8)
+            : JsonDocument.Parse(Encoding.UTF8.GetString(utf8.Span));
     }
 
     internal static string? AttributesToJson(JsonElement element, OtlpJsonOutput output)

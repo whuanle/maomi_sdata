@@ -16,9 +16,19 @@ public static class OtlpMetricParser
     /// <returns>指标点.</returns>
     public static List<MetricPointRecord> Parse(string json)
     {
-        var records = new List<MetricPointRecord>();
         using var document = JsonDocument.Parse(json);
-        var root = document.RootElement;
+        return ParseDocument(document.RootElement);
+    }
+
+    internal static List<MetricPointRecord> ParseUtf8(ReadOnlyMemory<byte> utf8)
+    {
+        using var document = OtlpJson.ParseUtf8Document(utf8);
+        return ParseDocument(document.RootElement);
+    }
+
+    private static List<MetricPointRecord> ParseDocument(JsonElement root)
+    {
+        var records = new List<MetricPointRecord>();
 
         if (!root.TryGetProperty("resourceMetrics", out var resourceMetrics))
         {

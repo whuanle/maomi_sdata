@@ -40,7 +40,7 @@ public class OtlpV1Controller : ControllerBase
     [HttpPost("logs")]
     public Task<IActionResult> Logs()
     {
-        return RunAsync(Request, _protoParser.ParseLogs, _parser.ParseLogs, _ingestor.EnqueueLogs);
+        return RunAsync(Request, _protoParser.ParseLogs, _parser.ParseLogsUtf8, _ingestor.EnqueueLogs);
     }
 
     /// <summary>
@@ -50,7 +50,7 @@ public class OtlpV1Controller : ControllerBase
     [HttpPost("traces")]
     public Task<IActionResult> Traces()
     {
-        return RunAsync(Request, _protoParser.ParseTraces, _parser.ParseTraces, _ingestor.EnqueueSpans);
+        return RunAsync(Request, _protoParser.ParseTraces, _parser.ParseTracesUtf8, _ingestor.EnqueueSpans);
     }
 
     /// <summary>
@@ -60,13 +60,13 @@ public class OtlpV1Controller : ControllerBase
     [HttpPost("metrics")]
     public Task<IActionResult> Metrics()
     {
-        return RunAsync(Request, _protoParser.ParseMetrics, _parser.ParseMetrics, _ingestor.EnqueueMetrics);
+        return RunAsync(Request, _protoParser.ParseMetrics, _parser.ParseMetricsUtf8, _ingestor.EnqueueMetrics);
     }
 
     private Task<IActionResult> RunAsync<T>(
         HttpRequest request,
         Func<byte[], int, int, List<T>> parseProto,
-        Func<string, List<T>> parseJson,
+        Func<ReadOnlyMemory<byte>, List<T>> parseJson,
         Func<IReadOnlyList<T>, (long Accepted, long Dropped)> enqueueBatch)
     {
         return ExportAsync(request, parseProto, parseJson, enqueueBatch, _ingestor.CanAcceptBytes);
@@ -79,14 +79,14 @@ public class OtlpV1Controller : ControllerBase
     /// <typeparam name="T">领域记录类型.</typeparam>
     /// <param name="request">HTTP 请求.</param>
     /// <param name="parseProto">proto 字节解析（已解压，缓冲区切片免整包拷贝）.</param>
-    /// <param name="parseJson">JSON 文本解析.</param>
+    /// <param name="parseJson">JSON UTF-8 字节解析（已解压的缓冲区切片）.</param>
     /// <param name="enqueueBatch">批量入缓冲（返回接受/丢弃条数）.</param>
     /// <param name="canAcceptBytes">读取期间与解析前的字节预算检查（null 跳过）.</param>
     /// <returns>OTLP 响应.</returns>
     internal static async Task<IActionResult> ExportAsync<T>(
         HttpRequest request,
         Func<byte[], int, int, List<T>> parseProto,
-        Func<string, List<T>> parseJson,
+        Func<ReadOnlyMemory<byte>, List<T>> parseJson,
         Func<IReadOnlyList<T>, (long Accepted, long Dropped)> enqueueBatch,
         Func<long, bool>? canAcceptBytes = null)
     {
@@ -101,16 +101,9 @@ public class OtlpV1Controller : ControllerBase
                 return BufferFull(request.HttpContext);
             }
 
-            if (isProto)
-            {
-                // 直接在 MemoryStream 内部缓冲上切片解析，省去整包 ToArray 拷贝
-                records = parseProto(payload.GetBuffer(), 0, checked((int)payload.Length));
-            }
-            else
-            {
-                // JSON parser consumes text; decode directly from the memory stream buffer without an intermediate byte[] copy.
-                records = parseJson(System.Text.Encoding.UTF8.GetString(payload.GetBuffer(), 0, checked((int)payload.Length)));
-            }
+            var bytes = payload.GetBuffer();
+            var length = checked((int)payload.Length);
+            records = isProto ? parseProto(bytes, 0, length) : parseJson(bytes.AsMemory(0, length));
         }
         catch (Exception ex) when (ex is System.IO.IOException or System.Text.Json.JsonException or InvalidDataException)
         {

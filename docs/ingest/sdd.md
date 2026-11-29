@@ -10,7 +10,7 @@
 
 - `IngestController`（`/api/ingest/*`）：OTLP logs/traces/metrics + 简单 JSON 批量（logs/traces/metrics/iot）。简单 JSON 日志和链路的可选 `resource` 保留原始 JSON，沿各自分区的字典写入。
 - 简单 JSON 批量入口先按请求映射为四类 Store 记录，再按批调用 `IIngestBuffer` 的批量方法；简单 JSON 和 OTLP/HTTP 的批量入队预留整批条数、字节和物理通道空间。预留不足时整批拒绝并返回可重试 429。映射字典共享缓存 `JsonSerializerOptions`；原始 JSON 片段直传与字节预算属于 PF11，不在本切片改变。
-- `OtlpV1Controller`（`/v1/logs|traces|metrics`，T111）：标准 OTLP/HTTP 接收器，`application/x-protobuf` 与 JSON 双格式、gzip 请求体自动解压；普通和 gzip 请求体分块核对累计解码字节，超出当前预算时停止读取并返回 429，读完后在解析前复查额度。JSON 从解析缓冲解码，protobuf 在缓冲区原位解析；旧路径 `/ingest/otlp/v1/*` 转发同一处理链（保留一个版本周期后废弃）。
+- `OtlpV1Controller`（`/v1/logs|traces|metrics`，T111）：标准 OTLP/HTTP 接收器，`application/x-protobuf` 与 JSON 双格式、gzip 请求体自动解压；普通和 gzip 请求体分块核对累计解码字节，超出当前预算时停止读取并返回 429，读完后在解析前复查额度。JSON 与 protobuf 使用已解压缓冲的有效字节切片。合法 UTF-8 直接解析 JSON，非法 UTF-8 沿用字符串解码的替换字符规则；旧路径 `/ingest/otlp/v1/*` 转发同一处理链（保留一个版本周期后废弃）。
 - `OtlpGrpcLogs/Traces/MetricsService`（`Ingest/Core/Grpc/`，T112）：OTLP gRPC 三服务直接使用已解码的请求对象，调用与 OTLP/HTTP protobuf 共用的 `OtlpProtoParser` 记录映射，再逐条入缓冲；缓冲满经 `partialSuccess` 上报对应信号的拒绝数（Collector 可识别）。
 - `OtlpLogParser / OtlpTraceParser / OtlpMetricParser`（JSON）+ `OtlpProtoParser`（proto，static，经 `OtlpProtoParserService` 包装注入）：resource 属性提取 `service.name`、severityNumber→文本、nanos 时间戳、kvlist→JSON 字符串、histogram 派生 `.count/.sum`。
 - `OtlpProtoParser` 在单批请求内复用同一个 UTF-8 JSON 写出器和字节缓冲。每份资源属性、记录属性和 span 事件先转换为独立字符串，再重置写出状态。HTTP protobuf、gRPC 和 MQ 复用这条映射路径。

@@ -15,9 +15,19 @@ public static class OtlpLogParser
     /// <returns>日志记录.</returns>
     public static List<LogRecord> Parse(string json)
     {
-        var records = new List<LogRecord>();
         using var document = JsonDocument.Parse(json);
-        var root = document.RootElement;
+        return ParseDocument(document.RootElement);
+    }
+
+    internal static List<LogRecord> ParseUtf8(ReadOnlyMemory<byte> utf8)
+    {
+        using var document = OtlpJson.ParseUtf8Document(utf8);
+        return ParseDocument(document.RootElement);
+    }
+
+    private static List<LogRecord> ParseDocument(JsonElement root)
+    {
+        var records = new List<LogRecord>();
 
         if (!root.TryGetProperty("resourceLogs", out var resourceLogs))
         {
