@@ -260,6 +260,12 @@ Feature: DuckDB 观测数据存储
     When 提交 bucket.step=5m 与 groupBy/aggregations（count/avg/sum/min/max/quantile）
     Then 编译为 time_bucket 分组并输出 bucket/别名列，排序仅允许输出别名
 
+  @STORE-DSL7 @auto:xunit
+  Scenario: 统一查询保留空值类型
+    Given 日志的资源字段为空
+    When 分别以对象行和列式行获取结果
+    Then 两种结果在对应字段位置都返回 JSON null
+
   @STORE-DSL4 @auto:xunit
   Scenario: DSL 聚合查询在真实 DuckDB 执行
     Given 落库三条日志（svc1×2、svc2×1）与两个同小时指标点

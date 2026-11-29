@@ -27,6 +27,7 @@
 | @STORE-S5 | `StoreIntegrationTests.Analytics_RejectsWrite_AllowsSelect` | 通过（2026-11-15） |
 | @STORE-S6 | 手工验证（可写 e2e 脚本补充） | 未自动化 |
 | @STORE-DSL1–4 | `QueryDslTests`（26 例）+ `QueryDslExecutorTests`（4 例） | 通过（2026-11-15，T310/T311） |
+| @STORE-DSL7 | `QueryDslExecutorTests.ExecuteAsync_LogsNullableResult_SerializesAsJsonNull` | 2026-11-29：两种响应均复现数据库空值序列化为 JSON 对象的缺陷，修复后真实 DuckDB 回归返回 JSON null |
 | @STORE-DSL5 | `QueryDslTests` 比较操作符 4 例（数值 gt/lte 绑定、JSON TRY_CAST、字符串拒绝、时间 lt）+ `Execute_MetricsValueGt` | 通过（2026-11-16，统一搜索页） |
 | @STORE-ARCH1–3 | `ArchiveTests`（3 例）+ `tests/SData.Database.Tests/ColdArchiveTests` | 通过（2026-11-15，T512） |
 | @STORE-COLD-E2E | MinIO 真实 S3 归档一致性 + S3 超期对象清理（清单见 sop 冷存储对接） | e2e 待集成窗（T513；本地冷目录路径已由 ArchiveTests 覆盖） |

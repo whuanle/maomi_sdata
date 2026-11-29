@@ -15,6 +15,7 @@
 - `IStoreInfo.CountTablesAsync`：把多张当日表合并为单条 `UNION ALL` count 查询，供 Monitor 总览批量取今日行数，减少查询门获取与连接克隆次数。
 - `SearchSqlExpander` 支持 `{{sessions}}` / `{{rum_events}}` → RUM 会话/事件内部天表，统一冷热解析、时间与命名参数绑定及查询跨度上限；Agent 提供结构化白名单查询，不开放任意 SQL，见 [Agents设计](../agents/sdd.md)。
 - `AnalyticsExecutor`：只读执行器（单条 SELECT/WITH、写关键字黑名单、行数上限、DateTime/BigInteger 归一化）。[告警计数](../alerts/sdd.md) 使用单域热数据、有界计数和专属连接原生中断，不触发冷层读取。
+- 统一 DSL 的对象行和列式行在构建响应时把驱动返回的 SQL NULL 转为 JSON null。
 - `RetentionService`：每小时在源切换交接锁内仅处理天表目录切换与待过期冷台账的短暂隐藏；锁释放后删除 S3/本地冷对象。删除中 `ColdLedgerCache` 同时隐藏对象路径并保留“台账有条目”事实，避免新查询回退到域级通配；删除前失败恢复可见性并留待重试，主对象删除成功后立即提交台账删除，刷新失败时继续隐藏缺失对象。rollup 清理与 CHECKPOINT 也在交接锁外。
 - 维护门：`DuckDbConnectionManager` 提供并发 1 的维护准入，Rollup、归档、保留三类后台任务共享它；维护门与写门、查询门独立，维护等待不占用摄取表门或查询名额。维护等待直方图 `sdata_store_maintenance_lock_wait_seconds` 可观测，三门仍各自有界。
 - 归档维护：冻结天表的 `COPY`、词项索引构建和归档后 `CHECKPOINT` 使用克隆只读连接执行，不获取写门；台账、隐藏快照、DROP 与目录切换仍走短写事务和源切换交接锁。

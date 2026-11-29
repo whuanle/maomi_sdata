@@ -143,6 +143,32 @@ public class QueryDslExecutorTests
         Assert.IsType<DateTimeOffset>(row["bucket"]);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_LogsNullableResult_SerializesAsJsonNull(bool columnar)
+    {
+        using var harness = new ExecutorHarness();
+        var now = DateTimeOffset.UtcNow;
+        await harness.Writer.FlushAsync(
+        [
+            new(IngestKind.Log, new LogRecord { Timestamp = now, Service = "web", Severity = "INFO", Body = "hello" }),
+        ], harness.Token);
+
+        var model = new QueryDslModel
+        {
+            Range = new QueryRange { From = now.AddSeconds(-1), To = now.AddSeconds(1) },
+            Columnar = columnar,
+            Limit = 10,
+        };
+        var response = await harness.Executor.ExecuteAsync(model, DataDomain.Logs, harness.Token);
+        var json = columnar
+            ? JsonSerializer.SerializeToElement(Assert.Single(response.RowsArrays!))[response.Columns.IndexOf("resource")]
+            : JsonSerializer.SerializeToElement(Assert.Single(response.Rows)).GetProperty("resource");
+
+        Assert.Equal(JsonValueKind.Null, json.ValueKind);
+    }
+
     /// <summary>执行测试夹具：临时库 + 缓冲 + 写入器 + DSL 执行器.</summary>
     private sealed class ExecutorHarness : IDisposable
     {
