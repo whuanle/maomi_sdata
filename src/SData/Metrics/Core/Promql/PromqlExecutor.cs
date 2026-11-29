@@ -11,7 +11,7 @@ namespace SData.Metrics.Promql;
 
 /// <summary>
 /// PromQL 查询执行（T711）：解析 → 表解析（区间一次 ResolveAsync）→ 翻译 → 参数化执行 → Prometheus 形状序列.
-/// 即时查询取区间末端；范围选择器和直接套在选择器上的排名支持批量分桶.
+/// 即时查询取区间末端；范围选择器、直接排名及直接 rate 支持批量分桶.
 /// 跨度校验与 QueryDsl 同规则（MaxQueryDays；含冷层放宽至 ColdMaxQueryDays，均为运行参数）.
 /// </summary>
 public class PromqlExecutor : IPromqlExecutor
@@ -76,7 +76,10 @@ public class PromqlExecutor : IPromqlExecutor
         }
 
         var safeStep = step.Value <= TimeSpan.Zero ? TimeSpan.FromSeconds(1) : step.Value;
-        var supportsBatch = node is PromqlVectorSelector
+        var alignedRate = node is PromqlCall { Function: "rate", Argument: PromqlVectorSelector { Range: { } window } }
+            && window > TimeSpan.Zero && window.Ticks % TimeSpan.TicksPerMicrosecond == 0
+            && to.Ticks % TimeSpan.TicksPerMicrosecond == 0;
+        var supportsBatch = alignedRate || node is PromqlVectorSelector
             or PromqlAggregate { Operator: "topk" or "bottomk", Argument: PromqlVectorSelector, Param: >= 0 };
         if (supportsBatch && to - from > safeStep
             && from.Ticks % TimeSpan.TicksPerMicrosecond == 0 && safeStep.Ticks % TimeSpan.TicksPerMicrosecond == 0)
@@ -85,7 +88,7 @@ public class PromqlExecutor : IPromqlExecutor
             return result;
         }
 
-        // rate 的回看窗口可以跨桶，这类表达式沿用逐桶求值。
+        // 嵌套表达式及无法按存储精度分批的窗口沿用逐桶求值。
         var rateLookback = RateLookback(node);
         var seriesByMetric = new Dictionary<Dictionary<string, string>, PromqlSeries>(MetricLabelSetComparer.Instance);
         for (var bucket = from; bucket < to; bucket = bucket.Add(safeStep))
@@ -94,7 +97,7 @@ public class PromqlExecutor : IPromqlExecutor
             var dataFrom = bucket;
             if (rateLookback is { } lookback)
             {
-                // rate 数据窗口 = (bucketEnd - lookback, bucketEnd]，前端点仍在 bucketEnd；越出表解析起点时钳制到 from
+                // 回看起点不早于请求起点。SQL 使用左闭右开的采样范围。
                 dataFrom = bucketEnd - lookback;
                 if (dataFrom < from)
                 {
@@ -127,7 +130,9 @@ public class PromqlExecutor : IPromqlExecutor
         for (var batchFrom = from; batchFrom < to;)
         {
             var batchTo = (to - batchFrom).Ticks <= batchTicks ? to : batchFrom.AddTicks(batchTicks);
-            var plan = PromqlSqlTranslator.BuildRange(node, batchFrom, batchTo, tables, step);
+            var plan = node is PromqlCall { Argument: PromqlVectorSelector { Range: { } lookback } selector }
+                ? PromqlSqlTranslator.BuildRateRange(selector, from, batchFrom, batchTo, step, lookback, tables)
+                : PromqlSqlTranslator.BuildRange(node, batchFrom, batchTo, tables, step);
             if (plan == null)
             {
                 return;
