@@ -187,6 +187,13 @@ Feature: 指标查询
     And 同一标签上的多个条件分别生效，缺失的 __name__ 回落到源指标名
     And 等价 JSON 转义对字面量匹配无影响
 
+  @METRICS-PROM27 @auto:xunit
+  Scenario: 历史重复标签键在 PromQL 各路径中使用同一个字符串值
+    Given 热表或冷 Parquet 的标签对象按顺序含同名键、不同 JSON 转义和非字符串值
+    When 执行标签筛选、rate、by 聚合或分组排名
+    Then 每个键使用最后一个字符串值，响应标签与筛选和分组一致
+    And 有效字符串后的非字符串不覆盖它，重复键原始数据继续保留原序列身份
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列
