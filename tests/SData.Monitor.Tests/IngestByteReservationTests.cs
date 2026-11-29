@@ -11,6 +11,112 @@ namespace SData.Monitor.Tests;
 
 public class IngestByteReservationTests
 {
+    [Fact]
+    public async Task WaitingRecords_ResumeOnlyWhenTheirBytesFitAfterResize()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var token = deadline.Token;
+        var buffer = new IngestBuffer(new TuningState());
+        buffer.Resize(8, 68);
+        var longLog = NewLog(new string('x', 32));
+        var shortLog = NewLog("x");
+        var longReceipt = buffer.PersistLogsAsync([longLog], token);
+        var shortReceipt = buffer.PersistLogsAsync([shortLog], token);
+        Assert.Equal(0, buffer.GetStats().BufferedBytes);
+        Assert.False(buffer.Reader.TryRead(out _));
+
+        buffer.Resize(8, 69);
+        var shortItem = await buffer.Reader.ReadAsync(token);
+        Assert.Same(shortLog, shortItem.Record);
+        Assert.Equal(69, buffer.GetStats().BufferedBytes);
+        Assert.False(buffer.Reader.TryRead(out _));
+        Assert.False(longReceipt.IsCompleted);
+        Assert.NotNull(shortItem.Persisted);
+        shortItem.Persisted.SetResult();
+        await shortReceipt;
+
+        // 读出的小记录仍占 69 B，第二个记录需要额外 100 B。
+        buffer.Resize(8, 169);
+        var longItem = await buffer.Reader.ReadAsync(token);
+        Assert.Same(longLog, longItem.Record);
+        Assert.Equal(169, buffer.GetStats().BufferedBytes);
+        Assert.NotNull(longItem.Persisted);
+        longItem.Persisted.SetResult();
+        await longReceipt;
+    }
+
+    [Fact]
+    public async Task CanceledWaiter_DoesNotBlockAnotherFromUsingNewBudget()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var canceled = new CancellationTokenSource();
+        var token = deadline.Token;
+        var buffer = new IngestBuffer(new TuningState());
+        buffer.Resize(8, 1);
+        var canceledLog = NewLog(string.Empty);
+        var liveLog = NewLog("keep");
+        var canceledWrite = buffer.PersistLogsAsync([canceledLog], canceled.Token);
+        var liveWrite = buffer.PersistLogsAsync([liveLog], token);
+
+        await canceled.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledWrite);
+        buffer.Resize(8, 72);
+
+        var item = await buffer.Reader.ReadAsync(token);
+        Assert.Same(liveLog, item.Record);
+        Assert.Equal(72, buffer.GetStats().BufferedBytes);
+        Assert.False(buffer.Reader.TryRead(out _));
+        Assert.NotNull(item.Persisted);
+        item.Persisted.SetResult();
+        await liveWrite;
+        Assert.False(buffer.HasPersistWaiters);
+    }
+
+    [Fact]
+    public async Task Commit_ReleasesBudgetForWaitingMqRecordBeforeItsOwnReceipt()
+    {
+        var root = Directory.CreateTempSubdirectory("sdata-wait-for-ingest-budget-");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var token = deadline.Token;
+        try
+        {
+            var options = new SystemOptions();
+            options.DuckDb.Path = Path.Combine(root.FullName, "budget.duckdb");
+            await using var manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
+            await manager.InitializeAsync(token, threads: 2);
+            var tuning = new TuningState();
+            var buffer = new IngestBuffer(tuning);
+            buffer.Resize(8, 68);
+            var first = NewLog(string.Empty);
+            var second = NewLog(string.Empty);
+            second.Timestamp = first.Timestamp;
+            await manager.EnsureDayTablesAsync(TimeTables.LogsPrefix, [first.Timestamp], token);
+            Assert.True(buffer.TryEnqueueLog(first));
+            var receipt = buffer.PersistLogsAsync([second], token);
+            Assert.Equal(1, buffer.GetStats().TotalBuffered);
+            Assert.Equal(68, buffer.GetStats().BufferedBytes);
+            Assert.False(receipt.IsCompleted);
+
+            using var writer = CreateWriter(buffer, manager, tuning);
+            await writer.StartAsync(token);
+            try
+            {
+                await receipt;
+                Assert.Equal(0, buffer.GetStats().BufferedBytes);
+                Assert.Equal(2, buffer.GetStats().Processed["log"]);
+                Assert.Equal(2, await manager.CountAsync(TimeTables.Name(TimeTables.LogsPrefix, first.Timestamp), token));
+            }
+            finally
+            {
+                await writer.StopAsync(CancellationToken.None);
+            }
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData("single", 4096, 0, 1)]
     [InlineData("batch", 1, 8192, 2)]

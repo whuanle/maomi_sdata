@@ -94,6 +94,7 @@ public class IngestBuffer : IIngestBuffer
     private int _capacity;
     private long _byteBudgetBytes;
     private long _estimatedBytes;
+    private ByteBudgetSignal? _byteBudgetSignal;
     private int _count;
     private IngestWriterFailure? _writerFailure;
     private int _persistWaiters;
@@ -387,7 +388,11 @@ public class IngestBuffer : IIngestBuffer
     public void Resize(int capacityItems, long byteBudgetBytes)
     {
         Volatile.Write(ref _capacity, Math.Max(1, capacityItems));
-        Volatile.Write(ref _byteBudgetBytes, Math.Max(1L, byteBudgetBytes));
+        var budget = Math.Max(1L, byteBudgetBytes);
+        if (Interlocked.Exchange(ref _byteBudgetBytes, budget) < budget)
+        {
+            SignalByteBudgetAvailable();
+        }
     }
 
     /// <summary>写入器释放已读出条目的条数闸门（仅 TryEnqueue 路径占用的条目计数）.</summary>
@@ -482,12 +487,32 @@ public class IngestBuffer : IIngestBuffer
         }
     }
 
-    private async Task WaitReserveBytesAsync(long bytes, CancellationToken cancellationToken)
+    private Task WaitReserveBytesAsync(long bytes, CancellationToken cancellationToken)
+        => TryReserveBytes(bytes) ? Task.CompletedTask : WaitForByteBudgetAsync(bytes, cancellationToken);
+
+    private async Task WaitForByteBudgetAsync(long bytes, CancellationToken cancellationToken)
     {
-        while (!TryReserveBytes(bytes))
+        cancellationToken.ThrowIfCancellationRequested();
+        do
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(10), cancellationToken);
+            var signal = Volatile.Read(ref _byteBudgetSignal);
+            if (signal is null)
+            {
+                var next = new ByteBudgetSignal();
+                signal = Interlocked.CompareExchange(ref _byteBudgetSignal, next, null) ?? next;
+            }
+
+            signal.Register(bytes);
+            // 注册后再检查，覆盖首次预留失败和登记等待之间发生的释放或扩容。
+            if (TryReserveBytes(bytes))
+            {
+                return;
+            }
+
+            await signal.Task.WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
         }
+        while (!TryReserveBytes(bytes));
     }
 
     /// <summary>释放未成功入队或已成功提交的条目预留.</summary>
@@ -496,6 +521,17 @@ public class IngestBuffer : IIngestBuffer
         if (bytes > 0)
         {
             Interlocked.Add(ref _estimatedBytes, -bytes);
+            SignalByteBudgetAvailable();
+        }
+    }
+
+    private void SignalByteBudgetAvailable()
+    {
+        var signal = Volatile.Read(ref _byteBudgetSignal);
+        if (signal is not null && CanAcceptBytes(signal.MinimumBytes)
+            && Interlocked.CompareExchange(ref _byteBudgetSignal, null, signal) == signal)
+        {
+            signal.Complete();
         }
     }
 
@@ -555,6 +591,34 @@ public class IngestBuffer : IIngestBuffer
     public void MarkProcessed(IngestKind kind, int count)
     {
         Interlocked.Add(ref _processed[(int)kind], count);
+    }
+
+    private sealed class ByteBudgetSignal
+    {
+        private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private long _minimumBytes = long.MaxValue;
+
+        public Task Task => _completion.Task;
+
+        // 取消可能留下偏小的阈值。它只会提前唤醒一次，随后由仍在等待的请求登记新阈值。
+        public long MinimumBytes => Volatile.Read(ref _minimumBytes);
+
+        public void Register(long bytes)
+        {
+            var minimum = MinimumBytes;
+            while (bytes < minimum)
+            {
+                var previous = Interlocked.CompareExchange(ref _minimumBytes, bytes, minimum);
+                if (previous == minimum)
+                {
+                    return;
+                }
+
+                minimum = previous;
+            }
+        }
+
+        public void Complete() => _completion.TrySetResult();
     }
 
     private sealed class BufferedReader(ChannelReader<IngestItem> inner, int[] buffered) : ChannelReader<IngestItem>

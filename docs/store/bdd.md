@@ -22,6 +22,12 @@ Feature: DuckDB 观测数据存储
     When 载荷发生变化且批次成功提交，或首轮失败后成功重试
     Then 失败期间保留预留值，提交后按入队时的值释放且不重复清账
 
+  @STORE-PF24 @auto:xunit
+  Scenario: 字节背压等待在预算可用后恢复
+    Given MQ 接入记录正在等待字节预算
+    When 提交释放预留、调参扩大预算或有等待请求取消
+    Then 额度允许的请求恢复准入，仍不足的请求继续等待，取消的请求退出
+
   @STORE-PF04 @auto:xunit
   Scenario: Rollup 仅重算前进水位附近固定迟到窗口内的桶
     Given 首轮回填已将水位写入 DuckDB，随后 DuckDB 连接管理器重启且水位前固定迟到窗口（10 分钟）内的桶又收到迟到指标
