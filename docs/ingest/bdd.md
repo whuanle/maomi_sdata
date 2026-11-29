@@ -313,6 +313,13 @@ Feature: 数据接入
     When 管理器读取实例列表计算期望集（指纹 = 配置 JSON）
     Then 仅可运行实例进入期望集且指纹稳定；配置变化产生新指纹触发对应实例消费者重启，其余实例不受影响
 
+  @INGEST-MQ-SAMPLER-SESSION @auto:xunit
+  Scenario: 缓冲背压期间的消费采样缺口按会话隔离
+    Given 共享缓冲已满，同一配置规则的若干次采样尚未入队
+    When 缓冲恢复并采样当前运行状态
+    Then 同一会话的替换次数计入 sampling_gaps，新会话从零开始
+    And 已移除规则的积压样本随当前活跃规则清理
+
   @INGEST-MQ-SNAPSHOT @auto:xunit
   Scenario: 实例增删期间持续查询 MQ 运行态
     Given 一个已配置且连接的实例保持运行，其它实例同时加入和移除
