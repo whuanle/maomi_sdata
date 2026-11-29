@@ -17,6 +17,7 @@
 - `PromqlSqlTranslator`（T711）：AST→参数化 SQL。语义约定：rate=(max-min)/range_seconds；即时=arg_max(区间末端)；by 键 AS 原标签名输出；without 降级为按序列全标签分组；冷层 read_parquet 合并；表集合由 ITableResolver 提供（>24h 查询建议走 rollup 表，见 storage-layout）。
 - `PromController`（T711）：`GET /api/v1/query`、`GET /api/v1/query_range`（Prometheus JSON 形状，bad_data 错误），对接清单见 configs/grafana-note.md。
 - `PromController` 的即时和范围响应把时间戳写为带可选小数的 Unix 秒数值，样本值仍是使用固定区域格式的字符串。范围点在序列化时逐个写入，每点共用相同的数值和时间格式。[Prometheus HTTP API](https://prometheus.io/docs/prometheus/latest/querying/api/#expression-query-result-formats)
+- Unix 秒输入用十进制定点数转换为 UTC ticks，保留最多七位小数。即时和范围查询共用时间解析。即时查询缺省时间仍取当前时刻，明确提供的无效或越界时间返回 `bad_data`。
 
 ## 数据布局
 

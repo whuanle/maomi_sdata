@@ -16,6 +16,11 @@ namespace SData.Metrics.Api.Controllers;
 [Authorize]
 public class PromController : ControllerBase
 {
+    private static readonly long UnixEpochTicks = DateTimeOffset.UnixEpoch.UtcTicks;
+    private static readonly decimal MinUnixSeconds = -UnixEpochTicks / (decimal)TimeSpan.TicksPerSecond;
+    private static readonly decimal MaxUnixSeconds = (DateTimeOffset.MaxValue.UtcTicks - UnixEpochTicks) / (decimal)TimeSpan.TicksPerSecond;
+    private static readonly TimeSpan InstantLookback = TimeSpan.FromMinutes(5);
+
     private readonly IPromqlExecutor _executor;
 
     /// <summary>
@@ -42,8 +47,13 @@ public class PromController : ControllerBase
             return PromError("bad_data", "query 参数不能为空");
         }
 
-        var to = ParseTime(time) ?? DateTimeOffset.UtcNow;
-        var from = to.AddMinutes(-5);
+        var requestedTo = string.IsNullOrEmpty(time) ? DateTimeOffset.UtcNow : ParseTime(time);
+        if (requestedTo is not { } to || to.UtcTicks < InstantLookback.Ticks)
+        {
+            return PromError("bad_data", "time 参数无效（RFC3339 或 Unix 秒）");
+        }
+
+        var from = to - InstantLookback;
         try
         {
             var result = await _executor.ExecuteAsync(query, from, to, null, cancellationToken);
@@ -130,12 +140,20 @@ public class PromController : ControllerBase
             return null;
         }
 
-        if (double.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, out var unixSeconds))
+        if (decimal.TryParse(value, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var unixSeconds))
         {
-            return DateTimeOffset.FromUnixTimeMilliseconds((long)(unixSeconds * 1000));
+            if (unixSeconds < MinUnixSeconds || unixSeconds > MaxUnixSeconds)
+            {
+                return null;
+            }
+
+            var ticksFromEpoch = (long)decimal.Round(unixSeconds * TimeSpan.TicksPerSecond);
+            return new DateTimeOffset(UnixEpochTicks + ticksFromEpoch, TimeSpan.Zero);
         }
 
-        return DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed) ? parsed : null;
+        return DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed)
+            ? parsed.ToUniversalTime()
+            : null;
     }
 
     private static bool TryParseStep(string? step, out TimeSpan span)
@@ -185,7 +203,7 @@ public class PromController : ControllerBase
         public override void Write(Utf8JsonWriter writer, QuerySample sample, JsonSerializerOptions options)
         {
             writer.WriteStartArray();
-            writer.WriteNumberValue((sample.Time.UtcTicks - DateTimeOffset.UnixEpoch.Ticks) / (decimal)TimeSpan.TicksPerSecond);
+            writer.WriteNumberValue((sample.Time.UtcTicks - UnixEpochTicks) / (decimal)TimeSpan.TicksPerSecond);
             Span<byte> formatted = stackalloc byte[32];
             if (sample.Value.TryFormat(formatted, out var written, provider: CultureInfo.InvariantCulture))
             {

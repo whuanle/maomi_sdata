@@ -130,19 +130,22 @@ public class PromqlExecutorTests : IDisposable
     }
 
     [Theory]
-    [InlineData("250ms")]
-    [InlineData("0.25")]
-    public async Task QueryRange_HttpKeepsSubsecondPointsDistinct(string step)
+    [InlineData("250ms", 0)]
+    [InlineData("0.25", 0)]
+    [InlineData("250ms", 7891)]
+    public async Task QueryRange_HttpKeepsSubsecondPointsDistinct(string step, int offsetTicks)
     {
         var start = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
         Insert("wire_metric", start.AddMilliseconds(20), 1.25, """{"Host":"a"}""");
         Insert("wire_metric", start.AddMilliseconds(280), -2.5, """{"Host":"a"}""");
         Insert("wire_metric", start.AddMilliseconds(520), 3.75, """{"Host":"a"}""");
-        var from = start.ToUnixTimeSeconds();
+        var from = start.ToUnixTimeSeconds() + offsetTicks / (decimal)TimeSpan.TicksPerSecond;
         var url = FormattableString.Invariant($"/api/v1/query_range?query=wire_metric&start={from}&end={from + 0.7m}&step={step}");
 
-        var data = await QueryHttpAsync(url);
+        var response = await QueryHttpAsync(url);
 
+        Assert.Equal("success", response.GetProperty("status").GetString());
+        var data = response.GetProperty("data");
         Assert.Equal("matrix", data.GetProperty("resultType").GetString());
         var series = Assert.Single(data.GetProperty("result").EnumerateArray());
         Assert.Equal("a", series.GetProperty("metric").GetProperty("Host").GetString());
@@ -151,21 +154,39 @@ public class PromqlExecutorTests : IDisposable
         Assert.Equal(["1.25", "-2.5", "3.75"], points.Select(point => point[1].GetString()));
     }
 
-    [Fact]
-    public async Task Query_HttpPreservesFractionalUnixSecondsAndStringValue()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Query_HttpPreservesFractionalUnixSecondsAndStringValue(bool unixSeconds)
     {
         var start = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
         Insert("wire_instant", start.AddMilliseconds(100), 794.625, "{}");
-        var requested = Uri.EscapeDataString(start.AddTicks(4_567_891).ToString("O", CultureInfo.InvariantCulture));
+        var requested = unixSeconds
+            ? FormattableString.Invariant($"{start.ToUnixTimeSeconds() + 0.4567891m}")
+            : Uri.EscapeDataString(start.AddTicks(4_567_891).ToString("O", CultureInfo.InvariantCulture));
 
-        var data = await QueryHttpAsync($"/api/v1/query?query=wire_instant&time={requested}");
+        var response = await QueryHttpAsync($"/api/v1/query?query=wire_instant&time={requested}");
 
+        Assert.Equal("success", response.GetProperty("status").GetString());
+        var data = response.GetProperty("data");
         Assert.Equal("vector", data.GetProperty("resultType").GetString());
         var series = Assert.Single(data.GetProperty("result").EnumerateArray());
         Assert.Equal("wire_instant", series.GetProperty("metric").GetProperty("__name__").GetString());
         var point = series.GetProperty("value");
         Assert.Equal(start.ToUnixTimeSeconds() + 0.4557891m, point[0].GetDecimal());
         Assert.Equal("794.625", point[1].GetString());
+    }
+
+    [Theory]
+    [InlineData("query?query=wire_metric&time=invalid-date")]
+    [InlineData("query?query=wire_metric&time=253402300800")]
+    [InlineData("query_range?query=wire_metric&start=1736899200&end=253402300800&step=1")]
+    public async Task Query_HttpRejectsInvalidTimesAsBadData(string path)
+    {
+        var response = await QueryHttpAsync($"/api/v1/{path}");
+
+        Assert.Equal("error", response.GetProperty("status").GetString());
+        Assert.Equal("bad_data", response.GetProperty("errorType").GetString());
     }
 
     private async Task<JsonElement> QueryHttpAsync(string url)
@@ -188,8 +209,7 @@ public class PromqlExecutorTests : IDisposable
         response.EnsureSuccessStatusCode();
         await using var json = await response.Content.ReadAsStreamAsync();
         using var document = await JsonDocument.ParseAsync(json);
-        Assert.Equal("success", document.RootElement.GetProperty("status").GetString());
-        return document.RootElement.GetProperty("data").Clone();
+        return document.RootElement.Clone();
     }
 
     private void Insert(string name, DateTimeOffset ts, double value, string labels)
