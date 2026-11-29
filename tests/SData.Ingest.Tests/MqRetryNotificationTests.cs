@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using SData.Database;
 using SData.Database.Entities;
+using SData.Database.Sqlite;
 using SData.Infra.Configuration;
 using SData.Infra.Services;
 using SData.Ingest.Consumers;
@@ -613,6 +614,67 @@ public class MqRetryNotificationTests
         }
     }
 
+    [Fact]
+    public async Task DeliveryLookupSupportsBothSqliteModelsAndRetriesAfterCancellation()
+    {
+        var directory = Directory.CreateTempSubdirectory("sdata-notification-query-");
+        try
+        {
+            const long id = 8_700_000_000_000_000_510;
+            var reads = new ReadCounter();
+            var sender = new Sender();
+            await using var baseServices = new ServiceCollection()
+                .AddDbContext<DatabaseContext>(Configure)
+                .AddSingleton<INotificationSender>(sender).BuildServiceProvider();
+            await using var sqliteServices = new ServiceCollection()
+                .AddDbContext<DatabaseContext, SqliteDatabaseContext>(Configure)
+                .AddSingleton<INotificationSender>(sender).BuildServiceProvider();
+            await using var baseScope = baseServices.CreateAsyncScope();
+            await using var sqliteScope = sqliteServices.CreateAsyncScope();
+            var baseDb = baseScope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            var sqliteDb = sqliteScope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            Assert.NotSame(baseDb.Model, sqliteDb.Model);
+            await sqliteDb.Database.EnsureCreatedAsync();
+            sqliteDb.NotificationChannels.Add(new NotificationChannelEntity
+            {
+                Id = 1, Enabled = true, Name = "fixture", Type = "webhook", ProtectedConfig = "unused",
+            });
+            await sqliteDb.SaveChangesAsync();
+
+            using var baseWorker = new MqNotificationWorker(baseServices.GetRequiredService<IServiceScopeFactory>(),
+                new Settings(id), new DefaultIdProvider(1), NullLogger<MqNotificationWorker>.Instance);
+            MqFailureEvents.Publish(new(id, "base-model", "parse", "fixture", "fixture", DateTimeOffset.UtcNow));
+            await baseWorker.RunOnceAsync(default);
+            Assert.Single(sender.Deliveries);
+
+            using var sqliteWorker = new MqNotificationWorker(sqliteServices.GetRequiredService<IServiceScopeFactory>(),
+                new Settings(id + 1), new DefaultIdProvider(2), NullLogger<MqNotificationWorker>.Instance);
+            using var stop = new CancellationTokenSource();
+            reads.BeforeStateRead = token =>
+            {
+                Assert.Equal(stop.Token, token);
+                stop.Cancel();
+            };
+            MqFailureEvents.Publish(new(id + 1, "sqlite-model", "parse", "fixture", "fixture", DateTimeOffset.UtcNow));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sqliteWorker.RunOnceAsync(stop.Token));
+            Assert.Single(sender.Deliveries);
+
+            reads.BeforeStateRead = null;
+            await sqliteWorker.RunOnceAsync(default);
+            Assert.Equal(2, sender.Deliveries.Count);
+            var states = await sqliteDb.MqNotificationStates.OrderBy(state => state.InstanceId).ToArrayAsync();
+            Assert.Equal(new[] { "base-model", "sqlite-model" }, states.Select(state => state.Topic));
+            Assert.All(states, state => Assert.Equal("failed", state.DeliveryStatus));
+
+            void Configure(DbContextOptionsBuilder builder)
+                => builder.UseSqlite("Data Source=" + Path.Combine(directory.FullName, "test.db")).AddInterceptors(reads);
+        }
+        finally
+        {
+            Directory.Delete(directory.FullName, recursive: true);
+        }
+    }
+
     private sealed class ReadCounter : DbCommandInterceptor
     {
         public int Count { get; set; }
@@ -620,6 +682,8 @@ public class MqRetryNotificationTests
         public int CapacityChecks { get; set; }
 
         public List<Guid> StateReadContexts { get; } = [];
+
+        public Action<CancellationToken>? BeforeStateRead { get; set; }
 
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
             CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
@@ -635,6 +699,7 @@ public class MqRetryNotificationTests
                 else if (command.CommandText.Contains("mq_notification_state", StringComparison.Ordinal) && eventData.Context != null)
                 {
                     StateReadContexts.Add(eventData.Context.ContextId.InstanceId);
+                    BeforeStateRead?.Invoke(cancellationToken);
                 }
             }
 
