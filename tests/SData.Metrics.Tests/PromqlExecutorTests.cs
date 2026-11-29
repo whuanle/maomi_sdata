@@ -30,11 +30,10 @@ public class PromqlExecutorTests : IDisposable
 
         var options = new SystemOptions();
         options.DuckDb.Path = "prom-test.duckdb";
-        options.DuckDb.Threads = 2;
         options.S3 = new S3Options();
 
         _connectionManager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-        _connectionManager.InitializeAsync().GetAwaiter().GetResult();
+        _connectionManager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
         var today = DateTimeOffset.UtcNow;
         _connectionManager.EnsureDayTablesAsync(TimeTables.MetricsPrefix, [today, today.AddDays(1)]).GetAwaiter().GetResult();
 
@@ -117,6 +116,75 @@ public class PromqlExecutorTests : IDisposable
     {
         await Assert.ThrowsAsync<PromqlParseException>(
             () => _executor.ExecuteAsync("sum(", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, null));
+    }
+
+    [Theory]
+    [InlineData("host=\"\"", 1, 2, 3, 4)]
+    [InlineData("host!=\"prod\"", 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12)]
+    [InlineData("host!=\"\"", 5, 6, 7, 8, 9, 10, 11, 12)]
+    [InlineData("host=~\"prod\"", 5)]
+    [InlineData("host!~\"prod\"", 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12)]
+    [InlineData("host=~\"prod|stage\"", 5, 8)]
+    [InlineData("host=~\"prod|stage|a|b|c|d|e|f|g\"", 5, 8)]
+    [InlineData("host!~\"prod|stage\"", 1, 2, 3, 4, 6, 7, 9, 10, 11, 12)]
+    [InlineData("host=~\"|prod|stage\"", 1, 2, 3, 4, 5, 8)]
+    [InlineData("host=~\"\"", 1, 2, 3, 4)]
+    [InlineData("host=~\"O'Reilly|stage\"", 8)]
+    [InlineData("host!~\".*\"")]
+    [InlineData("host!~\".+\"", 1, 2, 3, 4)]
+    [InlineData("host=~\"prod.canary\"", 6, 10, 12)]
+    [InlineData("host=~\"(?-s:prod.canary)\"", 6, 12)]
+    [InlineData("host=~\"prod\\\\.canary\"", 12)]
+    [InlineData("host=~\"prod|stage\",host!=\"prod\"", 8)]
+    public async Task LabelMatchers_UseEmptyAndWholeValueSemantics(string matchers, params int[] expected)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var table = TimeTables.Name(TimeTables.MetricsPrefix, now);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            INSERT INTO {{table}} (name, ts, value, labels, kind)
+            SELECT 'matcher_fixture', $ts, value, labels, 'gauge'
+            FROM (VALUES (1, NULL), (2, '{}'), (3, '{"host":null}'), (4, '{"host":""}'),
+                         (5, '{"host":"prod"}'), (6, '{"host":"prod-canary"}'), (7, '{"host":"pre-prod"}'),
+                         (8, '{"host":"stage"}'), (9, '{"host":"other"}'), (10, '{"host":"prod\ncanary"}'),
+                         (11, '{"host":"PROD"}'), (12, '{"host":"prod.canary"}')) AS fixture(value, labels)
+            """, [new DuckDB.NET.Data.DuckDBParameter("ts", now.UtcDateTime)]);
+
+        var result = await _executor.ExecuteAsync($"matcher_fixture{{{matchers}}}", now.AddMinutes(-1), now.AddMinutes(1), null);
+
+        Assert.Equal("vector", result.ResultType);
+        Assert.Equal(expected.Select(value => (double)value), result.Result.Select(item => item.Value!.Value.Value).Order());
+    }
+
+    [Fact]
+    public async Task RangeLabelMatchers_ReturnEachNonMatchingValueInItsOwnSeries()
+    {
+        var now = DateTimeOffset.UtcNow;
+        Insert("matcher_fixture", now, 11, "{}");
+        Insert("matcher_fixture", now, 22, """{"host":"prod-canary"}""");
+        Insert("matcher_fixture", now, 88, """{"host":"prod"}""");
+        Insert("matcher_fixture", now.AddMinutes(1), 12, "{}");
+        Insert("matcher_fixture", now.AddMinutes(1), 23, """{"host":"prod-canary"}""");
+
+        var result = await _executor.ExecuteAsync("""matcher_fixture{host!~"prod"}""", now.AddSeconds(-1), now.AddSeconds(119), TimeSpan.FromMinutes(1));
+
+        Assert.Equal("matrix", result.ResultType);
+        Assert.Equal(2, result.Result.Count);
+        Assert.Equal([11d, 12d], Assert.Single(result.Result, item => !item.Metric.ContainsKey("host")).Values.Select(point => point.Value));
+        Assert.Equal([22d, 23d], Assert.Single(result.Result, item => item.Metric.GetValueOrDefault("host") == "prod-canary").Values.Select(point => point.Value));
+    }
+
+    [Fact]
+    public async Task LabelMatchers_TreatHistoricalNonObjectsAndInvalidJsonAsAbsent()
+    {
+        var now = DateTimeOffset.UtcNow;
+        Insert("matcher_fixture", now, 1, """["prod"]""");
+        Insert("matcher_fixture", now, 2, "invalid-json");
+        Insert("matcher_fixture", now, 3, """{"host":"prod"}""");
+
+        var result = await _executor.ExecuteAsync("""matcher_fixture{host=""}""", now.AddMinutes(-1), now.AddMinutes(1), null);
+
+        Assert.Equal([1d, 2d], result.Result.Select(item => item.Value!.Value.Value).Order());
+        Assert.All(result.Result, item => Assert.Equal(new KeyValuePair<string, string>("__name__", "matcher_fixture"), Assert.Single(item.Metric)));
     }
 
     private void Insert(string name, DateTimeOffset ts, double value, string labels)

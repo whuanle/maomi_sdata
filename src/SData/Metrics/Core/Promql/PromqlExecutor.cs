@@ -176,6 +176,11 @@ public class PromqlExecutor : IPromqlExecutor
         try
         {
             using var document = System.Text.Json.JsonDocument.Parse(labelsJson);
+            if (document.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+            {
+                return;
+            }
+
             foreach (var property in document.RootElement.EnumerateObject())
             {
                 if (property.Value.ValueKind == System.Text.Json.JsonValueKind.String)
