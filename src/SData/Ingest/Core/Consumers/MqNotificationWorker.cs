@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -20,6 +22,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
     private const int StateUpdateBatchSize = 32;
     private const int StateCapacityLimit = 4096;
     private static readonly TimeSpan TickInterval = TimeSpan.FromSeconds(2);
+    private static readonly ConditionalWeakTable<IModel, Func<DatabaseContext, long, string, long, CancellationToken, Task<DeliveryTarget>>> DeliveryQueries = new();
     private readonly Queue<PendingDelivery> _pending = new();
     private int _running;
 
@@ -322,15 +325,16 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         CancellationToken token)
     {
         var (failure, channel, channelId) = delivery;
-        var target = await db.MqNotificationStates
-            .Where(state => state.InstanceId == instance.Id && state.Topic == failure.Topic && state.ChannelId == channelId)
-            .DefaultIfEmpty()
-            .Select(state => new
-            {
-                State = state,
-                ChannelEnabled = db.NotificationChannels.Any(channel => channel.Id == channelId && channel.Enabled),
-            })
-            .SingleAsync(token);
+        // EF Core binds a compiled query to the model it first executes against.
+        var query = DeliveryQueries.GetValue(db.Model, static _ => EF.CompileAsyncQuery(
+            (DatabaseContext database, long instanceId, string topic, long targetChannelId, CancellationToken _) =>
+                database.MqNotificationStates
+                    .Where(state => state.InstanceId == instanceId && state.Topic == topic && state.ChannelId == targetChannelId)
+                    .DefaultIfEmpty()
+                    .Select(state => new DeliveryTarget(state,
+                        database.NotificationChannels.Any(channel => channel.Id == targetChannelId && channel.Enabled)))
+                    .Single()));
+        var target = await query(db, instance.Id, failure.Topic, channelId, token);
         var state = target.State;
         var creating = state is null;
         if (state == null)
@@ -456,6 +460,8 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         MqNotificationRuntime.Publish(delivery.Failure.InstanceId, delivery.Failure.Topic, delivery.Channel,
             state.SuppressedUntil, state.SuppressedCount, status);
     }
+
+    private sealed record DeliveryTarget(MqNotificationStateEntity? State, bool ChannelEnabled);
 
     private sealed record PendingDelivery(MqFailureEvent Failure, string Channel, long ChannelId)
     {

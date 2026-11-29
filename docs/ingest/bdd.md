@@ -341,6 +341,13 @@ Feature: 数据接入
     Then 处理成功后清除跟踪状态，异常后重建 SQLite 上下文
     And 后续渠道读取当前启用状态，已成功预留的结果可在后续批次写回
 
+  @INGEST-MQ-DELIVERY-QUERY @auto:xunit
+  Scenario: 两个 SQLite 模型分别执行渠道查询并恢复取消的任务
+    Given 同一进程内有两种 SQLite 上下文模型
+    When 第二种模型的工作器在读取渠道和冷却状态时收到取消
+    Then 本轮取消且该渠道没有触发发送
+    And 下一轮继续该渠道，两种模型处理的状态都能从数据库读回
+
   @INGEST-MQ-DELIVERY-OUTCOME-BATCH @auto:xunit
   Scenario: 单独预留后合批写回投递结果
     Given 同轮有多个 MQ 告警渠道需要发送
