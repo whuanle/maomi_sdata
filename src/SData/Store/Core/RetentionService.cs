@@ -127,6 +127,16 @@ public class RetentionService : BackgroundService
     private async Task DropAndExpireAsync(CancellationToken cancellationToken)
     {
         var expired = await LoadExpiredColdObjectsAsync(cancellationToken);
+        var shared = new HashSet<string>(StringComparer.Ordinal);
+        if (expired.Count != 0)
+        {
+            var candidates = expired.Select(row => row.Id).ToHashSet();
+            var keys = expired.Select(row => row.ObjectKey).Distinct(StringComparer.Ordinal).ToArray();
+            var references = await ReadReferencesAsync(keys, cancellationToken);
+            shared.UnionWith(references.Where(row => !candidates.Contains(row.Id)).Select(row => row.ObjectKey));
+        }
+
+        var metadataOnly = new HashSet<string>(StringComparer.Ordinal);
         HashSet<string> newlyHidden;
         using (await _connectionManager.ChangeSourcesAsync(cancellationToken))
         {
@@ -148,42 +158,48 @@ public class RetentionService : BackgroundService
             await DropExpiredAsync(DataDomain.RumSession, TimeTables.RumSessionPrefix, cancellationToken);
             await DropExpiredAsync(DataDomain.RumEvent, TimeTables.RumEventPrefix, cancellationToken);
             await DropExpiredAsync(DataDomain.RumReplay, TimeTables.RumReplayPrefix, cancellationToken);
-            newlyHidden = _ledgerCache.Suppress(expired.Select(item => item.ObjectKey));
+            newlyHidden = _ledgerCache.Suppress(expired.Where(row => row.DeletePending || !shared.Contains(row.ObjectKey)).Select(row => row.ObjectKey));
+            newlyHidden.ExceptWith(expired.Where(row => row.DeletePending).Select(row => row.ObjectKey));
         }
 
         if (expired.Count != 0)
         {
-            await ExpireColdObjectsAsync(expired, newlyHidden, cancellationToken);
+            await ExpireColdObjectsAsync(expired, shared, newlyHidden, metadataOnly, cancellationToken);
         }
 
-        await ReconcileHiddenObjectsAsync(cancellationToken);
+        await ReconcileHiddenObjectsAsync(metadataOnly, cancellationToken);
     }
 
-    private async Task ReconcileHiddenObjectsAsync(CancellationToken cancellationToken)
+    private async Task ReconcileHiddenObjectsAsync(HashSet<string> metadataOnly, CancellationToken cancellationToken)
     {
-        var checkedKeys = _ledgerCache.GetSuppressedKeys();
+        metadataOnly.UnionWith(_ledgerCache.GetSuppressedKeys());
+        var checkedKeys = metadataOnly.ToArray();
         if (checkedKeys.Length == 0)
         {
             return;
         }
 
-        var retained = new List<ColdLedgerCache.RetainedObject>();
-        await using (var scope = _scopeFactory.CreateAsyncScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-            await db.Database.OpenConnectionAsync(cancellationToken);
-            foreach (var keys in checkedKeys.Chunk(512))
-            {
-                var rows = await db.ColdArchives.Where(row => keys.Contains(row.ObjectKey))
-                    .Select(row => new ColdLedgerCache.RetainedObject(row.Id, row.Domain, row.ObjectKey))
-                    .ToListAsync(cancellationToken);
-                retained.AddRange(rows);
-            }
-        }
-
+        var retained = await ReadReferencesAsync(checkedKeys, cancellationToken);
         // 对象存储和 SQLite 查询都已完成。仅在发布快照并解除隐藏时等待读者退出。
         using var handoff = await _connectionManager.ChangeSourcesAsync(cancellationToken);
         await _ledgerCache.ReconcileExpiredObjectsAsync(checkedKeys, retained, cancellationToken);
+    }
+
+    private async Task<List<ColdLedgerCache.RetainedObject>> ReadReferencesAsync(string[] keys, CancellationToken cancellationToken)
+    {
+        var retained = new List<ColdLedgerCache.RetainedObject>();
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+        await db.Database.OpenConnectionAsync(cancellationToken);
+        foreach (var chunk in keys.Chunk(512))
+        {
+            var rows = await db.ColdArchives.Where(row => chunk.Contains(row.ObjectKey))
+                .Select(row => new ColdLedgerCache.RetainedObject(row.Id, row.Domain, row.ObjectKey))
+                .ToListAsync(cancellationToken);
+            retained.AddRange(rows);
+        }
+
+        return retained;
     }
 
     /// <summary>汇总表与指标总保留期一致；非正值表示永久保留.</summary>
@@ -208,7 +224,9 @@ public class RetentionService : BackgroundService
         var retention = _settingsProvider.GetRetention();
         await using var scope = _scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-        IQueryable<ColdArchiveEntity>? candidates = null;
+        IQueryable<ColdArchiveEntity> candidates = db.ColdArchives.FromSqlRaw("""
+            SELECT * FROM "ColdArchives" WHERE "delete_pending" = 1
+            """);
         foreach (var (domain, _) in ArchiveService.Domains)
         {
             var (hotDays, coldDays) = ArchiveService.ResolveRetention(domain, retention, _systemOptions.DuckDb);
@@ -221,17 +239,12 @@ public class RetentionService : BackgroundService
             var cutoff = today.AddDays(-(hotDays + coldDays)).ToString(TimeTables.DayFormat, CultureInfo.InvariantCulture);
             // UTC yyyyMMdd 可按字符串范围定位。保留下面的精确日期校验，避免误删历史错误格式。
             var range = db.ColdArchives.FromSql($"""
-                SELECT * FROM "ColdArchives" WHERE "Domain" = {name} AND "Day" < {cutoff}
+                SELECT * FROM "ColdArchives" WHERE "Domain" = {name} AND "Day" < {cutoff} AND "delete_pending" = 0
                 """);
-            candidates = candidates is null ? range : candidates.Concat(range);
+            candidates = candidates.Concat(range);
         }
 
-        if (candidates is null)
-        {
-            return [];
-        }
-
-        var rows = await candidates.Select(x => new ArchivedObject(x.Id, x.Domain, x.Day, x.ObjectKey, x.S3EndpointKey))
+        var rows = await candidates.Select(x => new ArchivedObject(x.Id, x.Domain, x.Day, x.ObjectKey, x.S3EndpointKey, x.DeletePending))
             .ToListAsync(cancellationToken);
         if (rows.Count == 0)
         {
@@ -266,70 +279,134 @@ public class RetentionService : BackgroundService
         return expired;
     }
 
-    private async Task ExpireColdObjectsAsync(IReadOnlyList<ArchivedObject> archived, HashSet<string> newlyHidden, CancellationToken cancellationToken)
+    private async Task ExpireColdObjectsAsync(IReadOnlyList<ArchivedObject> archived, HashSet<string> shared, HashSet<string> newlyHidden,
+        HashSet<string> metadataOnly, CancellationToken cancellationToken)
     {
         try
         {
-            foreach (var (id, domain, _, objectKey, s3EndpointKey) in archived)
+            foreach (var group in archived.GroupBy(row => row.ObjectKey, StringComparer.Ordinal))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var deletedPrimary = false;
+                var key = group.Key;
+                var ids = group.Select(row => row.Id).ToArray();
+                var wasPending = group.Any(row => row.DeletePending);
+                var marked = false;
+                var removedPrimary = false;
                 try
                 {
-                    var parsed = ArchiveService.Domains
-                        .Select(x => x.Domain)
-                        .First(x => ArchiveService.DomainName(x) == domain);
-                    var idxKey = ColdTermIndex.ToIdxKey(objectKey);
-                    if (parsed == DataDomain.Logs && !string.Equals(idxKey, objectKey, StringComparison.Ordinal))
+                    if (shared.Contains(key))
                     {
-                        await _objectStore.DeleteArchivedAsync(idxKey, s3EndpointKey, cancellationToken);
+                        if (wasPending)
+                        {
+                            _logger.LogWarning("冷存对象 {ObjectKey} 已处于删除流程且另有台账引用，暂缓清理", key);
+                            continue;
+                        }
+
+                        await DeleteLedgerRowsAsync(ids, cancellationToken);
+                        metadataOnly.Add(key);
+                        continue;
                     }
 
-                    var normalizedKey = objectKey.Replace("\\", "/");
-                    var parent = normalizedKey.Split("/")[^2];
-                    var shard = Path.GetFileNameWithoutExtension(normalizedKey);
-                    if (Guid.TryParseExact(parent, "N", out _))
+                    var markedCount = await SetDeletePendingAsync(ids, true, cancellationToken);
+                    newlyHidden.Remove(key);
+                    if (markedCount != ids.Length)
                     {
-                        shard = parent + "_" + shard;
+                        continue;
                     }
 
-                    var idxMirror = ColdTermIndex.LocalMirrorPath(ArchiveService.DomainName(parsed), shard);
-                    if (File.Exists(idxMirror))
-                    {
-                        File.Delete(idxMirror);
-                    }
-
-                    _coldCache.Invalidate(objectKey, s3EndpointKey);
-                    await _objectStore.DeleteArchivedAsync(objectKey, s3EndpointKey, cancellationToken);
-                    deletedPrimary = true;
-                    newlyHidden.Remove(objectKey);
-
-                    // 主对象已删除后提交台账不响应取消，缓存交接前保持隐藏。
-                    await using var scope = _scopeFactory.CreateAsyncScope();
-                    var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-                    var deleted = await db.ColdArchives.Where(x => x.Id == id).ExecuteDeleteAsync(CancellationToken.None);
-                    _connectionManager.RecordRetentionArchiveRecordsExpired(deleted);
+                    marked = true;
+                    await DeleteColdObjectAsync(key, group.First().S3EndpointKey, group.Select(row => row.Domain).Distinct(), cancellationToken);
+                    removedPrimary = true;
+                    // 请求已完成，提交台账删除不再响应取消。失败时持久化标记留给下轮。
+                    await DeleteLedgerRowsAsync(ids, CancellationToken.None);
                 }
-                catch (Exception exception) when (exception is not OperationCanceledException)
+                catch (Exception exception)
                 {
-                    if (deletedPrimary)
+                    if (marked && !removedPrimary && !key.StartsWith("s3://", StringComparison.Ordinal))
                     {
-                        _logger.LogError(exception, "冷存主对象已删除但台账提交失败，保持隐藏并待下轮修复：{ObjectKey}", objectKey);
+                        await TryRestoreLocalObjectAsync(key, ids);
                     }
-                    else
+
+                    if (exception is OperationCanceledException)
                     {
-                        _logger.LogWarning(exception, "冷存对象删除失败，保留台账待下轮重试：{ObjectKey}", objectKey);
+                        throw;
                     }
+
+                    _logger.LogWarning(exception, "冷存归档 {ObjectKey} 清理未完成，将按台账状态重试", key);
                 }
             }
         }
         finally
         {
-            // 只恢复本轮新隐藏且未删除主对象的键。同键的另一行可能已经提交删除。
             foreach (var key in newlyHidden)
             {
                 _ledgerCache.Restore(key);
             }
+        }
+    }
+
+    private async Task DeleteColdObjectAsync(string key, string? s3EndpointKey, IEnumerable<string> domains, CancellationToken cancellationToken)
+    {
+        var normalized = key.Replace('\\', '/');
+        var parent = normalized.Split('/')[^2];
+        var shard = Path.GetFileNameWithoutExtension(normalized);
+        if (Guid.TryParseExact(parent, "N", out _))
+        {
+            shard = parent + "_" + shard;
+        }
+
+        foreach (var domain in domains)
+        {
+            if (domain == ArchiveService.DomainName(DataDomain.Logs))
+            {
+                var indexKey = ColdTermIndex.ToIdxKey(key);
+                if (!string.Equals(indexKey, key, StringComparison.Ordinal))
+                {
+                    await _objectStore.DeleteArchivedAsync(indexKey, s3EndpointKey, cancellationToken);
+                }
+            }
+
+            var mirror = ColdTermIndex.LocalMirrorPath(domain, shard);
+            if (File.Exists(mirror))
+            {
+                File.Delete(mirror);
+            }
+        }
+
+        _coldCache.Invalidate(key, s3EndpointKey);
+        await _objectStore.DeleteArchivedAsync(key, s3EndpointKey, cancellationToken);
+    }
+
+    private async Task<int> SetDeletePendingAsync(long[] ids, bool pending, CancellationToken cancellationToken)
+    {
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+        return await db.ColdArchives.Where(row => ids.Contains(row.Id))
+            .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.DeletePending, pending), cancellationToken);
+    }
+
+    private async Task DeleteLedgerRowsAsync(long[] ids, CancellationToken cancellationToken)
+    {
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+        var deleted = await db.ColdArchives.Where(row => ids.Contains(row.Id)).ExecuteDeleteAsync(cancellationToken);
+        _connectionManager.RecordRetentionArchiveRecordsExpired(deleted);
+    }
+
+    private async Task TryRestoreLocalObjectAsync(string key, long[] ids)
+    {
+        try
+        {
+            // 本地文件删除是同步操作。再次确认文件存在后才能撤销标记；S3 请求结果可能不确定。
+            if (await _objectStore.ExistsAsync(key, CancellationToken.None))
+            {
+                await SetDeletePendingAsync(ids, false, CancellationToken.None);
+                _ledgerCache.Restore(key);
+            }
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "无法核实冷存对象 {ObjectKey} 仍可读，保留待删除状态", key);
         }
     }
 
@@ -367,5 +444,5 @@ public class RetentionService : BackgroundService
         _connectionManager.RecordRetentionTablesDropped(1);
     }
 
-    private sealed record ArchivedObject(long Id, string Domain, string Day, string ObjectKey, string? S3EndpointKey);
+    private sealed record ArchivedObject(long Id, string Domain, string Day, string ObjectKey, string? S3EndpointKey, bool DeletePending);
 }

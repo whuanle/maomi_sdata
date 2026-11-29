@@ -35,6 +35,10 @@ public class ColdArchiveEntity : Audits.FullAuditedEntity
     [Column("s3_endpoint_key")]
     public string? S3EndpointKey { get; set; }
 
+    /// <summary>已登记对象删除，等待存储和台账均清理完成.</summary>
+    [Column("delete_pending")]
+    public bool DeletePending { get; set; }
+
     /// <summary>
     /// 归档行数（与原天表 COUNT(*) 一致才落台账）.
     /// </summary>
