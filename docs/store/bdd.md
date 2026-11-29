@@ -28,6 +28,12 @@ Feature: DuckDB 观测数据存储
     When 提交释放预留、调参扩大预算或有等待请求取消
     Then 额度允许的请求恢复准入，仍不足的请求继续等待，取消的请求退出
 
+  @STORE-PF25 @auto:xunit
+  Scenario: 低水位凑批响应后来到达的 MQ 和水位变化
+    Given 单个写入器正在等待低水位批次
+    When MQ 开始等待回执、队列达到半批或等待截止
+    Then 写入器进入落库，停止信号取消等待，MQ 仍在事务提交后收到回执
+
   @STORE-PF04 @auto:xunit
   Scenario: Rollup 仅重算前进水位附近固定迟到窗口内的桶
     Given 首轮回填已将水位写入 DuckDB，随后 DuckDB 连接管理器重启且水位前固定迟到窗口（10 分钟）内的桶又收到迟到指标

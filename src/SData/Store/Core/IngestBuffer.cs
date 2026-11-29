@@ -91,6 +91,7 @@ public class IngestBuffer : IIngestBuffer
 
     private readonly Channel<IngestItem> _channel;
     private readonly int[] _buffered = new int[KindNames.Length];
+    private BatchWaiter? _batchWaiter;
     private int _capacity;
     private long _byteBudgetBytes;
     private long _estimatedBytes;
@@ -290,7 +291,14 @@ public class IngestBuffer : IIngestBuffer
             for (var i = 0; i < records.Count; i++)
             {
                 var estimated = EstimateRecord(records[i]);
-                await WaitReserveBytesAsync(estimated, cancellationToken);
+                var reservation = WaitReserveBytesAsync(estimated, cancellationToken);
+                if (!reservation.IsCompleted)
+                {
+                    // 已有批次需先提交，等待字节的 MQ 才能入队。
+                    Volatile.Read(ref _batchWaiter)?.Complete();
+                }
+
+                await reservation;
                 var persisted = i == records.Count - 1 ? receipt : null;
                 var item = new IngestItem(IngestKind.Log, records[i], estimated, persisted, counted: false);
                 try
@@ -319,6 +327,13 @@ public class IngestBuffer : IIngestBuffer
         Interlocked.Increment(ref buffered);
         if (_channel.Writer.TryWrite(item))
         {
+            var waiter = Volatile.Read(ref _batchWaiter);
+            if (waiter is not null && !waiter.Task.IsCompleted
+                && (!item.Counted || _channel.Reader.Count >= waiter.MinimumCount))
+            {
+                waiter.Complete();
+            }
+
             return true;
         }
 
@@ -332,6 +347,7 @@ public class IngestBuffer : IIngestBuffer
         cancellationToken.ThrowIfCancellationRequested();
         while (!TryWriteBuffered(item))
         {
+            Volatile.Read(ref _batchWaiter)?.Complete();
             if (!await _channel.Writer.WaitToWriteAsync(cancellationToken))
             {
                 throw new ChannelClosedException();
@@ -343,6 +359,32 @@ public class IngestBuffer : IIngestBuffer
 
     /// <summary>有调用方正在等待落库回执（写入器应立即刷写，不做低水位聚合等待）.</summary>
     public bool HasPersistWaiters => Volatile.Read(ref _persistWaiters) > 0;
+
+    /// <summary>单写入器在低水位等待半批、MQ 回执请求或本轮截止时间.</summary>
+    internal async Task WaitForBatchAsync(int minimumCount, int flushIntervalMs, CancellationToken stoppingToken)
+    {
+        var waiter = new BatchWaiter(minimumCount);
+        Volatile.Write(ref _batchWaiter, waiter);
+        try
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+            // 登记后再检查，覆盖写入器判断低水位时已经开始的入队或 MQ 请求。
+            if (HasPersistWaiters || _channel.Reader.Count >= minimumCount || flushIntervalMs <= 0)
+            {
+                return;
+            }
+
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            using var registration = deadline.Token.UnsafeRegister(static state => ((BatchWaiter)state!).Complete(), waiter);
+            deadline.CancelAfter(flushIntervalMs);
+            await waiter.Task;
+            stoppingToken.ThrowIfCancellationRequested();
+        }
+        finally
+        {
+            Volatile.Write(ref _batchWaiter, null);
+        }
+    }
 
     /// <inheritdoc/>
     public bool TryEnqueueLog(LogRecord record) => TryEnqueue(IngestKind.Log, record);
@@ -591,6 +633,17 @@ public class IngestBuffer : IIngestBuffer
     public void MarkProcessed(IngestKind kind, int count)
     {
         Interlocked.Add(ref _processed[(int)kind], count);
+    }
+
+    private sealed class BatchWaiter(int minimumCount)
+    {
+        private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int MinimumCount { get; } = minimumCount;
+
+        public Task Task => _completion.Task;
+
+        public void Complete() => _completion.TrySetResult();
     }
 
     private sealed class ByteBudgetSignal
