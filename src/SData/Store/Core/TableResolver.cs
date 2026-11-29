@@ -101,7 +101,7 @@ public sealed class TableResolver : ITableResolver
         var ledger = await _ledgerCache.GetSnapshotAsync(ArchiveService.DomainName(domain), cancellationToken);
         if (ledger is not null)
         {
-            foreach (var table in _connectionManager.GetManagedTables(prefix).Where(TimeTables.IsArchive))
+            foreach (var (table, _) in _connectionManager.GetUnpublishedArchives(prefix))
             {
                 if (_ledgerCache.HasVisibleArchive(ledger, TimeTables.ArchiveId(table)))
                 {

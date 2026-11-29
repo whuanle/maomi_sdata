@@ -30,6 +30,7 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     private long _s3SourceGeneration;
     private readonly ConcurrentDictionary<string, string[]> _logColumns = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _tables = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ArchiveTable> _archiveTables = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> _views = new(StringComparer.OrdinalIgnoreCase);
     private long _nextViewGeneration;
     private DuckDBConnection? _master;
@@ -37,6 +38,12 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     private long _lastResourceDiagnosticTicks;
     private sealed record MemoryState(string Configured, string Effective);
     private MemoryState _memory = new(string.Empty, string.Empty);
+
+    private sealed class ArchiveTable(DateTimeOffset? day)
+    {
+        public DateTimeOffset? Day { get; } = day;
+        public volatile bool Published;
+    }
 
     internal sealed record S3Route(string EndpointKey, string Endpoint, string Bucket, string Prefix)
     {
@@ -57,7 +64,6 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     private readonly ArchiveCoordination _archiveCoordination = new();
     private readonly StorePerformanceMetrics _performanceMetrics = new();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _tableLocks = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> _publishedSnapshots = new(StringComparer.Ordinal);
 
     public StorePerformanceSnapshot Snapshot => _performanceMetrics.Snapshot;
 
@@ -267,7 +273,38 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
         return columns.Count == expected.Length && columns.ToHashSet(StringComparer.Ordinal).SetEquals(expected);
     }
 
-    internal void HidePublishedSnapshot(string table) => _publishedSnapshots.TryAdd(table, 0);
+    private void TrackTable(string name)
+    {
+        if (_tables.TryAdd(name, 0) && TimeTables.IsArchive(name))
+        {
+            _archiveTables.TryAdd(name, new ArchiveTable(TimeTables.ParseDay(name)));
+        }
+    }
+
+    private void ForgetTable(string name)
+    {
+        _archiveTables.TryRemove(name, out _);
+        _tables.TryRemove(name, out _);
+    }
+
+    internal void HidePublishedSnapshot(string table)
+    {
+        if (_archiveTables.TryGetValue(table, out var archive))
+        {
+            archive.Published = true;
+        }
+    }
+
+    internal IEnumerable<(string Name, DateTimeOffset? Day)> GetUnpublishedArchives(string prefix)
+    {
+        foreach (var (name, archive) in _archiveTables)
+        {
+            if (!archive.Published && name.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                yield return (name, archive.Day);
+            }
+        }
+    }
 
     internal async Task<string?> FreezeDayAsync(string prefix, DateTimeOffset day, CancellationToken token)
     {
@@ -282,28 +319,34 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
         if (TimeTables.IsViewBacked(prefix) && _views.ContainsKey(table))
         {
             // 视图门面天：伴生物理表整体改名为快照 + 视图重建为宽列快照（归档 COPY/词项索引零改动）。
-            // 四条 DDL 在一个事务内原子提交，中断即整体回滚，不会留下指向已改名表的坏视图
+            // 改名、索引和视图变更在一个事务内提交，失败时一并回滚。
             var (snapshot, dataSnapshot, resSnapshot) = SnapshotNames(prefix, day);
             var dataTable = TimeTables.DataTableName(prefix, day);
             var resTable = TimeTables.ResTableName(prefix, day);
             using var writeLease = await LockWriteAsync(token);
             using var connection = CloneConnection();
             using var transaction = connection.BeginTransaction();
+            await ExecuteInTransactionAsync(connection, transaction, $"DROP VIEW {table}", token);
+            if (prefix == TimeTables.TracesPrefix)
+            {
+                // DuckDB 不允许重命名有 ART 索引依赖的窄表，原索引名留给新热分区。
+                await ExecuteInTransactionAsync(connection, transaction, $"DROP INDEX IF EXISTS {dataTable}_tid_idx", token);
+            }
+
             await ExecuteInTransactionAsync(connection, transaction, $"ALTER TABLE {dataTable} RENAME TO {dataSnapshot}", token);
             await ExecuteInTransactionAsync(connection, transaction, $"ALTER TABLE {resTable} RENAME TO {resSnapshot}", token);
-            await ExecuteInTransactionAsync(connection, transaction, $"DROP VIEW {table}", token);
             await ExecuteInTransactionAsync(connection, transaction, TimeTables.ViewSql(snapshot, dataSnapshot, resSnapshot, prefix).Replace("IF NOT EXISTS ", string.Empty, StringComparison.Ordinal), token);
             transaction.Commit();
-            _tables.TryRemove(table, out _);
+            ForgetTable(table);
             _views.TryRemove(table, out _);
-            _tables.TryRemove(dataTable, out _);
-            _tables.TryRemove(resTable, out _);
+            ForgetTable(dataTable);
+            ForgetTable(resTable);
             InvalidateLogColumns(table);
             InvalidateLogColumns(dataTable);
-            _tables.TryAdd(snapshot, 0);
+            TrackTable(snapshot);
             _views.TryAdd(snapshot, Interlocked.Increment(ref _nextViewGeneration));
-            _tables.TryAdd(dataSnapshot, 0);
-            _tables.TryAdd(resSnapshot, 0);
+            TrackTable(dataSnapshot);
+            TrackTable(resSnapshot);
             return snapshot;
         }
 
@@ -314,9 +357,9 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
         }
 
         await ExecuteWriteAsync($"ALTER TABLE {table} RENAME TO {snapshotName}", cancellationToken: token);
-        _tables.TryRemove(table, out _);
+        ForgetTable(table);
         InvalidateLogColumns(table);
-        _tables.TryAdd(snapshotName, 0);
+        TrackTable(snapshotName);
         return snapshotName;
     }
 
@@ -409,12 +452,12 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
         // 缓存已有表名与视图名（logs/traces 天对象自视图门面改造后为视图；旧宽表仍为物理表）
         await foreach (var table in QueryEachAsync("SELECT table_name FROM duckdb_tables()", cancellationToken))
         {
-            _tables.TryAdd(table, 0);
+            TrackTable(table);
         }
 
         await foreach (var view in QueryEachAsync("SELECT view_name FROM duckdb_views() WHERE internal = false", cancellationToken))
         {
-            _tables.TryAdd(view, 0);
+            TrackTable(view);
             _views.TryAdd(view, Interlocked.Increment(ref _nextViewGeneration));
         }
 
@@ -585,12 +628,12 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
                 }
 
                 InvalidateLogColumns(table);
-                _tables.TryAdd(table, 0);
+                TrackTable(table);
                 if (TimeTables.IsViewBacked(prefix))
                 {
                     _views.TryAdd(table, Interlocked.Increment(ref _nextViewGeneration));
-                    _tables.TryAdd(TimeTables.DataTableName(prefix, day), 0);
-                    _tables.TryAdd(TimeTables.ResTableName(prefix, day), 0);
+                    TrackTable(TimeTables.DataTableName(prefix, day));
+                    TrackTable(TimeTables.ResTableName(prefix, day));
                 }
 
                 _logger.LogDebug("Created DuckDB table {Table}", table);
@@ -624,9 +667,20 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
             }
         }
 
-        tables.AddRange(GetManagedTables(prefix).Where(table => TimeTables.IsArchive(table)
-            && !_publishedSnapshots.ContainsKey(table)
-            && TimeTables.ParseDay(table) is { } day && day < end && day.AddDays(1) > start));
+        var firstArchive = tables.Count;
+        foreach (var (name, day) in GetUnpublishedArchives(prefix))
+        {
+            if (day is { } date && date < end && start - date < TimeSpan.FromDays(1))
+            {
+                tables.Add(name);
+            }
+        }
+
+        if (tables.Count - firstArchive > 1)
+        {
+            tables.Sort(firstArchive, tables.Count - firstArchive, StringComparer.Ordinal);
+        }
+
         return tables;
     }
 
@@ -764,22 +818,32 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     /// <returns>Task.</returns>
     public async Task DropTableAsync(string tableName, CancellationToken cancellationToken = default)
     {
-        if (_views.TryRemove(tableName, out _))
+        using var writeLease = await LockWriteAsync(cancellationToken);
+        if (_views.ContainsKey(tableName))
         {
-            await ExecuteWriteAsync($"DROP VIEW IF EXISTS {tableName}", cancellationToken: cancellationToken);
-            foreach (var companion in ViewCompanionTables(tableName))
+            var companions = ViewCompanionTables(tableName);
+            using var connection = CloneConnection();
+            using var transaction = connection.BeginTransaction();
+            await ExecuteInTransactionAsync(connection, transaction, $"DROP VIEW IF EXISTS {tableName}", cancellationToken);
+            foreach (var companion in companions)
             {
-                await ExecuteWriteAsync($"DROP TABLE IF EXISTS {companion}", cancellationToken: cancellationToken);
-                _tables.TryRemove(companion, out _);
+                await ExecuteInTransactionAsync(connection, transaction, $"DROP TABLE IF EXISTS {companion}", cancellationToken);
+            }
+
+            transaction.Commit();
+            _views.TryRemove(tableName, out _);
+            foreach (var companion in companions)
+            {
+                ForgetTable(companion);
                 InvalidateLogColumns(companion);
             }
         }
         else
         {
-            await ExecuteWriteAsync($"DROP TABLE IF EXISTS {tableName}", cancellationToken: cancellationToken);
+            await ExecuteUnsafeAsync($"DROP TABLE IF EXISTS {tableName}", cancellationToken: cancellationToken);
         }
 
-        _tables.TryRemove(tableName, out _);
+        ForgetTable(tableName);
         InvalidateLogColumns(tableName);
         _logger.LogInformation("Dropped expired DuckDB table {Table}", tableName);
     }
