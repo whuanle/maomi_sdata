@@ -4,6 +4,7 @@
 
 | 场景 | 验证物 | 结果（日期） |
 |---|---|---|
+| @INGEST-OTLP-STREAM | `OtlpStreamingBudgetTests`、`OtlpHttpBodyTests` | 2026-11-30 基线四项复现，本地 Monitor 79/79，154 Linux 通过 78 项并跳过 macOS 专属用例。验证普通/gzip 提前拒绝、恰好达预算、读毕额度变化、无效 gzip 及 JSON/protobuf 兼容 |
 | @INGEST-HTTP-BATCH | `HttpIngestBatchAdmissionTests` | 2026-11-30 基线逐项复现六例。候选本地与 154 均验证简单 JSON 和 OTLP/HTTP 拒绝时零接收，额度恢复后整批可重试 |
 | @INGEST-SPAN-RESOURCE | `IngestSpanResourceTests` | 2026-11-29：定向回归覆盖原始资源和缺省资源 |
 | @INGEST-S8 Go 值级映射 | `go/internal/ingest/mapper_test.go`：三信号 JSON/protobuf/gRPC 值比较、64 位整数、微秒边界、倒序时间、资源/属性/事件、全部 gauge/sum 点及 histogram | 2026-11-22：`go test -count=1 ./internal/ingest` 通过；保留 C# JSON/proto 格式差异，非整站迁移验收 |

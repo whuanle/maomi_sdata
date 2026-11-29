@@ -15,7 +15,7 @@
 | Pulsar 日志消费 | 同上，实例 `{ServiceUrl,SubscriptionName,Topics:[…]}` | broker 侧直连（token 暂未暴露） |
 
 - OTel Collector 对接清单见 [configs/otel-collector-example.yaml](../../configs/otel-collector-example.yaml)；Filebeat 见 configs/filebeat-example.yml。
-- OTLP/HTTP JSON 与 protobuf 均可使用 `Content-Encoding: gzip`；接收端直接把请求流读入最终缓冲并解压，避免客户端额外的编码转换。高吞吐排查时先确认缓冲 writer 日志与 /metrics，再以相同压缩方式比较客户端 CPU 和吞吐，不要仅凭压缩后字节数估算服务端解析成本。
+- OTLP/HTTP JSON 与 protobuf 均可使用 `Content-Encoding: gzip`；C# 接收端按分块读取的解压后累计大小检查预算，超预算返回 429 和 Retry-After。压缩请求排查应核对解码后大小与当时的接入预算。高吞吐排查时先确认缓冲 writer 日志与 /metrics，再以相同压缩方式比较客户端 CPU 和吞吐，不要仅凭压缩后字节数估算服务端解析成本。
 - Go ingest 专项回归：在 `go` 目录执行 `go test -count=1 ./internal/ingest`，不依赖 DuckDB/CGO。宿主认证另跑 `go test ./cmd/sdata -run TestOTLPGRPCRequiresIngestCredentials`（宿主测试按部署工具链配置 DuckDB）。
 - Go 宿主应为 `Protocol.CanAcceptBytes` 接线真实缓冲预算；`MaxBodyBytes` 默认 30 MB，压缩前后均受限，超过返回 413（比 C# 默认解压后边界更严格），预算拒绝返回 429。gRPC 默认 4 MiB 且支持 gzip；拆分大批次，不通过压缩绕过限制。HTTP 成功即使是 protobuf 请求也返回 JSON；gRPC 成功不带 partialSuccess。
 - Key 在系统设置 API & Agents 管理，管理员可显式查看 Key（旧哈希记录需先重置）；重置、停用、删除对后续请求立即生效，查看与密钥环备份要求见 [设置运维](../settings/sop.md)。服务器 HTTP/gRPC 强制鉴权，RequireAuth=false 不再生效。升级会禁用已知默认开发 Key；已有自定义 Key 保留。InitialApiKey 仅显式首次初始化，撤销后重启不会恢复。生产使用 TLS；浏览器 RUM 不携带此秘密。

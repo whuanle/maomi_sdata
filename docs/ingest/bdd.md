@@ -97,6 +97,13 @@ Feature: 数据接入
     When 请求体为普通内容或 gzip 内容
     Then 请求体只经一条读取/解压路径，解析结果相同，span event 属性直接写入 JSON 输出
 
+  @INGEST-OTLP-STREAM @auto:xunit
+  Scenario: HTTP 请求体超出字节额度时停止读取
+    Given 标准或旧 OTLP/HTTP 入口收到普通请求体或 gzip 请求体
+    When 已读或已解压的累计字节超出当前接入预算
+    Then 停止应用层读取，返回 429 和 Retry-After，整批不解析、不入队
+    And 恰好在预算内的请求可继续解析；读完时额度变小则在解析前拒绝
+
   @INGEST-MQ16 @auto:xunit
   Scenario: 消费失败自动退避并支持立即重试
     Given 消费实例出现未恢复失败
