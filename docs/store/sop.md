@@ -38,6 +38,7 @@
 | 归档发布时查询等待 | 对照 `sdata_store_source_switch_lock_hold_seconds` 和 `sdata_store_source_lock_wait_seconds`。首次全量加载在源切换锁外，随后每批只合入该批的台账；外部变更由台账全量重载同步 |
 | 大台账中归档恢复查找变慢 | 核对启动日志和 SQLite 的 `IX_ColdArchives_Domain_lookup_batch_id`。旧库首次升级会回填标记并建索引；有多个标记或外部修改过对象键的记录可继续按对象键匹配 |
 | 保留任务扫描大台账 | 核对 SQLite 是否有 `IX_ColdArchives_Domain_Day` 和 `IX_ColdArchives_ObjectKey`。到期候选按域和 UTC 截止日期定位，删除后以对象键查仍存活的引用并增量更新快照 |
+| 保留任务期间查询排队 | 对照 `sdata_store_source_switch_lock_hold_seconds` 和 `sdata_store_source_lock_wait_seconds`。没有到期热表、需删除的 MQ 日表或冷台账来源变更时，保留轮次无需申请独占锁。有历史隐藏项时，在发布对账结果时取锁 |
 | 重启后对象仍待清理 | 核对 `ColdArchives.delete_pending` 和已登记的 S3 端点。保留任务按待删除状态重试。仍有有效同键引用时保留对象；待删除对象出现其他引用时保留现场和台账 |
 | 批量冷归档清理提交失败 | 核对 SQLite 错误和待删除状态。批量事务失败时按对象重试；未登记对象保留文件，已确认删除但台账仍在的对象继续隐藏，后续按同一状态恢复 |
 | S3 并发清理后仍有部分对象待删除 | 每批最多同时清理 4 个 S3 对象组。查看「冷存归档 清理未完成」日志的对象键与错误，核对对应索引、主对象和台账归属。请求失败的对象按待删除状态重试；端点切换后，恢复原端点才会继续清理 |

@@ -246,6 +246,51 @@ public sealed class ArchiveSweepIsolationTests
     }
 
     [Fact]
+    public async Task RetentionWithoutSourceChangesFinishesWhileQueriesHoldSourceLeases()
+    {
+        await using var fixture = new ArchiveFixture();
+        await fixture.AddMetricAsync(Day, 10);
+        var table = TimeTables.Name(TimeTables.MetricsPrefix, Day);
+        var switchCount = SourceSwitchCount(fixture.Manager);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+
+        using (await fixture.Manager.ReadSourcesAsync(deadline.Token))
+        {
+            await fixture.RunRetentionAsync(cancellationToken: deadline.Token);
+            using (await fixture.Manager.ReadSourcesAsync(deadline.Token))
+            {
+                Assert.Equal(1, await fixture.Manager.CountAsync(table, deadline.Token));
+            }
+        }
+
+        Assert.Equal(switchCount, SourceSwitchCount(fixture.Manager));
+    }
+
+    [Fact]
+    public async Task RetentionDropsExpiredHotAndMqTablesWithOneSourceSwitch()
+    {
+        await using var fixture = new ArchiveFixture();
+        fixture.Options.Retention.Logs.HotDays = 1;
+        fixture.Options.Retention.Metrics.ColdDays = 0;
+        var boundary = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero).AddDays(-1);
+        await fixture.AddMetricAsync(Day.AddDays(-1), 5);
+        var frozen = await fixture.FreezeMetricsAsync(Day.AddDays(-1));
+        await fixture.AddMetricAsync(Day, 10);
+        await fixture.AddMetricAsync(boundary, 20);
+        await fixture.Manager.EnsureDayTablesAsync(TimeTables.MqConsumptionPrefix, [Day, boundary]);
+        var switchCount = SourceSwitchCount(fixture.Manager);
+
+        await fixture.RunRetentionAsync();
+
+        Assert.Equal(switchCount + 1, SourceSwitchCount(fixture.Manager));
+        Assert.Contains(frozen, fixture.Manager.GetManagedTables(TimeTables.MetricsPrefix));
+        Assert.Contains(TimeTables.Name(TimeTables.MetricsPrefix, boundary), fixture.Manager.GetManagedTables(TimeTables.MetricsPrefix));
+        Assert.DoesNotContain(TimeTables.Name(TimeTables.MetricsPrefix, Day), fixture.Manager.GetManagedTables(TimeTables.MetricsPrefix));
+        Assert.Equal(TimeTables.Name(TimeTables.MqConsumptionPrefix, boundary),
+            Assert.Single(fixture.Manager.GetManagedTables(TimeTables.MqConsumptionPrefix)));
+    }
+
+    [Fact]
     public async Task RetentionExpiryRangePreservesBoundaryMalformedAndDisabledRows()
     {
         await using var fixture = new ArchiveFixture();
@@ -283,6 +328,7 @@ public sealed class ArchiveSweepIsolationTests
 
         await fixture.RunRetentionAsync();
 
+        Assert.Equal(1, SourceSwitchCount(fixture.Manager));
         Assert.Equal(1, reads.FullReadCount);
         Assert.Equal(1, reads.ExpiryReadCount);
         Assert.Equal(1, reads.ObjectKeyReadCount);
@@ -539,6 +585,9 @@ public sealed class ArchiveSweepIsolationTests
         Assert.Equal(restored, Assert.Single(await fixture.ReadPersistedKeysAsync()));
         Assert.False(await new LocalObjectStore().ExistsAsync(queued));
     }
+
+    private static long SourceSwitchCount(DuckDbConnectionManager manager) =>
+        manager.Snapshot.Histograms.Single(item => item.Name == "sdata_store_source_switch_lock_hold_seconds").Count;
 
     private sealed class LedgerReads : DbCommandInterceptor
     {
