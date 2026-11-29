@@ -10,6 +10,7 @@ public class MqConsumptionSampler(IIngestBuffer buffer) : BackgroundService
 {
     private readonly Dictionary<(long Id, string Rule, string Mode), (MqConsumptionRecord Sample, long Round)> _pending = new();
     private readonly List<(long Id, string Rule, string Mode)> _completed = new();
+    private readonly List<(MqConsumptionRecord Record, MqConsumptionDiagnostics Diagnostics)> _samples = new();
     private DateTimeOffset? _reportedWriterFailure;
     private long _round;
 
@@ -26,14 +27,18 @@ public class MqConsumptionSampler(IIngestBuffer buffer) : BackgroundService
 
     internal void SampleOnce()
     {
-        var now = DateTimeOffset.UtcNow;
-        var snapshot = MqRuntime.Snapshot(now);
+        MqRuntime.CaptureConsumption(DateTimeOffset.UtcNow, _samples);
         var writerFailure = buffer.GetStats().WriterFailure;
         if (writerFailure is { RecoveredAt: null } && _reportedWriterFailure != writerFailure.At)
         {
-            foreach (var instance in snapshot.Where(instance => instance.Topics.Any(topic => topic.PendingPersistence > 0)))
+            long? reportedInstance = null;
+            foreach (var (sample, diagnostics) in _samples)
             {
-                MqFailureEvents.Publish(new(instance.InstanceId, "", "persist", writerFailure.Code, writerFailure.Reason, writerFailure.At));
+                if (diagnostics.PendingPersistence > 0 && sample.InstanceId != reportedInstance)
+                {
+                    MqFailureEvents.Publish(new(sample.InstanceId, "", "persist", writerFailure.Code, writerFailure.Reason, writerFailure.At));
+                    reportedInstance = sample.InstanceId;
+                }
             }
 
             _reportedWriterFailure = writerFailure.At;
@@ -41,34 +46,23 @@ public class MqConsumptionSampler(IIngestBuffer buffer) : BackgroundService
 
         var hasPending = _pending.Count > 0;
         var round = unchecked(++_round);
-        foreach (var instance in snapshot)
+        foreach (var (sample, diagnostics) in _samples)
         {
-            foreach (var topic in instance.Topics)
+            var key = (sample.InstanceId, sample.Rule, sample.MatchMode);
+            var previous = hasPending ? _pending.GetValueOrDefault(key).Sample : null;
+            if (previous is not null && previous.SessionId == sample.SessionId)
             {
-                var key = (instance.InstanceId, topic.Name, topic.MatchMode);
-                var previous = hasPending ? _pending.GetValueOrDefault(key).Sample : null;
-                var sample = new MqConsumptionRecord
-                {
-                    Timestamp = now, InstanceId = instance.InstanceId,
-                    SessionId = instance.SessionId, Rule = topic.Name, MatchMode = topic.MatchMode,
-                    State = topic.State, ReceivedMessages = topic.ReceivedMessages,
-                    ReceivedBytes = topic.ReceivedBytes, PersistedRecords = topic.PersistedRecords,
-                    ParseFailures = topic.ParseFailures, SkippedMessages = 0,
-                    ConfirmedMessages = topic.ConfirmedMessages, ConfirmationFailures = topic.ConfirmationFailures,
-                    SamplingGaps = previous is not null && previous.SessionId == instance.SessionId ? previous.SamplingGaps + 1 : 0,
-                    DiagnosticsJson = JsonSerializer.Serialize(new
-                    {
-                        topic.Stage, topic.StageSince, topic.PendingPersistence, topic.PendingConfirmation,
-                        topic.LastProgressAt, topic.Failures, topic.BlockedMessages, topic.BlockedSince,
-                    }),
-                };
-                if (hasPending || !buffer.TryEnqueueMqConsumption(sample))
-                {
-                    _pending[key] = (sample, round);
-                }
+                sample.SamplingGaps = previous.SamplingGaps + 1;
+            }
+
+            sample.DiagnosticsJson = JsonSerializer.Serialize(diagnostics, MqConsumptionJsonContext.Default.MqConsumptionDiagnostics);
+            if (hasPending || !buffer.TryEnqueueMqConsumption(sample))
+            {
+                _pending[key] = (sample, round);
             }
         }
 
+        _samples.Clear();
         if (hasPending)
         {
             // Entries not refreshed this round belong to rules that are no longer active.

@@ -45,6 +45,7 @@
 | @INGEST-MQ7 | 8 种解析规则样例：`MqLogDecoderTests`（log4j regex + 堆栈续行、csv 列映射、logfmt、syslog 5424/3164、json 映射、级别别名/时间格式/epoch 单测） | 通过（2026-11-17） |
 | @INGEST-MQ8 | 管理器协调：`MqConsumerManagerTests`（可运行过滤/指纹稳定即不重启/白名单外 topic 不可运行） | 通过（2026-11-17） |
 | @INGEST-MQ-SAMPLER-SESSION | `MqConsumptionSamplerTests` | 2026-11-30 基线复现重启后继承 2 个缺口。候选覆盖同会话累计、重启清零、重试和移除规则；154 真实缓冲及 DuckDB 回读核对两个会话 |
+| @INGEST-MQ-SAMPLER-DIAGNOSTICS | `MqConsumptionSamplerTests.PreservesDiagnosticAndCounterSnapshotWhenRuntimeChangesBeforeEnqueue` | 2026-11-30 基线及候选均通过。核对同名不同匹配模式、故障恢复时的快照隔离和实例通知去重；154 真实 DuckDB 回读核对故障以及重启后样本的历史 JSON |
 | @INGEST-MQ-SNAPSHOT | `MqConsumptionTests.SnapshotsAndConsumptionQueriesSurviveConcurrentInstanceChanges`、`MqRuntimeTests.WindowExpiresWithoutLosingSessionCounters` | 2026-11-30 未修改基线复现，候选本地通过 102 项，154 Linux 通过 101 项并跳过 1 项 macOS 专属用例。覆盖并发增删、快照排序、配置过滤、窗口速率与会话累计值 |
 | @INGEST-MQ9 | 解析预览器：`MqLogDecoderTests.Previewer_RegexSample_ReturnsRecordsOrError`（命中 Success / 未命中 _parse_error） | 通过（2026-11-17） |
 | @INGEST-MQ5 | `tool/MqProducer/verify.py`，真实 Kafka SASL | 精确/前缀消费及重启续传通过；broker 重启故障注入未执行（2026-11-18） |

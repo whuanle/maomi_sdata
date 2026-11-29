@@ -320,6 +320,13 @@ Feature: 数据接入
     Then 同一会话的替换次数计入 sampling_gaps，新会话从零开始
     And 已移除规则的积压样本随当前活跃规则清理
 
+  @INGEST-MQ-SAMPLER-DIAGNOSTICS @auto:xunit
+  Scenario: 消费历史采样保留采集当时的状态和故障
+    Given 一个 MQ 实例有两条等待落库的规则，另一实例空闲
+    When 采样后、入队前，消费状态恢复并读到一次写入器故障
+    Then 入队样本保留采集时的状态、计数及历史诊断 JSON
+    And 每个有待落库规则的实例只发布一次本次写入器故障
+
   @INGEST-MQ-SNAPSHOT @auto:xunit
   Scenario: 实例增删期间持续查询 MQ 运行态
     Given 一个已配置且连接的实例保持运行，其它实例同时加入和移除

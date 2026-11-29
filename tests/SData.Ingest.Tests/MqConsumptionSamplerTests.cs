@@ -1,3 +1,4 @@
+using System.Text.Json;
 using SData.Ingest.Consumers;
 using SData.Store;
 using SData.Store.Models;
@@ -76,6 +77,72 @@ public class MqConsumptionSamplerTests
         }
     }
 
+    [Fact]
+    public void PreservesDiagnosticAndCounterSnapshotWhenRuntimeChangesBeforeEnqueue()
+    {
+        const long id = 8_300_000_000_000_000_200;
+        const long idleId = id - 1;
+        var incidents = new IngestWriterFailure("writer_failed", "写入失败", DateTimeOffset.UtcNow, null);
+        var buffer = new SampleBuffer(id, idleId) { Slots = 6 };
+        using var sampler = new MqConsumptionSampler(buffer);
+        try
+        {
+            MqRuntime.Start(id, [("logs", "exact"), ("logs", "prefix")]);
+            MqRuntime.Start(idleId, [("logs", "exact")]);
+            MqRuntime.Connected(id);
+            MqRuntime.Connected(idleId);
+            MqRuntime.Received(id, "logs", "exact", "logs", 128);
+            MqRuntime.Persisted(id, "logs", "exact", 5);
+            MqRuntime.Confirmed(id, "logs", "exact", 1);
+            MqRuntime.Decoded(id, "logs", "exact", failed: true);
+            MqRuntime.ParseFailed(id, "logs", "exact", "bad_format", "格式错误", "logs");
+            MqRuntime.ConfirmationPending(id, "logs", "exact", 2);
+            MqRuntime.ConfirmationFailed(id, "logs", "exact");
+            MqRuntime.Blocked(id, "logs", "exact", Guid.NewGuid());
+            var exactToken = MqRuntime.BeginPersistence(id, "logs", "exact");
+            var prefixToken = MqRuntime.BeginPersistence(id, "logs", "prefix");
+            var expected = MqRuntime.Snapshot().Where(instance => instance.InstanceId is id or idleId).ToArray();
+            buffer.ReadStats = () =>
+            {
+                MqRuntime.Decoded(id, "logs", "exact", failed: false);
+                MqRuntime.EndPersistence(id, "logs", "exact", exactToken);
+                MqRuntime.EndPersistence(id, "logs", "prefix", prefixToken);
+                return new IngestBufferStats { WriterFailure = incidents };
+            };
+
+            sampler.SampleOnce();
+
+            Assert.Collection(buffer.Accepted,
+                sample => AssertSample(expected[0], expected[0].Topics[0], sample),
+                sample => AssertSample(expected[1], expected[1].Topics[0], sample),
+                sample => AssertSample(expected[1], expected[1].Topics[1], sample));
+            sampler.SampleOnce();
+            var incident = Assert.Single(MqFailureEvents.Drain(2048), item => item.InstanceId is id or idleId);
+            Assert.Equal((id, "", "persist", incidents.Code, 1L),
+                (incident.InstanceId, incident.Topic, incident.Stage, incident.Code, incident.Count));
+        }
+        finally
+        {
+            MqRuntime.Remove(id);
+            MqRuntime.Remove(idleId);
+        }
+    }
+
+    private static void AssertSample(MqRuntimeItem instance, MqTopicRuntimeItem topic, MqConsumptionRecord sample)
+    {
+        Assert.Equal((instance.InstanceId, instance.SessionId, topic.Name, topic.MatchMode, topic.State),
+            (sample.InstanceId, sample.SessionId, sample.Rule, sample.MatchMode, sample.State));
+        Assert.Equal((topic.ReceivedMessages, topic.ReceivedBytes, topic.PersistedRecords, topic.ParseFailures,
+                topic.ConfirmedMessages, topic.ConfirmationFailures, 0L, 0L),
+            (sample.ReceivedMessages, sample.ReceivedBytes, sample.PersistedRecords, sample.ParseFailures,
+                sample.ConfirmedMessages, sample.ConfirmationFailures, sample.SkippedMessages, sample.SamplingGaps));
+        Assert.Equal(JsonSerializer.Serialize(new
+        {
+            topic.Stage, topic.StageSince, topic.PendingPersistence, topic.PendingConfirmation,
+            topic.LastProgressAt, topic.Failures, topic.BlockedMessages, topic.BlockedSince,
+        }), sample.DiagnosticsJson);
+    }
+
     private sealed class SampleBuffer(params long[] trackedIds) : IIngestBuffer
     {
         public int Slots { get; set; }
@@ -99,7 +166,9 @@ public class MqConsumptionSamplerTests
             return true;
         }
 
-        public IngestBufferStats GetStats() => new();
+        public Func<IngestBufferStats> ReadStats { get; set; } = static () => new();
+
+        public IngestBufferStats GetStats() => ReadStats();
 
         public bool TryEnqueueLog(LogRecord record) => throw new NotSupportedException();
 
