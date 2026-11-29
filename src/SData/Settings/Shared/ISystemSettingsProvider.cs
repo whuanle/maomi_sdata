@@ -73,6 +73,10 @@ public interface ISystemSettingsProvider
     /// <returns>实例列表（可能为空）.</returns>
     List<MqInstanceOptions> GetMqInstances();
 
+    // A null instance list means the caller can reuse its previous saved configuration.
+    internal (List<MqInstanceOptions>? Instances, object? Revision) ReadMqInstances(object? previousRevision)
+        => (GetMqInstances(), null);
+
     /// <summary>
     /// 自身遥测导出合并配置.
     /// </summary>

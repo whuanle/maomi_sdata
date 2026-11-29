@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -28,6 +29,7 @@ public class SystemSettingsProvider : ISystemSettingsProvider
     private readonly IIdProvider _idProvider;
     private readonly ILogger _logger;
     private readonly ConcurrentDictionary<string, string> _overrides = new(StringComparer.Ordinal);
+    private readonly ConditionalWeakTable<string, object> _mqRevisions = new();
     private readonly SemaphoreSlim _loadLock = new(1, 1);
     private volatile bool _loaded;
 
@@ -88,14 +90,25 @@ public class SystemSettingsProvider : ISystemSettingsProvider
     }
 
     /// <inheritdoc/>
-    public List<MqInstanceOptions> GetMqInstances()
+    public List<MqInstanceOptions> GetMqInstances() => ReadMqInstances(null, trackRevision: false).Instances!;
+
+    (List<MqInstanceOptions>? Instances, object? Revision) ISystemSettingsProvider.ReadMqInstances(object? previousRevision)
+        => ReadMqInstances(previousRevision, trackRevision: true);
+
+    private (List<MqInstanceOptions>? Instances, object? Revision) ReadMqInstances(object? previousRevision, bool trackRevision)
     {
         EnsureLoaded();
         if (_overrides.TryGetValue(SettingKeys.Mq, out var json))
         {
+            var revision = trackRevision ? _mqRevisions.GetValue(json, static _ => new object()) : null;
+            if (revision is not null && ReferenceEquals(previousRevision, revision))
+            {
+                return (null, revision);
+            }
+
             try
             {
-                return JsonSerializer.Deserialize<List<MqInstanceOptions>>(json, JsonOptions) ?? [];
+                return (JsonSerializer.Deserialize<List<MqInstanceOptions>>(json, JsonOptions) ?? [], revision);
             }
             catch (JsonException exception)
             {
@@ -106,11 +119,11 @@ public class SystemSettingsProvider : ISystemSettingsProvider
         // 文件级多实例配置（SData:Mq:Instances，安装包默认不配置；日志消费以设置页为准）
         if (_systemOptions.Mq.Count > 0)
         {
-            return _systemOptions.Mq;
+            return (_systemOptions.Mq, null);
         }
 
         // 旧三键合成（单实例形态兼容）：首次保存 system:mq 即完成迁移，旧键此后不再读取
-        return SynthesizeLegacyInstances();
+        return (SynthesizeLegacyInstances(), null);
     }
 
     /// <summary>
