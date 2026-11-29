@@ -10,6 +10,16 @@ namespace SData.Store;
 /// </summary>
 public class MetricStore : IMetricStore
 {
+    // 每种原始标签文本只生成一次归并键。等价对象使用同一个原始文本作为响应标签。
+    private const string LabelAliases = """
+        label_aliases AS (
+            SELECT labels, min(labels) OVER (PARTITION BY coalesce(
+                try(to_json(map_from_entries(list_sort(map_entries(labels::JSON::MAP(VARCHAR, JSON)))))::VARCHAR),
+                labels)) AS series_labels
+            FROM (SELECT DISTINCT labels FROM selected)
+        )
+        """;
+
     private readonly DuckDbConnectionManager _connectionManager;
     private readonly DuckDbOptions _options;
     private readonly ITableResolver? _tableResolver;
@@ -89,13 +99,19 @@ public class MetricStore : IMetricStore
         AddLabelFilters(query.Labels, parameters, where);
 
         var union = QueryDslCompiler.BuildBranchUnion(resolved, "name, labels, ts, value");
+        var (partial, aggregate) = MergeableSeriesAggregation(query.Aggregation);
+        // p95 必须使用分桶内的原始值，其他聚合可以先收缩到每种原始标签和时间桶。
+        var group = query.Aggregation == MetricAggregation.P95 ? string.Empty : "GROUP BY 1, 2";
         var sql = $$"""
-            SELECT labels, bucket, CAST({{AggExpression(query.Aggregation, "value")}} AS DOUBLE) AS value FROM (
-                SELECT coalesce(labels, '{}') AS labels, (epoch_ms(ts) // $stepMs) * $stepMs AS bucket, value, ts
+            WITH selected AS MATERIALIZED (
+                SELECT coalesce(labels, '{}') AS labels, (epoch_ms(ts) // $stepMs) * $stepMs AS bucket, {{partial}}
                 FROM ({{union}})
                 WHERE {{string.Join(" AND ", where)}}
-            )
-            GROUP BY labels, bucket
+                {{group}}
+            ), {{LabelAliases}}
+            SELECT series_labels, bucket, CAST({{aggregate}} AS DOUBLE) AS value
+            FROM selected JOIN label_aliases USING (labels)
+            GROUP BY series_labels, bucket
             ORDER BY bucket
             """;
 
@@ -135,17 +151,30 @@ public class MetricStore : IMetricStore
         };
 
         var sql = $$"""
-            SELECT labels, bucket, CAST({{aggregation}} AS DOUBLE) AS value FROM (
+            WITH selected AS MATERIALIZED (
                 SELECT coalesce(labels, '{}') AS labels, (epoch_ms(bucket_ts) // $stepMs) * $stepMs AS bucket, "min", "max", "sum", "count"
                 FROM {{TimeTables.Rollup1hTable}}
                 WHERE {{string.Join(" AND ", where)}}
-            )
-            GROUP BY labels, bucket
+            ), {{LabelAliases}}
+            SELECT series_labels, bucket, CAST({{aggregation}} AS DOUBLE) AS value
+            FROM selected JOIN label_aliases USING (labels)
+            GROUP BY series_labels, bucket
             ORDER BY bucket
             """;
 
         return await ReadSeriesAsync(sql, parameters, name, cancellationToken);
     }
+
+    private static (string Partial, string Aggregate) MergeableSeriesAggregation(MetricAggregation aggregation) => aggregation switch
+    {
+        MetricAggregation.Sum => ("sum(value) AS subtotal", "sum(subtotal)"),
+        MetricAggregation.Count => ("count(value) AS n", "sum(n)"),
+        MetricAggregation.Min => ("min(value) AS extreme", "min(extreme)"),
+        MetricAggregation.Max => ("max(value) AS extreme", "max(extreme)"),
+        MetricAggregation.Last => ("arg_max(value, ts) AS latest, max(ts) FILTER (WHERE value IS NOT NULL) AS latest_ts", "arg_max(latest, latest_ts)"),
+        MetricAggregation.P95 => ("value", AggExpression(aggregation, "value")),
+        _ => ("sum(value) AS subtotal, count(value) AS n", "sum(subtotal) / NULLIF(sum(n), 0)"),
+    };
 
     private static void AddLabelFilters(IReadOnlyDictionary<string, string> requested, List<DuckDBParameter> parameters, List<string> where)
     {

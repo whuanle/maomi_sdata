@@ -195,6 +195,104 @@ public sealed class MetricSeriesLabelsTests
         Assert.Empty((await store.QueryRangeAsync(query, fixture.Token)).SeriesList);
     }
 
+    [Fact]
+    public async Task SeriesHandlerMergesEquivalentLabelObjectsBeforeAggregatingHotRowsAndParquet()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var manager = fixture.Manager;
+        var table = TimeTables.Name(TimeTables.MetricsPrefix, Bucket);
+        await manager.EnsureDayTablesAsync(TimeTables.MetricsPrefix, [Bucket], fixture.Token);
+        await manager.ExecuteWriteAsync($$"""
+            INSERT INTO {{table}} (name, ts, value, labels, kind)
+            VALUES ('fixture', $bucket + INTERVAL '5 seconds', 2, '{"host":"blue","env":"prod"}', 'gauge'),
+                   ('fixture', $bucket + INTERVAL '15 seconds', 4, '{"host":"blue","env":"prod"}', 'gauge'),
+                   ('fixture', $bucket + INTERVAL '1 minute', 7, '{"host":"blue","env":"prod"}', 'gauge'),
+                   ('fixture', $bucket + INTERVAL '25 seconds', 99, '{"env":"dev","host":"blue"}', 'gauge')
+            """, [new DuckDBParameter("bucket", Bucket.UtcDateTime)], fixture.Token);
+
+        const string objectKey = "data/cold/metrics/label-order/20250115.parquet";
+        var file = Path.Combine(fixture.Directory.FullName, objectKey);
+        System.IO.Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        await manager.ExecuteWriteAsync($$"""
+            COPY (SELECT 'fixture' AS name, TIMESTAMP '2025-01-15 12:00:25' AS ts, 9::DOUBLE AS value,
+                         '{ "env": "prod", "host": "\u0062lue" }' AS labels)
+            TO '{{file.Replace("'", "''", StringComparison.Ordinal)}}' (FORMAT PARQUET)
+            """, cancellationToken: fixture.Token);
+
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+        db.ColdArchives.Add(new ColdArchiveEntity { Domain = "metrics", Day = "20250115", ObjectKey = objectKey, RowCount = 1 });
+        await db.SaveChangesAsync(fixture.Token);
+        var handler = new QueryMetricSeriesCommandHandler(scope.ServiceProvider.GetRequiredService<IMetricStore>());
+        var request = new QueryMetricSeriesCommand
+        {
+            Name = "fixture", Start = Bucket, End = Bucket.AddMinutes(2), StepSeconds = 60,
+            Labels = new() { ["env"] = "prod" },
+        };
+
+        (string Aggregation, double Expected)[] cases =
+            [("avg", 5), ("sum", 15), ("min", 2), ("max", 9), ("count", 3), ("last", 9), ("p95", 8.5)];
+        foreach (var (aggregation, expected) in cases)
+        {
+            request.Aggregation = aggregation;
+            var series = Assert.Single((await handler.Handle(request, fixture.Token)).Series);
+            Assert.Equal(2, series.Points.Count);
+            Assert.Equal(Bucket.ToUnixTimeMilliseconds(), series.Points[0].TimestampMs);
+            Assert.Equal(expected, Assert.IsType<double>(series.Points[0].Value), 6);
+            Assert.Equal(Bucket.AddMinutes(1).ToUnixTimeMilliseconds(), series.Points[1].TimestampMs);
+            Assert.Equal(aggregation == "count" ? 1d : 7d, series.Points[1].Value);
+        }
+
+        request.Labels.Clear();
+        Assert.Equal(2, (await handler.Handle(request, fixture.Token)).Series.Count);
+    }
+
+    [Fact]
+    public async Task HourlySeriesMergesEquivalentLabelObjectsUsingWeightedAverage()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.Manager.ExecuteWriteAsync($$"""
+            INSERT INTO {{TimeTables.Rollup1hTable}}
+            VALUES ('fixture', 'a', '{"host":"blue","env":"prod"}', $bucket, 2, 4, 6, 2),
+                   ('fixture', 'b', '{ "env": "prod", "host": "blue" }', $bucket, 9, 9, 9, 1),
+                   ('fixture', 'c', '{"env":"dev","host":"blue"}', $bucket, 99, 99, 99, 1)
+            """, [new DuckDBParameter("bucket", Bucket.UtcDateTime)], fixture.Token);
+        var store = new MetricStore(fixture.Manager, fixture.Services.GetRequiredService<SystemOptions>());
+        var query = new MetricSeriesQuery
+        {
+            Name = "fixture", Start = Bucket.AddDays(-2), End = Bucket.AddHours(1), StepSeconds = 3600,
+            Labels = new() { ["env"] = "prod" },
+        };
+
+        var series = Assert.Single((await store.QueryRangeAsync(query, fixture.Token)).SeriesList);
+        Assert.Equal(5d, Assert.Single(series.Points).Value);
+        query.Aggregation = MetricAggregation.Count;
+        series = Assert.Single((await store.QueryRangeAsync(query, fixture.Token)).SeriesList);
+        Assert.Equal(3d, Assert.Single(series.Points).Value);
+    }
+
+    [Fact]
+    public async Task SeriesQueryPreservesLegacyLabelTextAndDistinguishesJsonValueTypes()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var table = TimeTables.Name(TimeTables.MetricsPrefix, Bucket);
+        await fixture.Manager.EnsureDayTablesAsync(TimeTables.MetricsPrefix, [Bucket], fixture.Token);
+        string[] labels = ["invalid-json", """["blue"]""", """{"k":"a","k":"b"}""", """{"k":"1"}""", """{"k":1}"""];
+        await fixture.Manager.ExecuteWriteAsync($$"""
+            INSERT INTO {{table}} (name, ts, value, labels, kind)
+            SELECT 'fixture', $bucket, 2, UNNEST($labels::VARCHAR[]), 'gauge'
+            """, [new DuckDBParameter("bucket", Bucket.UtcDateTime), new DuckDBParameter("labels", labels)], fixture.Token);
+        var store = new MetricStore(fixture.Manager, fixture.Services.GetRequiredService<SystemOptions>());
+
+        var response = await store.QueryRangeAsync(new MetricSeriesQuery
+        {
+            Name = "fixture", Start = Bucket, End = Bucket.AddMinutes(1),
+        }, fixture.Token);
+
+        Assert.Equal(labels.Order(StringComparer.Ordinal), response.SeriesList.Select(series => series.LabelsJson).Order(StringComparer.Ordinal));
+        Assert.All(response.SeriesList, series => Assert.Equal(2d, Assert.Single(series.Points).Value));
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly string _previousRoot = AppConst.ContentRoot;
