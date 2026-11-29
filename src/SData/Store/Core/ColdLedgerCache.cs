@@ -33,10 +33,12 @@ public sealed class ColdLedgerCache
 
     internal sealed record DomainLedger(ShardEntry[] Entries, ImmutableDictionary<string, ImmutableList<string>> ArchiveKeys);
     internal sealed record RetainedObject(long Id, string Domain, string ObjectKey);
+    internal sealed record Snapshot(IReadOnlyDictionary<string, DomainLedger> Domains, DateTimeOffset LoadedAt);
+    internal sealed record PreparedReconciliation(Snapshot? Original, Snapshot? Updated, string[] KeysToRestore);
 
     private static readonly DomainLedger EmptyDomain = new([], ImmutableDictionary.Create<string, ImmutableList<string>>(StringComparer.Ordinal));
 
-    private sealed record Snapshot(Dictionary<string, DomainLedger> Domains, DateTimeOffset LoadedAt);
+    internal Snapshot? CurrentSnapshot => _snapshot;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ColdLedgerCache"/> class.
@@ -196,56 +198,67 @@ public sealed class ColdLedgerCache
         }
     }
 
-    // 调用方持有源切换锁。只移除已在 SQLite 核实缺失的行，仍有台账引用的对象继续隐藏。
-    internal async Task ReconcileExpiredObjectsAsync(string[] checkedKeys, IReadOnlyList<RetainedObject> retained, CancellationToken cancellationToken)
+    // 快照发布后只读，扫描和复制可在源切换锁外完成。
+    internal static PreparedReconciliation PrepareReconciliation(Snapshot? snapshot, string[] checkedKeys, IReadOnlyList<RetainedObject> retained)
     {
+        var keysToRestore = checkedKeys.Except(retained.Select(row => row.ObjectKey), StringComparer.Ordinal).ToArray();
+        if (snapshot is null)
+        {
+            return new PreparedReconciliation(null, null, keysToRestore);
+        }
+
         var keys = checkedKeys.ToHashSet(StringComparer.Ordinal);
         var retainedIds = retained.Select(row => row.Id).ToHashSet();
-        var retainedKeys = retained.Select(row => row.ObjectKey).ToHashSet(StringComparer.Ordinal);
         var retainedDomains = retained.Select(row => row.Domain).ToHashSet(StringComparer.Ordinal);
+        var domains = new Dictionary<string, DomainLedger>(snapshot.Domains, StringComparer.Ordinal);
+        foreach (var (name, domain) in snapshot.Domains)
+        {
+            var first = Array.FindIndex(domain.Entries, IsRemoved);
+            var remaining = first < 0 ? domain : RemoveExpiredEntries(domain, first, IsRemoved);
+            if (remaining.Entries.Length == 0 && !retainedDomains.Contains(name))
+            {
+                domains.Remove(name);
+            }
+            else
+            {
+                domains[name] = remaining;
+            }
+        }
+
+        // 外部写入的引用可能尚未加载。其数据域仍有台账，不能回退到通配。
+        foreach (var name in retainedDomains)
+        {
+            domains.TryAdd(name, EmptyDomain);
+        }
+
+        return new PreparedReconciliation(snapshot, new Snapshot(domains, snapshot.LoadedAt), keysToRestore);
+
+        bool IsRemoved(ShardEntry entry) => keys.Contains(entry.ObjectKey) && !retainedIds.Contains(entry.LedgerId);
+    }
+
+    // 调用方持有源切换锁。加载锁防止校验和赋值之间出现并发重载。
+    internal async Task<bool> TryPublishReconciliationAsync(PreparedReconciliation prepared, CancellationToken cancellationToken)
+    {
         await _loadLock.WaitAsync(cancellationToken);
         try
         {
-            if (_snapshot is { } snapshot)
+            if (!ReferenceEquals(_snapshot, prepared.Original))
             {
-                var domains = new Dictionary<string, DomainLedger>(snapshot.Domains, StringComparer.Ordinal);
-                foreach (var (name, domain) in snapshot.Domains)
-                {
-                    var first = Array.FindIndex(domain.Entries, IsRemoved);
-                    var remaining = first < 0 ? domain : RemoveExpiredEntries(domain, first, IsRemoved);
-                    if (remaining.Entries.Length == 0 && !retainedDomains.Contains(name))
-                    {
-                        domains.Remove(name);
-                    }
-                    else
-                    {
-                        domains[name] = remaining;
-                    }
-                }
-
-                // 外部写入的引用可能尚未加载。其数据域仍有台账，不能回退到通配。
-                foreach (var name in retainedDomains)
-                {
-                    domains.TryAdd(name, EmptyDomain);
-                }
-
-                _snapshot = new Snapshot(domains, snapshot.LoadedAt);
+                return false;
             }
 
-            foreach (var key in checkedKeys)
+            _snapshot = prepared.Updated;
+            foreach (var key in prepared.KeysToRestore)
             {
-                if (!retainedKeys.Contains(key))
-                {
-                    Restore(key);
-                }
+                Restore(key);
             }
+
+            return true;
         }
         finally
         {
             _loadLock.Release();
         }
-
-        bool IsRemoved(ShardEntry entry) => keys.Contains(entry.ObjectKey) && !retainedIds.Contains(entry.LedgerId);
     }
 
     private static DomainLedger RemoveExpiredEntries(DomainLedger domain, int first, Predicate<ShardEntry> isRemoved)

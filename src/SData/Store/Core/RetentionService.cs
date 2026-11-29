@@ -174,10 +174,20 @@ public class RetentionService : BackgroundService
             return;
         }
 
-        var retained = await ReadReferencesAsync(checkedKeys, cancellationToken);
-        // 对象存储和 SQLite 查询都已完成。仅在发布快照并解除隐藏时等待读者退出。
-        using var handoff = await _connectionManager.ChangeSourcesAsync(cancellationToken);
-        await _ledgerCache.ReconcileExpiredObjectsAsync(checkedKeys, retained, cancellationToken);
+        while (true)
+        {
+            var snapshot = _ledgerCache.CurrentSnapshot;
+            var retained = await ReadReferencesAsync(checkedKeys, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            var prepared = ColdLedgerCache.PrepareReconciliation(snapshot, checkedKeys, retained);
+            using var handoff = await _connectionManager.ChangeSourcesAsync(cancellationToken);
+            if (await _ledgerCache.TryPublishReconciliationAsync(prepared, cancellationToken))
+            {
+                return;
+            }
+
+            // 快照在对账期间已重载。重新读取引用，避免按旧查询覆盖新快照。
+        }
     }
 
     private async Task<List<ColdLedgerCache.RetainedObject>> ReadReferencesAsync(string[] keys, CancellationToken cancellationToken)
