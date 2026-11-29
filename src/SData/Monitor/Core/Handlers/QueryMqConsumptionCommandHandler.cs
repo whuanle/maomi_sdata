@@ -38,7 +38,7 @@ public class QueryMqConsumptionCommandHandler(ISystemSettingsProvider settings, 
         return new QueryMqConsumptionResponse
         {
             Instances = instances, History = history, HistoryTruncated = history.Count >= 10000,
-            WriterFailure = buffer?.GetStats().WriterFailure,
+            WriterFailure = buffer?.GetWriterFailure(),
             Notifications = MqNotificationRuntime.SnapshotFor(instanceIds),
         };
     }

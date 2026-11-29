@@ -334,6 +334,14 @@ Feature: 数据接入
     Then 入队样本保留采集时的状态、计数及历史诊断 JSON
     And 每个有待落库规则的实例只发布一次本次写入器故障
 
+  @INGEST-MQ-WRITER-INCIDENT @auto:xunit
+  Scenario: 写入器故障期间按实例通知并补发
+    Given 共享写入器发生故障并以同一原因重试
+    When 同一故障期间陆续有消息进入不同实例的待落库队列
+    Then 每个受影响实例在事件成功入队后只记一次通知
+    And 事件队列满时在后续采样中重试仍受影响的实例
+    And 故障分类改变或恢复后再失败时重新通知受影响实例
+
   @INGEST-MQ-SNAPSHOT @auto:xunit
   Scenario: 实例增删期间持续查询 MQ 运行态
     Given 一个已配置且连接的实例保持运行，其它实例同时加入和移除

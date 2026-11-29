@@ -10,14 +10,27 @@ public static class MqFailureEvents
     private static readonly ConcurrentDictionary<(long, string), MqFailureEvent> Pending = new();
     private static readonly object Gate = new();
 
-    public static void Publish(MqFailureEvent item)
+    public static void Publish(MqFailureEvent item) => TryPublish(item);
+
+    internal static bool TryPublish(MqFailureEvent item)
     {
         lock (Gate)
         {
             var key = (item.InstanceId, item.Topic);
             if (Pending.TryGetValue(key, out var previous))
+            {
                 Pending[key] = item with { Count = previous.Count + item.Count };
-            else if (Pending.Count < 2048) Pending[key] = item;
+            }
+            else if (Pending.Count < 2048)
+            {
+                Pending[key] = item;
+            }
+            else
+            {
+                return false;
+            }
+
+            return true;
         }
     }
 

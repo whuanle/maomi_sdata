@@ -19,7 +19,7 @@
 - 维护门：`DuckDbConnectionManager` 提供并发 1 的维护准入，Rollup、归档、保留三类后台任务共享它；维护门与写门、查询门独立，维护等待不占用摄取表门或查询名额。维护等待直方图 `sdata_store_maintenance_lock_wait_seconds` 可观测，三门仍各自有界。
 - 归档维护：冻结天表的 `COPY`、词项索引构建和归档后 `CHECKPOINT` 使用克隆只读连接执行，不获取写门；台账、隐藏快照、DROP 与目录切换仍走短写事务和源切换交接锁。
 - `RollupService`：30秒周期，首轮按 C6 窗口回填；DuckDB `sdata_rollup_watermarks` 持久化每张 rollup 表的完成水位，后续及重启后只重算最近两个关闭桶以接纳迟到数据。最后桶替换与水位更新在同一事务提交。每桶在查询门下先生成连接私有临时汇总（先按 name/labels/bucket 聚合，再计算 labels_hash），仅 DELETE/INSERT 短事务占写门；计算/取消失败不提前删除旧桶。移除高频删插写放大的两个复合 ART 索引，旧库启动幂等 DROP 索引，不删业务表。
-- 消费采样的 `diagnostics` 保存有界阶段摘要，旧日表启动幂等补列；共享写入器故障通过缓冲发布安全分类和恢复时间，不返回原始异常。
+- 消费采样的 `diagnostics` 保存有界阶段摘要，旧日表启动幂等补列；共享写入器故障通过缓冲发布安全分类、最新失败时间和恢复时间。同类重试共用故障标识，故障分类变化或恢复后发生新失败时更新标识。单读故障快照无需构建整份缓冲统计。
 - 消费通知冷却与投递摘要属于SQLite元数据（`mq_notification_state`），启动由SchemaReconciler只增补表；不写入观测日志表，不随消费会话重建清零。通知预算及边界见 [Ingest设计](../ingest/sdd.md)。
 - 消费统计 `mq_consumption_yyyymmdd`：10 秒累计快照，经统一缓冲/Appender 写入，实例/规则/会话隔离；历史不得逐采样求和。沿用日志热保留天数，但不参与日志归档；查询仅经 Monitor 的管理员入口。
 - 资源故障的现场证据、可复现实验及剩余限制见 [内存复盘](memory-root-cause.md)；不是靠加配额或隐藏故障防复发。
