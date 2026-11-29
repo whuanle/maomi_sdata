@@ -24,7 +24,8 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     private readonly SemaphoreSlim _maintenanceLock = new(1, 1);
     private readonly ConcurrentDictionary<string, string[]> _logColumns = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _tables = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, byte> _views = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> _views = new(StringComparer.OrdinalIgnoreCase);
+    private long _nextViewGeneration;
     private DuckDBConnection? _master;
     private int _disposed;
     private long _lastResourceDiagnosticTicks;
@@ -265,7 +266,7 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
             InvalidateLogColumns(table);
             InvalidateLogColumns(dataTable);
             _tables.TryAdd(snapshot, 0);
-            _views.TryAdd(snapshot, 0);
+            _views.TryAdd(snapshot, Interlocked.Increment(ref _nextViewGeneration));
             _tables.TryAdd(dataSnapshot, 0);
             _tables.TryAdd(resSnapshot, 0);
             return snapshot;
@@ -379,7 +380,7 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
         await foreach (var view in QueryEachAsync("SELECT view_name FROM duckdb_views() WHERE internal = false", cancellationToken))
         {
             _tables.TryAdd(view, 0);
-            _views.TryAdd(view, 0);
+            _views.TryAdd(view, Interlocked.Increment(ref _nextViewGeneration));
         }
 
         await using var config = _master.CreateCommand();
@@ -496,7 +497,7 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
                 _tables.TryAdd(table, 0);
                 if (TimeTables.IsViewBacked(prefix))
                 {
-                    _views.TryAdd(table, 0);
+                    _views.TryAdd(table, Interlocked.Increment(ref _nextViewGeneration));
                     _tables.TryAdd(TimeTables.DataTableName(prefix, day), 0);
                     _tables.TryAdd(TimeTables.ResTableName(prefix, day), 0);
                 }
@@ -510,8 +511,8 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
         }
     }
 
-    /// <summary>该天对象是否为视图门面（数据在伴生窄表 + resource 字典表）；false = 旧版物理宽表.</summary>
-    internal bool IsViewDay(string table) => _views.ContainsKey(table);
+    /// <summary>获取视图门面的分区世代；冻结后重建同名视图时使用新世代，旧版物理宽表没有世代.</summary>
+    internal bool TryGetViewGeneration(string table, out long generation) => _views.TryGetValue(table, out generation);
 
     /// <summary>
     /// 获取时间范围内已存在的按天表名.
