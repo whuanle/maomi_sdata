@@ -34,6 +34,8 @@
 | @STORE-ARCH5 | `ArchiveTests.Archive_HourlyGranularity_ShardedObjectsAndLedger` | 通过（2026-11-16，T517） |
 | @STORE-COLD1 | `TableResolverTests.Resolve_LedgerRows_EmitPerDayColdFiles` + `Resolve_NoS3_NoLedger_LocalColdDirFallback` | 通过（2026-11-16，T515） |
 | @STORE-COLD2 | `ColdCacheTests.Warm_LocalObject_HitThenLruEviction` | 通过（2026-11-16，T515） |
+| @STORE-COLD10 | `ColdCacheWarmQueueTests.DuplicateRequestsLeaveRoomForOtherObjects`、`FailedAndFullQueueRequestsCanBeRetried` | 通过（2026-11-29）；另在 154 用受控对象存储替身验证下载期间的预热分配和其他对象的完成数 |
+| @STORE-COLD12 | `ColdCacheWarmQueueTests.DisablingCacheDiscardsQueuedAndUnpublishedWarms` | 验证关闭期间清理临时文件、跳过队列下载及重新启用后的同键预热 |
 | @STORE-COLD3 | `TableResolverTests.Resolve_Keyword_PrunesColdFilesByTermIndex` | 通过（2026-11-16，T516） |
 | @STORE-COLD4 | `TableResolverTests.Resolve_ConfiguredUnreachable_FailOpenSkipsColdGlob` | 通过（2026-11-17；原 `Resolve_Configured_EmitsDomainGlob` 按验存 fail-open 语义重写）。零命中分支与验存异常分支共用同一跳过逻辑；真桶空桶验证归入 sop 冷存储对接清单第 3 步（e2e 窗） |
 | @STORE-COLD6 | `TableResolverTests.Resolve_ProbeBroken_CircuitSkipsRepeatProbesWithinWindow` | 通过（2026-11-17；验存探测按窗口缓存 + 异常熔断，修复 S3 故障时逐查询付探测延迟导致搜索页极慢） |

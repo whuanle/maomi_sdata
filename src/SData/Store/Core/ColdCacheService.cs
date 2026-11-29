@@ -65,7 +65,7 @@ public sealed class ColdCacheService : BackgroundService
     /// <returns>本地缓存路径或 null.</returns>
     public string? TryGetLocalPath(string objectKey)
     {
-        if (!_settings.GetRuntime().ColdCache.Enabled || GetCacheIdentity(objectKey) is not { } identity)
+        if (!_settings.IsColdCacheEnabled() || GetCacheIdentity(objectKey) is not { } identity)
         {
             return null;
         }
@@ -110,7 +110,7 @@ public sealed class ColdCacheService : BackgroundService
     /// <param name="objectKey">归档对象键.</param>
     public void Warm(string objectKey)
     {
-        if (!_settings.GetRuntime().ColdCache.Enabled || GetCacheIdentity(objectKey) is not { } identity || !_pendingWarms.TryAdd(identity, 0))
+        if (!_settings.IsColdCacheEnabled() || GetCacheIdentity(objectKey) is not { } identity || !_pendingWarms.TryAdd(identity, 0))
         {
             return;
         }
@@ -156,8 +156,7 @@ public sealed class ColdCacheService : BackgroundService
     /// <inheritdoc/>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var cache = _settings.GetRuntime().ColdCache;
-        _logger.LogInformation("Cold cache service started (enabled={Enabled}, maxBytes={MaxBytes})", cache.Enabled, _tuning.ColdCacheMaxBytes);
+        _logger.LogInformation("Cold cache service started (enabled={Enabled}, maxBytes={MaxBytes})", _settings.IsColdCacheEnabled(), _tuning.ColdCacheMaxBytes);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -201,7 +200,7 @@ public sealed class ColdCacheService : BackgroundService
 
     private async Task DownloadAsync(CacheIdentity identity, CancellationToken cancellationToken)
     {
-        if (!_settings.GetRuntime().ColdCache.Enabled || TryGetLocalPath(identity) != null)
+        if (!_settings.IsColdCacheEnabled() || TryGetLocalPath(identity) != null)
         {
             return;
         }
@@ -215,7 +214,7 @@ public sealed class ColdCacheService : BackgroundService
                 return;
             }
 
-            if (!_settings.GetRuntime().ColdCache.Enabled)
+            if (!_settings.IsColdCacheEnabled())
             {
                 TryDeleteFile(tempPath);
                 return;

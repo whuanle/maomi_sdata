@@ -55,6 +55,10 @@ public interface ISystemSettingsProvider
     /// <returns>合并后的运行参数.</returns>
     RuntimeSettings GetRuntime();
 
+    /// <summary>冷缓存开关的当前生效值.</summary>
+    /// <returns>启用时为 true.</returns>
+    bool IsColdCacheEnabled() => GetRuntime().ColdCache.Enabled;
+
     /// <summary>
     /// 三段保留合并配置.
     /// </summary>
