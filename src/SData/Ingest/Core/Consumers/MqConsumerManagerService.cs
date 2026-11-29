@@ -30,6 +30,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
     private CancellationToken _stoppingToken;
+    private SavedConfiguration? _savedConfiguration;
 
     public bool RequestRetry(long instanceId)
     {
@@ -102,8 +103,18 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
         List<MqInstanceOptions> configured;
         try
         {
-            configured = _settingsProvider.GetMqInstances();
-            desired = ComputeDesired(configured);
+            var (instances, revision) = _settingsProvider.ReadMqInstances(_savedConfiguration?.Revision);
+            if (instances is null)
+            {
+                configured = _savedConfiguration!.Configured;
+                desired = _savedConfiguration.Desired;
+            }
+            else
+            {
+                configured = instances;
+                desired = ComputeDesired(configured);
+                _savedConfiguration = revision is null ? null : new(revision, configured, desired);
+            }
         }
         catch (Exception exception)
         {
@@ -270,6 +281,9 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
         var allStopped = Task.WhenAll(handles.Select(h => h.Task));
         await Task.WhenAny(allStopped, Task.Delay(ShutdownGrace));
     }
+
+    private sealed record SavedConfiguration(object Revision, List<MqInstanceOptions> Configured,
+        Dictionary<long, (MqInstanceOptions Instance, string Fingerprint)> Desired);
 
     /// <summary>
     /// 单实例运行态：配置指纹 + 消费任务 + 取消令牌.

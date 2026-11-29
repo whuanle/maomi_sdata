@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
@@ -793,6 +794,109 @@ public class MqRetryNotificationTests
 
             return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
         }
+    }
+
+    [Fact]
+    public async Task ReconcileReusesSavedConfigurationAndRestartsOnlyTheChangedInstance()
+    {
+        const long firstId = 8_700_000_000_000_000_550;
+        const long secondId = firstId + 1;
+        const long fallbackId = firstId + 2;
+        var directory = Directory.CreateTempSubdirectory("sdata-mq-reconcile-config-");
+        try
+        {
+            await using var services = new ServiceCollection()
+                .AddDbContext<DatabaseContext, SqliteDatabaseContext>(builder => builder.UseSqlite("Data Source=" + Path.Combine(directory.FullName, "test.db")))
+                .BuildServiceProvider();
+            var scopes = services.GetRequiredService<IServiceScopeFactory>();
+            await using (var scope = scopes.CreateAsyncScope())
+            {
+                await scope.ServiceProvider.GetRequiredService<DatabaseContext>().Database.EnsureCreatedAsync();
+            }
+
+            var options = new SystemOptions { Mq = [new() { Id = fallbackId }] };
+            ISystemSettingsProvider settings = new SystemSettingsProvider(options, scopes, new DefaultIdProvider(1),
+                NullLogger<SystemSettingsProvider>.Instance);
+            var instances = new[] { CreateInstance(firstId), CreateInstance(secondId) };
+            var json = JsonSerializer.Serialize(instances, SystemSettingsProvider.JsonOptions);
+            await settings.SaveAsync(SettingKeys.Mq, json, default);
+
+            var saved = settings.ReadMqInstances(null);
+            Assert.NotNull(saved.Revision);
+            Assert.Equal(2, saved.Instances!.Count);
+            var unchanged = settings.ReadMqInstances(saved.Revision);
+            Assert.Null(unchanged.Instances);
+            Assert.Same(saved.Revision, unchanged.Revision);
+            settings.GetMqInstances()[0].Topics.Clear();
+            Assert.Single(settings.GetMqInstances()[0].Topics);
+
+            using var manager = new MqConsumerManagerService(settings,
+                new SData.Store.IngestBuffer(new SData.Store.TuningState()), new MqLogDecoder(new SData.Ingest.Services.OtlpProtoParserService()),
+                NullLogger<MqConsumerManagerService>.Instance);
+            var entries = (Dictionary<string, Func<MqInstanceOptions, CancellationToken, Task>>)typeof(MqConsumerManagerService)
+                .GetField("_consumerEntries", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(manager)!;
+            entries["kafka"] = (_, token) => Task.Delay(Timeout.Infinite, token);
+            try
+            {
+                await manager.ReconcileAsync();
+                var firstSession = Session(firstId);
+                var secondSession = Session(secondId);
+                await manager.ReconcileAsync();
+                await settings.SaveAsync(SettingKeys.Mq, new string(json.ToCharArray()), default);
+                await manager.ReconcileAsync();
+                Assert.Equal(firstSession, Session(firstId));
+                Assert.Equal(secondSession, Session(secondId));
+
+                instances[0].Topics[0].Parser!.SeverityMap!["notice"] = "WARN";
+                await settings.SaveAsync(SettingKeys.Mq, JsonSerializer.Serialize(instances, SystemSettingsProvider.JsonOptions), default);
+                await manager.ReconcileAsync();
+                Assert.NotEqual(firstSession, Session(firstId));
+                Assert.Equal(secondSession, Session(secondId));
+
+                var changedSession = Session(firstId);
+                Assert.True(manager.RequestRetry(firstId));
+                await manager.ReconcileAsync();
+                Assert.NotEqual(changedSession, Session(firstId));
+                Assert.Equal(secondSession, Session(secondId));
+
+                await settings.SaveAsync(SettingKeys.Mq, "{", default);
+                await manager.ReconcileAsync();
+                Assert.DoesNotContain(MqRuntime.Snapshot(), item => item.InstanceId is firstId or secondId);
+                Assert.Equal("disabled", MqRuntime.Snapshot().Single(item => item.InstanceId == fallbackId).State);
+                options.Mq[0].Id++;
+                await manager.ReconcileAsync();
+                Assert.DoesNotContain(MqRuntime.Snapshot(), item => item.InstanceId == fallbackId);
+                Assert.Equal("disabled", MqRuntime.Snapshot().Single(item => item.InstanceId == fallbackId + 1).State);
+
+                await settings.SaveAsync(SettingKeys.Mq, json, default);
+                await manager.ReconcileAsync();
+                Assert.NotEqual(firstSession, Session(firstId));
+                Assert.NotEqual(secondSession, Session(secondId));
+                Assert.DoesNotContain(MqRuntime.Snapshot(), item => item.InstanceId == fallbackId + 1);
+            }
+            finally
+            {
+                options.Mq.Clear();
+                await settings.SaveAsync(SettingKeys.Mq, "[]", default);
+                await manager.ReconcileAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory.FullName, recursive: true);
+        }
+
+        static string Session(long id) => MqRuntime.Snapshot().Single(item => item.InstanceId == id).SessionId;
+
+        static MqInstanceOptions CreateInstance(long id) => new()
+        {
+            Id = id, Enabled = true, BootstrapServers = "unused",
+            Topics = [new()
+            {
+                Name = "logs", Format = MqLogFormat.Regex,
+                Parser = new() { Pattern = "(?<msg>.*)", SeverityMap = new() { ["notice"] = "INFO" } },
+            }],
+        };
     }
 
     [Fact]
