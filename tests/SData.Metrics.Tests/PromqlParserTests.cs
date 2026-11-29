@@ -96,6 +96,36 @@ public class PromqlParserTests
         Assert.Null(node.Range);
     }
 
+    [Theory]
+    [InlineData("2.5ms", 25_000L)]
+    [InlineData("100e-3s", 1_000_000L)]
+    [InlineData("1.25d", 1_080_000_000_000L)]
+    [InlineData("1y", 315_360_000_000_000L)]
+    [InlineData(".0003ms", 3L)]
+    [InlineData("0.00009ms", 0L)]
+    [InlineData("922337203685477.5807ms", long.MaxValue)]
+    public void DurationBoundaries_ConvertsRangeAndOffsetToExactTicks(string duration, long expected)
+    {
+        var selector = Assert.IsType<PromqlVectorSelector>(Parse($"up[{duration}] offset {duration}"));
+
+        Assert.Equal(expected, selector.Range!.Value.Ticks);
+        Assert.Equal(expected, selector.Offset!.Value.Ticks);
+    }
+
+    [Theory]
+    [InlineData("up[922337203685477.5808ms]", 3)]
+    [InlineData("up[1e500s]", 3)]
+    [InlineData("up[1..2s]", 3)]
+    [InlineData("up offset 100000000000y", 10)]
+    [InlineData("up offset 1e45w", 10)]
+    public void DurationBoundaries_InvalidValuesReturnLocatedParseError(string expression, int position)
+    {
+        var error = Assert.Throws<PromqlParseException>(() => Parse(expression));
+
+        Assert.Equal(position, error.Position);
+        Assert.Contains("时长", error.Message, StringComparison.Ordinal);
+    }
+
     // ---------- 非法表达式拒绝 ----------
 
     [Theory]

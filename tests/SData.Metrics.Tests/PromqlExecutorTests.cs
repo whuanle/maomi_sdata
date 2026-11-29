@@ -1,8 +1,12 @@
+using System.Globalization;
+using System.Text.Json;
 using global::Xunit;
 using DuckDB.NET.Data;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
 using SData.Infra;
 using SData.Infra.Configuration;
+using SData.Metrics.Api.Controllers;
 using SData.Metrics.Promql;
 using SData.Settings.Services;
 using SData.Store;
@@ -118,6 +122,73 @@ public class PromqlExecutorTests : IDisposable
         await Assert.ThrowsAsync<PromqlParseException>(
             () => _executor.ExecuteAsync("sum(", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, null));
     }
+
+    [Theory]
+    [InlineData("1e400")]
+    [InlineData("922337203685477.5808ms")]
+    [InlineData("100000000000w")]
+    [InlineData("NaN")]
+    [InlineData("Infinity")]
+    public async Task DurationBoundaries_InvalidStepReturnsBadDataWithoutQueryingDuckDb(string step)
+    {
+        var controller = new PromController(_executor);
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(2);
+        var before = QueryCount();
+
+        var result = await controller.QueryRange("duration_fixture", UnixTime(from), UnixTime(to), step, CancellationToken.None);
+
+        var response = JsonSerializer.SerializeToElement(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.Equal("error", response.GetProperty("status").GetString());
+        Assert.Equal("bad_data", response.GetProperty("errorType").GetString());
+        Assert.Contains("step", response.GetProperty("error").GetString(), StringComparison.Ordinal);
+        Assert.Equal(before, QueryCount());
+    }
+
+    [Theory]
+    [InlineData("duration_fixture offset 1e400s", false)]
+    [InlineData("rate(duration_fixture[1e30w])", true)]
+    public async Task DurationBoundaries_InvalidExpressionDurationReturnsBadData(string expression, bool range)
+    {
+        var controller = new PromController(_executor);
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(2);
+        var before = QueryCount();
+
+        var result = range
+            ? await controller.QueryRange(expression, UnixTime(from), UnixTime(to), "1s", CancellationToken.None)
+            : await controller.Query(expression, UnixTime(to), CancellationToken.None);
+
+        var response = JsonSerializer.SerializeToElement(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.Equal("error", response.GetProperty("status").GetString());
+        Assert.Equal("bad_data", response.GetProperty("errorType").GetString());
+        Assert.Contains("时长", response.GetProperty("error").GetString(), StringComparison.Ordinal);
+        Assert.Equal(before, QueryCount());
+    }
+
+    [Fact]
+    public async Task DurationBoundaries_MaximumStepUsesRequestEndForTheOnlyBucket()
+    {
+        var controller = new PromController(_executor);
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(2);
+        Insert("duration_fixture", from, 2d, "{}");
+        Insert("duration_fixture", from.AddSeconds(1), 5d, "{}");
+        Insert("duration_fixture", to, 100d, "{}");
+        var before = QueryCount();
+
+        var result = await controller.QueryRange(
+            "duration_fixture", UnixTime(from), UnixTime(to), "922337203685477.5807ms", CancellationToken.None);
+
+        var response = JsonSerializer.SerializeToElement(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.Equal("success", response.GetProperty("status").GetString());
+        var series = Assert.Single(response.GetProperty("data").GetProperty("result").EnumerateArray());
+        var point = Assert.Single(series.GetProperty("values").EnumerateArray());
+        Assert.Equal("5", point[1].GetString());
+        Assert.Equal(1, QueryCount() - before);
+    }
+
+    private static string UnixTime(DateTimeOffset value) => value.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
 
     [Theory]
     [InlineData("host=\"\"", 1, 2, 3, 4)]

@@ -201,6 +201,13 @@ Feature: 指标查询
     Then 各聚合使用内层数值列，count 包含数值存在且缺少该标签的序列
     And 冷热 rate、空桶及部分末桶保持原有时间语义
 
+  @METRICS-PROM29 @auto:xunit
+  Scenario: PromQL 时长和 HTTP 步长按 tick 边界校验
+    Given 即时或范围请求包含小数、科学计数、极大值或格式错误的时长
+    When 解析 offset、rate 窗口或 step
+    Then 范围内的值按十进制转换为 tick，非法或溢出输入返回 bad_data
+    And 不合法的请求不执行 DuckDB 查询，合法步长大于整个区间时只计算一个以请求终点为上界的桶
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列

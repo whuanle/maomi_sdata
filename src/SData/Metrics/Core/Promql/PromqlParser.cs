@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace SData.Metrics.Promql;
 
 /// <summary>
@@ -207,26 +209,21 @@ public sealed class PromqlParser
             throw new PromqlParseException(token.Position, $"时长必须是数字+单位（如 5m），收到 \"{token.Text}\"");
         }
 
-        // 数字与单位粘写（5m）→ 词法上 "5m" 是 Ident（5 开头含字母）？不：词法把数字与字母分开，5m → Number("5") + Ident("m")
-        var numberText = token.Text;
         _pos++;
         var unitToken = _tokens[_pos];
         var unit = unitToken.Kind == PromqlTokenKind.Ident && unitToken.Text.Length <= 2
             ? unitToken.Text
             : throw new PromqlParseException(unitToken.Position, $"缺少时长单位（ms/s/m/h/d/w/y），收到 \"{unitToken.Text}\"");
         _pos++;
-        var value = double.Parse(numberText, System.Globalization.CultureInfo.InvariantCulture);
-        return unit switch
+        var unitTicks = PromqlDuration.GetUnitTicks(unit);
+        if (unitTicks == 0)
         {
-            "ms" => TimeSpan.FromMilliseconds(value),
-            "s" => TimeSpan.FromSeconds(value),
-            "m" => TimeSpan.FromMinutes(value),
-            "h" => TimeSpan.FromHours(value),
-            "d" => TimeSpan.FromDays(value),
-            "w" => TimeSpan.FromDays(value * 7),
-            "y" => TimeSpan.FromDays(value * 365),
-            _ => throw new PromqlParseException(unitToken.Position, $"未知时长单位 \"{unit}\""),
-        };
+            throw new PromqlParseException(unitToken.Position, $"未知时长单位 \"{unit}\"");
+        }
+
+        return PromqlDuration.TryParse(token.Text, unitTicks, NumberStyles.Float, out var duration)
+            ? duration
+            : throw new PromqlParseException(token.Position, "时长数值无效或超出支持的范围");
     }
 
     private bool IsKeyword(string keyword)
