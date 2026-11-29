@@ -25,7 +25,8 @@ metrics_{day}（name/ts/value/labels/kind）+ metrics_rollup_5m/1h（C6）。查
 
 - .NET PromQL 标签比较先将缺失值统一为空字符串，历史无效 JSON 或非对象当作无标签处理。正则用 RE2 整值匹配，点号默认可匹配换行。纯字面量用等值比较，最多八个纯字面量的析取使用绑定列表判断。[Prometheus 选择器](https://prometheus.io/docs/prometheus/latest/querying/basics/#time-series-selectors) · [DuckDB 正则函数](https://duckdb.org/docs/1.5/sql/functions/regular_expressions)
 - .NET PromQL 范围查询在单次请求内按完整标签键值集合索引响应序列。索引忽略属性枚举顺序，按序数比较名称及值。响应仍按序列第一次出现的顺序返回，点位继续按桶追加。
-- 普通范围选择器在起点和步长与 DuckDB 微秒精度对齐时批量读取，每次最多 128 桶。SQL 按相对起点的桶号及原始标签分组，取样范围为半开区间。部分末桶使用实际结束时间。单桶、亚微秒边界和需要独立求值的 rate、聚合继续逐桶执行。[DuckDB 时间戳函数](https://duckdb.org/docs/1.5/sql/functions/timestamp#epoch_ustimestamp)
+- 普通范围选择器在起点和步长与 DuckDB 微秒精度对齐时批量读取，每次最多 128 桶。SQL 按相对起点的桶号及原始标签分组，取样范围为半开区间。部分末桶使用实际结束时间。单桶、亚微秒边界及 rate 继续逐桶执行。[DuckDB 时间戳函数](https://duckdb.org/docs/1.5/sql/functions/timestamp#epoch_ustimestamp)
+- 直接作用于普通选择器的多桶 topk/bottomk 复用同一批次，先取各序列桶末值，再按桶分区排序。排名比较源样本值，保留现有的 by/without 标签投影。存在嵌套表达式的排名及其余聚合仍逐桶求值。[DuckDB QUALIFY](https://duckdb.org/docs/1.5/sql/query_syntax/qualify)
 
 - 解析选型手写零依赖（对比见 STATE.md 决策日志 T710）。
 - PromqlParseException 定义在 Metrics.Shared（Api 层 Controller 捕获转 Prometheus error，保持 Api→Shared 单向）。

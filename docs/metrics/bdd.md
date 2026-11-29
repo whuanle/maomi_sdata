@@ -59,6 +59,13 @@ Feature: 指标查询
     Then 每桶使用半开区间并取最后一个样本，空桶保持缺失
     And 批次交界的桶值和时间戳保持连续，最后一个点使用实际结束时间
 
+  @METRICS-PROM7 @auto:xunit
+  Scenario: PromQL 范围排名逐桶选择前 K 或后 K
+    Given 各桶的序列排名不同，且可能存在并列和末尾部分桶
+    When 对普通选择器执行 topk 或 bottomk
+    Then 每桶按样本数值独立排名并返回至多 K 个点
+    And 名为 value 或 bucket 的投影标签不影响数值排名或时间桶
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列

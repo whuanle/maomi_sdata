@@ -42,15 +42,20 @@ public static class PromqlSqlTranslator
         };
     }
 
-    internal static PromqlSqlPlan? BuildRangeSelector(PromqlVectorSelector selector, DateTimeOffset from, DateTimeOffset to, ResolvedTables tables, TimeSpan step)
+    internal static PromqlSqlPlan? BuildRange(PromqlNode node, DateTimeOffset from, DateTimeOffset to, ResolvedTables tables, TimeSpan step)
     {
-        return BuildSelector(selector, null, from, to, tables, step.Ticks / TimeSpan.TicksPerMicrosecond);
+        var aggregate = node as PromqlAggregate;
+        var selector = (PromqlVectorSelector)(aggregate?.Argument ?? node);
+        var inner = BuildSelector(selector, null, from, to, tables, step.Ticks / TimeSpan.TicksPerMicrosecond, sortBuckets: aggregate == null);
+        return aggregate == null
+            ? inner
+            : BuildAggregate(aggregate, inner ?? throw new PromqlParseException(aggregate.Position, "查询区间内无数据表"), rankByBucket: true);
     }
 
     /// <summary>
     /// 选择器输出每个序列的值，范围批次另外输出所在的时间桶.
     /// </summary>
-    private static PromqlSqlPlan? BuildSelector(PromqlVectorSelector selector, TimeSpan? rateRange, DateTimeOffset from, DateTimeOffset to, ResolvedTables tables, long? bucketMicroseconds = null)
+    private static PromqlSqlPlan? BuildSelector(PromqlVectorSelector selector, TimeSpan? rateRange, DateTimeOffset from, DateTimeOffset to, ResolvedTables tables, long? bucketMicroseconds = null, bool sortBuckets = true)
     {
         var sqlTables = BuildTableUnion(tables);
         if (sqlTables.Length == 0)
@@ -95,7 +100,7 @@ public static class PromqlSqlTranslator
             parameters.Add(new DuckDBParameter("bucket_us", bucketMicroseconds.Value));
             bucketProjection = "((epoch_us(ts) - epoch_us($from::TIMESTAMP)) // $bucket_us) AS bucket, ";
             bucketGroup = ", bucket";
-            orderBy = "ORDER BY bucket";
+            orderBy = sortBuckets ? "ORDER BY bucket" : string.Empty;
         }
 
         var sql = $"""
@@ -146,7 +151,7 @@ public static class PromqlSqlTranslator
     /// <summary>
     /// 聚合层（sum/avg/min/max/count 单行；topk/bottomk 排序截断；by 分组）.
     /// </summary>
-    private static PromqlSqlPlan BuildAggregate(PromqlAggregate aggregate, PromqlSqlPlan inner)
+    private static PromqlSqlPlan BuildAggregate(PromqlAggregate aggregate, PromqlSqlPlan inner, bool rankByBucket = false)
     {
         var parameters = new List<DuckDBParameter>(inner.Parameters);
         var op = aggregate.Operator;
@@ -169,8 +174,18 @@ public static class PromqlSqlTranslator
             var direction = op == "topk" ? "DESC" : "ASC";
             var keyOut = hasGrouping && !aggregate.Without
                 ? KeyProjections(aggregate.GroupingLabels!, keys)
-                : "labels";
-            outerSql = $"SELECT {keyOut}, value FROM ({inner.Sql}) ORDER BY value {direction} LIMIT $topn";
+                : "ranked.labels";
+            // 按源样本值排序，避免按投影出的同名 value 标签排序。
+            outerSql = rankByBucket
+                ? $"""
+                    SELECT ranked.bucket, {keyOut}, ranked.value
+                    FROM (
+                        SELECT bucket, labels, value FROM ({inner.Sql})
+                        QUALIFY row_number() OVER (PARTITION BY bucket ORDER BY value {direction}) <= $topn
+                    ) AS ranked
+                    ORDER BY ranked.bucket, ranked.value {direction}
+                    """
+                : $"SELECT {keyOut}, ranked.value FROM ({inner.Sql}) AS ranked ORDER BY ranked.value {direction} LIMIT $topn";
         }
         else
         {
