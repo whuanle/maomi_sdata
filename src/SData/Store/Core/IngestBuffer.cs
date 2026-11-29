@@ -48,11 +48,17 @@ public readonly struct IngestItem
     /// <param name="persisted">可选的持久化完成回执.</param>
     /// <param name="counted">是否占用条数闸门（MQ 持久化路径仅受字节预算约束，不占条数）.</param>
     public IngestItem(IngestKind kind, object record, TaskCompletionSource? persisted = null, bool counted = true)
+        : this(kind, record, 0, persisted, counted)
+    {
+    }
+
+    internal IngestItem(IngestKind kind, object record, long reservedBytes, TaskCompletionSource? persisted = null, bool counted = true)
     {
         Kind = kind;
         Record = record;
         Persisted = persisted;
         Counted = counted;
+        ReservedBytes = reservedBytes;
     }
 
     /// <summary>
@@ -70,6 +76,9 @@ public readonly struct IngestItem
 
     /// <summary>是否占用条数闸门（写入器读出后按此释放）.</summary>
     public bool Counted { get; }
+
+    /// <summary>该条目入队时占用的字节预算；未经过缓冲准入的条目为零.</summary>
+    internal long ReservedBytes { get; }
 }
 
 /// <summary>
@@ -179,7 +188,7 @@ public class IngestBuffer : IIngestBuffer
             return false;
         }
 
-        if (TryWriteBuffered(new IngestItem(kind, record)))
+        if (TryWriteBuffered(new IngestItem(kind, record, estimated)))
         {
             return true;
         }
@@ -219,7 +228,7 @@ public class IngestBuffer : IIngestBuffer
             return (accepted, dropped, rejected);
         }
 
-        // 先在闸门外估算字节（EstimateRecord 结果缓存在记录上，纯计算）
+        // 先在闸门外计算各条记录的预留值，成功入队后由对应条目持有。
         var estimates = new long[records.Count];
         long totalEstimated = 0;
         for (var i = 0; i < records.Count; i++)
@@ -247,7 +256,7 @@ public class IngestBuffer : IIngestBuffer
 
         for (var i = 0; i < records.Count; i++)
         {
-            if (!TryWriteBuffered(new IngestItem(kind, records[i]!)))
+            if (!TryWriteBuffered(new IngestItem(kind, records[i]!, estimates[i])))
             {
                 // 通道硬顶为容量×2，名额已预留时理论不可达；防御性回滚
                 ReleaseSlot();
@@ -281,9 +290,8 @@ public class IngestBuffer : IIngestBuffer
             {
                 var estimated = EstimateRecord(records[i]);
                 await WaitReserveBytesAsync(estimated, cancellationToken);
-                var item = i == records.Count - 1
-                    ? new IngestItem(IngestKind.Log, records[i], receipt, counted: false)
-                    : new IngestItem(IngestKind.Log, records[i], counted: false);
+                var persisted = i == records.Count - 1 ? receipt : null;
+                var item = new IngestItem(IngestKind.Log, records[i], estimated, persisted, counted: false);
                 try
                 {
                     await WriteBufferedAsync(item, cancellationToken);
@@ -482,7 +490,8 @@ public class IngestBuffer : IIngestBuffer
         }
     }
 
-    private void ReleaseBufferedBytes(long bytes)
+    /// <summary>释放未成功入队或已成功提交的条目预留.</summary>
+    internal void ReleaseBufferedBytes(long bytes)
     {
         if (bytes > 0)
         {
@@ -493,16 +502,7 @@ public class IngestBuffer : IIngestBuffer
     private static long EstimateRecord(object record)
     {
         const long fixedCost = 64;
-        if (record is IEstimatedSize cached)
-        {
-            var cachedValue = cached.EstimatedBytesCache;
-            if (cachedValue >= 0)
-            {
-                return cachedValue;
-            }
-        }
-
-        var estimated = record switch
+        return record switch
         {
             LogRecord log => fixedCost
                 + Utf8(log.Service) + Utf8(log.Severity) + Utf8(log.Body)
@@ -518,19 +518,6 @@ public class IngestBuffer : IIngestBuffer
                 + Utf8(telemetry.Signal) + Utf8(telemetry.StrValue),
             _ => fixedCost + 128,
         };
-        if (record is IEstimatedSize cacheable)
-        {
-            cacheable.EstimatedBytesCache = estimated;
-        }
-
-        return estimated;
-    }
-
-    /// <summary>缓冲字节估算可缓存的记录.</summary>
-    private interface IEstimatedSize
-    {
-        /// <summary>估算缓存；-1 = 未计算.</summary>
-        long EstimatedBytesCache { get; set; }
     }
 
     private static long Utf8(string? value)
@@ -568,21 +555,6 @@ public class IngestBuffer : IIngestBuffer
     public void MarkProcessed(IngestKind kind, int count)
     {
         Interlocked.Add(ref _processed[(int)kind], count);
-    }
-
-    /// <summary>
-    /// 写入器标记一批已成功落库，并释放对应载荷字节预算.
-    /// </summary>
-    public void MarkProcessed(IngestKind kind, IReadOnlyList<object> records)
-    {
-        long released = 0;
-        foreach (var record in records)
-        {
-            released += EstimateRecord(record);
-        }
-
-        ReleaseBufferedBytes(released);
-        Interlocked.Add(ref _processed[(int)kind], records.Count);
     }
 
     private sealed class BufferedReader(ChannelReader<IngestItem> inner, int[] buffered) : ChannelReader<IngestItem>

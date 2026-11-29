@@ -16,6 +16,12 @@ Feature: DuckDB 观测数据存储
     When 正常入队、整批拒绝、MQ 等待取消或写入器读出记录
     Then 只有成功入队且尚未读出的记录计入对应类型，MQ 回执仍等待落库成功
 
+  @STORE-PF23 @auto:xunit
+  Scenario: 接入字节预算按条目原始预留值清账
+    Given 单条、批量或 MQ 记录已获得字节预留
+    When 载荷发生变化且批次成功提交，或首轮失败后成功重试
+    Then 失败期间保留预留值，提交后按入队时的值释放且不重复清账
+
   @STORE-PF04 @auto:xunit
   Scenario: Rollup 仅重算前进水位附近固定迟到窗口内的桶
     Given 首轮回填已将水位写入 DuckDB，随后 DuckDB 连接管理器重启且水位前固定迟到窗口（10 分钟）内的桶又收到迟到指标
