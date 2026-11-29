@@ -65,7 +65,6 @@ public class IngestWriterService : BackgroundService
                     await _buffer.WaitForBatchAsync(minimumCount, _tuning.FlushIntervalMs, stoppingToken);
                 }
 
-                batch.Clear();
                 var counted = 0;
                 while (batch.Count < batchSize && _buffer.Reader.TryRead(out var item))
                 {
@@ -117,6 +116,11 @@ public class IngestWriterService : BackgroundService
             {
                 _logger.LogError(exception, "Ingest writer flush failed");
                 await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
+            }
+            finally
+            {
+                // 保留列表容量，释放本轮记录引用后再等待新数据。失败重试仍持有原批次。
+                batch.Clear();
             }
         }
 

@@ -41,6 +41,12 @@ Feature: DuckDB 观测数据存储
     Then 超预算记录不占额度并增加对应拒绝数，恰好够用的记录可入队且于提交后释放额度
     And 超预算的回放 beacon 返回 429，后续能入队的小分片返回 204
 
+  @STORE-PF27 @auto:xunit
+  Scenario: 写入器空闲时已提交的载荷可被回收
+    Given 一个批次含日志正文和 RUM 回放分片
+    When DuckDB 成功提交且写入器等待下一批
+    Then 批次载荷可被回收，队列预留已清账，两条数据均可查询
+
   @STORE-PF04 @auto:xunit
   Scenario: Rollup 仅重算前进水位附近固定迟到窗口内的桶
     Given 首轮回填已将水位写入 DuckDB，随后 DuckDB 连接管理器重启且水位前固定迟到窗口（10 分钟）内的桶又收到迟到指标
