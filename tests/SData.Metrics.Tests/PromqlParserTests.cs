@@ -89,6 +89,44 @@ public class PromqlParserTests
         Assert.Equal("!~", node.Matchers[3].Operator);
     }
 
+    [Theory]
+    [InlineData("\"plain-é\"", "plain-é")]
+    [InlineData("\"\"", "")]
+    [InlineData("\"\\a\\b\\f\\n\\r\\t\\v\"", "\a\b\f\n\r\t\v")]
+    [InlineData("'a\\'b\"c\\\\d'", "a'b\"c\\d")]
+    [InlineData("\"a\\\"b'c\\\\d\"", "a\"b'c\\d")]
+    [InlineData("\"\\101\\x42\\u0043\\U0001F600\"", "ABC😀")]
+    [InlineData("\"\\xE4\\270\\xAD\\360\\x9F\\230\\x80\"", "中😀")]
+    [InlineData("\"a\\000b\"", "a\0b")]
+    [InlineData("`a\\n'\"b\r\nc`", "a\\n'\"b\r\nc")]
+    public void StringLiteral_DecodesPromqlEscapes(string literal, string expected)
+    {
+        var selector = Assert.IsType<PromqlVectorSelector>(Parse($"m{{host={literal}}}"));
+
+        Assert.Equal(expected, Assert.Single(selector.Matchers).Value);
+    }
+
+    [Theory]
+    [InlineData("\"x\\q\"", 9, "转义")]
+    [InlineData("\"x\\d\"", 9, "转义")]
+    [InlineData("\"x\\x4\"", 9, "转义")]
+    [InlineData("\"x\\400\"", 9, "转义")]
+    [InlineData("\"x\\uD800\"", 9, "转义")]
+    [InlineData("\"x\\U00110000\"", 9, "转义")]
+    [InlineData("\"x\\UFFFFFFFF\"", 9, "转义")]
+    [InlineData("\"x\\xE4\\xB8\"", 9, "UTF-8")]
+    [InlineData("\"x\\xFF\"", 9, "UTF-8")]
+    [InlineData("'x\\\"'", 9, "转义")]
+    [InlineData("\"a\nb\"", 9, "未闭合")]
+    [InlineData("`unclosed", 7, "未闭合")]
+    public void StringLiteral_InvalidInputReportsLocation(string literal, int position, string message)
+    {
+        var error = Assert.Throws<PromqlParseException>(() => Parse($"m{{host={literal}}}"));
+
+        Assert.Equal(position, error.Position);
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Parse_Offset_PreservedOnSelector()
     {

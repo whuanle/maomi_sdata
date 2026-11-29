@@ -316,6 +316,46 @@ public class PromqlExecutorTests : IDisposable
         Assert.Equal((to.AddMilliseconds(-1), 3d), Assert.Single(different.Result).Value);
     }
 
+    [Theory]
+    [InlineData("host=\"edge\\n\\u4E2D\"", 1)]
+    [InlineData("host=\"edge\\n\\xE4\\270\\xAD\"", 1)]
+    [InlineData("host=\"edge\\x00中\"", 4)]
+    [InlineData("host!=\"edge\\x00中\"", 1, 2, 3)]
+    [InlineData("host=~\"edge\\x00中|edgen中\"", 2, 4)]
+    [InlineData("host!~\"edge\\x00中|edgen中\"", 1, 3)]
+    [InlineData("host=~\"edge\\n\\\\p{Han}\"", 1)]
+    [InlineData("host=~`edge\\n\\p{Han}`", 1)]
+    [InlineData("host!~\"edge\\n\\\\p{Han}\"", 2, 3, 4)]
+    public async Task StringLiteral_MatchesDecodedLabelValues(string matcher, params int[] expected)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("quoted_label", from, 1d, """{"host":"edge\n中"}""");
+        Insert("quoted_label", from, 2d, """{"host":"edgen中"}""");
+        Insert("quoted_label", from, 3d, """{"host":"edge\\n中"}""");
+        Insert("quoted_label", from, 4d, """{"host":"edge\u0000中"}""");
+
+        var result = await _executor.ExecuteAsync($"quoted_label{{{matcher}}}", from, from.AddSeconds(1), null);
+
+        Assert.Equal(expected.Select(value => (double)value), result.Result.Select(series => series.Value!.Value.Value).Order());
+    }
+
+    [Fact]
+    public async Task StringLiteral_InvalidEscapeReturnsBadDataWithoutQuery()
+    {
+        var controller = new PromController(_executor);
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("quoted_label", from, 5d, """{"host":"edged"}""");
+        var before = QueryCount();
+
+        var result = await controller.QueryRange(
+            """quoted_label{host="edge\d"}""", UnixTime(from), UnixTime(from.AddSeconds(1)), "1s", CancellationToken.None);
+
+        var response = JsonSerializer.SerializeToElement(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.Equal("error", response.GetProperty("status").GetString());
+        Assert.Equal("bad_data", response.GetProperty("errorType").GetString());
+        Assert.Equal(before, QueryCount());
+    }
+
     [Fact]
     public async Task RateRange_MatchersRejectNonStringLabelsInColdAndHotSamples()
     {
