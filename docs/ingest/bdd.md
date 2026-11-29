@@ -334,6 +334,13 @@ Feature: 数据接入
     Then 入队样本保留采集时的状态、计数及历史诊断 JSON
     And 每个有待落库规则的实例只发布一次本次写入器故障
 
+  @INGEST-MQ-DELIVERY-OUTCOME-BATCH @auto:xunit
+  Scenario: 单独预留后合批写回投递结果
+    Given 同轮有多个 MQ 告警渠道需要发送
+    When 工作器为每个渠道持久化冷却并执行发送
+    Then 发送前已提交该渠道的冷却预留，完成结果按批写回
+    And 批量写回失败后按渠道保存结果，已经执行的发送不会再调用发送器
+
   @INGEST-MQ-DELIVERY-SUPPRESSION-BATCH @auto:xunit
   Scenario: 冷却窗口内的抑制计数按批提交
     Given 多个渠道均有有效的冷却窗口

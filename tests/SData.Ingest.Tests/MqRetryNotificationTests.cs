@@ -465,6 +465,78 @@ public class MqRetryNotificationTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeliveryOutcomesBatchAfterReservationsAndNeverResendOnWriteFailure(bool failFinalSave)
+    {
+        const long id = 8_700_000_000_000_000_400;
+        var directory = Directory.CreateTempSubdirectory("sdata-notification-outcomes-");
+        try
+        {
+            var settings = new Settings(id);
+            settings.Instance.NotificationChannelIds = ["1", "2", "3"];
+            var count = new SaveCounter();
+            var sender = new Sender();
+            await using var services = new ServiceCollection()
+                .AddDbContext<DatabaseContext>(builder => builder.UseSqlite("Data Source=" + Path.Combine(directory.FullName, "test.db"))
+                    .AddInterceptors(count))
+                .AddSingleton<INotificationSender>(sender).BuildServiceProvider();
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                await db.Database.EnsureCreatedAsync();
+                db.NotificationChannels.AddRange(Enumerable.Range(1, 3).Select(channel => new NotificationChannelEntity
+                {
+                    Id = channel, Enabled = true, Name = $"fixture-{channel}", Type = "webhook", ProtectedConfig = "unused",
+                }));
+                await db.SaveChangesAsync();
+                if (failFinalSave)
+                {
+                    await db.Database.ExecuteSqlRawAsync("""
+                        CREATE TRIGGER fail_outcome BEFORE UPDATE OF delivery_status ON mq_notification_state
+                        WHEN NEW.channel_id = 2 AND NEW.delivery_status = 'failed'
+                        BEGIN SELECT RAISE(ABORT, 'fixture outcome failure'); END
+                        """);
+                }
+            }
+
+            sender.BeforeSendAsync = async channel =>
+            {
+                await using var scope = services.CreateAsyncScope();
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                var row = await db.MqNotificationStates.SingleAsync(state => state.ChannelId == channel);
+                Assert.Equal("sending", row.DeliveryStatus);
+                Assert.True(row.SuppressedUntil > DateTimeOffset.UtcNow);
+            };
+            count.Count = 0;
+            using var worker = new MqNotificationWorker(services.GetRequiredService<IServiceScopeFactory>(),
+                settings, new DefaultIdProvider(1), NullLogger<MqNotificationWorker>.Instance);
+            MqFailureEvents.Publish(new(id, "outcomes", "parse", "fixture", "fixture", DateTimeOffset.UtcNow, 3));
+            await worker.RunOnceAsync(default);
+            Assert.Equal(new long[] { 1, 2, 3 }, sender.Deliveries.Select(item => item.ChannelId).ToArray());
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                var rows = await db.MqNotificationStates.OrderBy(state => state.ChannelId).ToArrayAsync();
+                Assert.Equal(new[] { "failed", failFinalSave ? "sending" : "failed", "failed" },
+                    rows.Select(state => state.DeliveryStatus).ToArray());
+                Assert.Equal(new long[] { 2, failFinalSave ? 0 : 2, 2 }, rows.Select(state => state.SuppressedCount).ToArray());
+            }
+
+            var writes = count.Count;
+            Assert.Contains(MqNotificationRuntime.Snapshot(), item => item.InstanceId == id && item.ChannelId == "2"
+                && item.Status == (failFinalSave ? "unknown" : "failed"));
+            await worker.RunOnceAsync(default);
+            Assert.Equal(3, sender.Deliveries.Count);
+            Assert.Equal(failFinalSave ? 7 : 4, writes);
+        }
+        finally
+        {
+            Directory.Delete(directory.FullName, recursive: true);
+        }
+    }
+
     private sealed class ReadCounter : DbCommandInterceptor
     {
         public int Count { get; set; }
@@ -543,11 +615,14 @@ public class MqRetryNotificationTests
         public List<NotificationMessage> Messages { get; } = [];
 
         public List<(long ChannelId, NotificationMessage Message)> Deliveries { get; } = [];
-        public Task<NotificationSendResult> SendAsync(long channelId, NotificationMessage message, CancellationToken token)
+        public Func<long, Task>? BeforeSendAsync { get; set; }
+
+        public async Task<NotificationSendResult> SendAsync(long channelId, NotificationMessage message, CancellationToken token)
         {
+            if (BeforeSendAsync != null) await BeforeSendAsync(channelId);
             Messages.Add(message);
             Deliveries.Add((channelId, message));
-            return Task.FromResult(new NotificationSendResult(false, "fake delivery failure"));
+            return new NotificationSendResult(false, "fake delivery failure");
         }
     }
 

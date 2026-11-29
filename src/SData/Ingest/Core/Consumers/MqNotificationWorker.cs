@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -16,8 +17,9 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
     IIdProvider ids, ILogger<MqNotificationWorker> logger) : BackgroundService
 {
     private const int BatchSize = 100;
-    private const int SuppressionBatchSize = 32;
+    private const int StateUpdateBatchSize = 32;
     private const int StateCapacityLimit = 4096;
+    private static readonly TimeSpan TickInterval = TimeSpan.FromSeconds(2);
     private readonly Queue<PendingDelivery> _pending = new();
     private int _running;
 
@@ -46,7 +48,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
         catch (Exception exception) { logger.LogWarning(exception, "消费告警状态加载失败，后台继续重试"); }
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
+        using var timer = new PeriodicTimer(TickInterval);
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
             try { await RunOnceAsync(stoppingToken); }
@@ -62,7 +64,8 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
             return;
         }
 
-        var suppressions = new Queue<SuppressedDelivery>();
+        var updates = new Queue<DeferredStateUpdate>();
+        long batchStarted = 0;
         var capacity = new StateCapacity();
         Exception? firstFailure = null;
         try
@@ -90,10 +93,11 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
             {
                 token.ThrowIfCancellationRequested();
                 var delivery = _pending.Peek();
-                if (suppressions.Count == SuppressionBatchSize
-                    || suppressions.Any(item => item.Delivery.Key == delivery.Key))
+                if (updates.Count != 0 && (updates.Count == StateUpdateBatchSize
+                    || Stopwatch.GetElapsedTime(batchStarted) >= TickInterval
+                    || updates.Any(item => item.Delivery.Key == delivery.Key)))
                 {
-                    canContinue = await FlushSuppressionsAsync();
+                    canContinue = await FlushStateUpdatesAsync();
                     if (!canContinue)
                     {
                         break;
@@ -107,12 +111,17 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
                     continue;
                 }
 
-                canContinue = await TryDeliverAsync(instance, delivery, suppressions);
+                var startNewBatch = updates.Count == 0;
+                canContinue = await TryDeliverAsync(instance, delivery, updates);
+                if (startNewBatch && updates.Count != 0)
+                {
+                    batchStarted = Stopwatch.GetTimestamp();
+                }
             }
 
             if (canContinue)
             {
-                await FlushSuppressionsAsync();
+                await FlushStateUpdatesAsync();
             }
 
             if (firstFailure is not null)
@@ -122,9 +131,18 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         }
         finally
         {
-            foreach (var item in suppressions)
+            foreach (var item in updates)
             {
-                if (!item.Delivery.Handled)
+                if (item.Committed)
+                {
+                    continue;
+                }
+
+                if (item.Outcome != null)
+                {
+                    PublishUnknown(item.Delivery, item.State, item.PreviousSuppressedCount);
+                }
+                else
                 {
                     _pending.Enqueue(item.Delivery);
                 }
@@ -133,7 +151,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
             Volatile.Write(ref _running, 0);
         }
 
-        async Task<bool> TryDeliverAsync(MqInstanceOptions instance, PendingDelivery delivery, Queue<SuppressedDelivery>? batch)
+        async Task<bool> TryDeliverAsync(MqInstanceOptions instance, PendingDelivery delivery, Queue<DeferredStateUpdate>? batch)
         {
             try
             {
@@ -157,16 +175,17 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
             }
         }
 
-        async Task<bool> FlushSuppressionsAsync()
+        async Task<bool> FlushStateUpdatesAsync()
         {
-            if (suppressions.Count == 0)
+            if (updates.Count == 0)
             {
                 return true;
             }
 
             try
             {
-                await CommitSuppressionsAsync(suppressions, token);
+                await CommitStateUpdatesAsync(updates, token);
+                updates.Clear();
                 return true;
             }
             catch (Exception exception) when (!token.IsCancellationRequested)
@@ -178,10 +197,18 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
                 }
             }
 
-            // A failed transaction leaves every suppression available for single-channel processing.
-            while (suppressions.TryDequeue(out var item))
+            // Retry rolled-back suppressions normally and retry outcomes as metadata writes only.
+            while (updates.TryDequeue(out var item))
             {
-                if (!item.Delivery.Handled && !await TryDeliverAsync(item.Instance, item.Delivery, null))
+                if (item.Committed)
+                {
+                    continue;
+                }
+
+                var canContinue = item.Outcome is null
+                    ? await TryDeliverAsync(item.Instance, item.Delivery, null)
+                    : await TryWriteOutcomeAsync(item);
+                if (!canContinue)
                 {
                     return false;
                 }
@@ -189,36 +216,72 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
 
             return true;
         }
+
+        async Task<bool> TryWriteOutcomeAsync(DeferredStateUpdate item)
+        {
+            try
+            {
+                await CommitStateUpdatesAsync([item], token);
+                return true;
+            }
+            catch (Exception exception)
+            {
+                if (!item.Committed)
+                {
+                    PublishUnknown(item.Delivery, item.State, item.PreviousSuppressedCount);
+                }
+
+                if (exception is OperationCanceledException && token.IsCancellationRequested)
+                {
+                    throw;
+                }
+
+                firstFailure ??= exception;
+                return !IsDatabaseBusy(exception);
+            }
+        }
     }
 
     private static bool IsDatabaseBusy(Exception exception)
         => (exception is DbUpdateException ? exception.InnerException : exception) is SqliteException
             { SqliteErrorCode: 5 or 6 }; // SQLITE_BUSY / SQLITE_LOCKED
 
-    private async Task CommitSuppressionsAsync(Queue<SuppressedDelivery> batch, CancellationToken token)
+    private async Task CommitStateUpdatesAsync(IEnumerable<DeferredStateUpdate> batch, CancellationToken token)
     {
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
         foreach (var item in batch)
         {
-            db.MqNotificationStates.Attach(item.State);
-            item.State.SuppressedCount += item.Delivery.Failure.Count;
-            item.State.LastFailureId = item.Delivery.Failure.Code;
+            var entry = db.MqNotificationStates.Attach(item.State);
+            if (item.Outcome is null)
+            {
+                item.State.SuppressedCount += item.Delivery.Failure.Count;
+                item.State.LastFailureId = item.Delivery.Failure.Code;
+            }
+            else
+            {
+                SetOutcome(item.Delivery, item.State, item.Outcome);
+                // The same entity may already hold these values after a rolled-back batch.
+                entry.Property(state => state.DeliveryStatus).IsModified = true;
+                entry.Property(state => state.SuppressedCount).IsModified = true;
+            }
         }
 
-        // EF Core wraps the updates in a transaction when the batch has multiple statements.
         await db.SaveChangesAsync(token);
         foreach (var item in batch)
         {
+            item.Committed = true;
             item.Delivery.Handled = true;
-            PublishSuppressed(item.Delivery, item.State);
         }
 
-        batch.Clear();
+        foreach (var item in batch)
+        {
+            PublishState(item.Delivery, item.State);
+        }
     }
 
     private async Task DeliverAsync(MqInstanceOptions instance, PendingDelivery delivery,
-        Queue<SuppressedDelivery>? suppressions, StateCapacity capacity, CancellationToken token)
+        Queue<DeferredStateUpdate>? updates, StateCapacity capacity, CancellationToken token)
     {
         var (failure, channel, channelId) = delivery;
         await using var scope = scopes.CreateAsyncScope();
@@ -252,9 +315,9 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
             return;
         }
         var now = DateTimeOffset.UtcNow;
-        if (suppressions != null && now < state.SuppressedUntil)
+        if (updates != null && now < state.SuppressedUntil)
         {
-            suppressions.Enqueue(new(instance, delivery, state));
+            updates.Enqueue(new(instance, delivery, state));
             return;
         }
 
@@ -264,12 +327,13 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         await SaveReservationAsync(db, delivery, capacity, creating, token);
         if (!send)
         {
-            PublishSuppressed(delivery, state);
+            PublishState(delivery, state);
             return;
         }
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(12));
+        string outcome;
         try
         {
             var sender = scope.ServiceProvider.GetRequiredService<INotificationSender>();
@@ -279,30 +343,34 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
                 Body = $"实例：{instance.Name}\n队列/主题：{(failure.Topic.Length == 0 ? "实例连接" : failure.Topic)}\n阶段：{failure.Stage}\n原因：{failure.Reason}\n时间：{failure.At:O}\n本批失败：{failure.Count}；上个窗口抑制：{suppressed}\n失败消息保持未确认并按配置退避重试；完整解析和落库前不会推进消费位置。",
                 Level = "error", Time = failure.At, Link = "/log-consumption",
             }, deadline.Token);
-            state.DeliveryStatus = result.Success ? "sent" : "failed";
+            outcome = result.Success ? "sent" : "failed";
         }
         catch (Exception) when (token.IsCancellationRequested)
         {
-            PublishUnknown();
+            PublishUnknown(delivery, state, suppressed);
             throw;
         }
-        catch (OperationCanceledException) { state.DeliveryStatus = "timeout"; }
-        catch (Exception) when (!token.IsCancellationRequested) { state.DeliveryStatus = "failed"; }
-        state.SuppressedCount = Math.Max(0, failure.Count - 1);
+        catch (OperationCanceledException) { outcome = "timeout"; }
+        catch (Exception) when (!token.IsCancellationRequested) { outcome = "failed"; }
+
+        if (updates != null)
+        {
+            updates.Enqueue(new(instance, delivery, state, outcome));
+            return;
+        }
+
+        SetOutcome(delivery, state, outcome);
         try
         {
             await db.SaveChangesAsync(token);
         }
         catch
         {
-            PublishUnknown();
+            PublishUnknown(delivery, state, suppressed);
             throw;
         }
 
-        MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, state.SuppressedUntil, state.SuppressedCount, state.DeliveryStatus);
-
-        void PublishUnknown() => MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel,
-            state.SuppressedUntil, suppressed, "unknown");
+        PublishState(delivery, state);
     }
 
     private static async Task SaveReservationAsync(DatabaseContext db, PendingDelivery delivery, StateCapacity capacity,
@@ -326,7 +394,17 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         delivery.Handled = true;
     }
 
-    private static void PublishSuppressed(PendingDelivery delivery, MqNotificationStateEntity state)
+    private static void SetOutcome(PendingDelivery delivery, MqNotificationStateEntity state, string outcome)
+    {
+        state.DeliveryStatus = outcome;
+        state.SuppressedCount = Math.Max(0, delivery.Failure.Count - 1);
+    }
+
+    private static void PublishUnknown(PendingDelivery delivery, MqNotificationStateEntity state, long suppressed)
+        => MqNotificationRuntime.Publish(delivery.Failure.InstanceId, delivery.Failure.Topic, delivery.Channel,
+            state.SuppressedUntil, suppressed, "unknown");
+
+    private static void PublishState(PendingDelivery delivery, MqNotificationStateEntity state)
     {
         var status = state.DeliveryStatus == "sending" ? "unknown" : state.DeliveryStatus;
         MqNotificationRuntime.Publish(delivery.Failure.InstanceId, delivery.Failure.Topic, delivery.Channel,
@@ -356,5 +434,11 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         public void Invalidate() => _remaining = null;
     }
 
-    private sealed record SuppressedDelivery(MqInstanceOptions Instance, PendingDelivery Delivery, MqNotificationStateEntity State);
+    private sealed record DeferredStateUpdate(MqInstanceOptions Instance, PendingDelivery Delivery,
+        MqNotificationStateEntity State, string? Outcome = null)
+    {
+        public long PreviousSuppressedCount { get; } = State.SuppressedCount;
+
+        public bool Committed { get; set; }
+    }
 }
