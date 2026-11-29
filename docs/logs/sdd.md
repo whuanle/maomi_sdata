@@ -9,7 +9,7 @@
 ## 组件
 
 - `QueryLogsCommand`（分页 + 过滤）→ `QueryLogsCommandHandler` → `ILogStore.QueryAsync`。
-- `QueryLogServicesCommand` → 最近 3 个天表的 DISTINCT service。
+- `QueryLogServicesCommand` 查询最近 72 小时至当前时间后 1 小时的本地可查分区。活动天视图从伴生数据表读取服务名，冻结快照遵循查询目录的可见性。各来源按服务名去重并排序。
 
 ## 决策
 
