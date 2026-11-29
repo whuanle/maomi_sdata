@@ -63,7 +63,6 @@ public sealed class ColdCacheService : BackgroundService
             return null;
         }
 
-        var cachePath = CachePath(objectKey);
         lock (_lock)
         {
             if (_entries.TryGetValue(objectKey, out var entry))
@@ -77,22 +76,20 @@ public sealed class ColdCacheService : BackgroundService
                 _entries.Remove(objectKey);
                 _totalBytes -= entry.Size;
             }
-        }
 
-        // 进程重启后内存 LRU 为空：缓存文件仍在磁盘上，重建条目（幂等）
-        if (File.Exists(cachePath) && new FileInfo(cachePath).Length > 0)
-        {
-            var size = new FileInfo(cachePath).Length;
-            lock (_lock)
+            // 进程重启后按磁盘文件重建 LRU；检查与登记在同一锁内，避免重复计量。
+            var cachePath = CachePath(objectKey);
+            var file = new FileInfo(cachePath);
+            if (!file.Exists || file.Length <= 0)
             {
-                _entries[objectKey] = new CacheEntry(cachePath, size, DateTime.UtcNow);
-                _totalBytes += size;
+                return null;
             }
 
+            var size = file.Length;
+            _entries.Add(objectKey, new CacheEntry(cachePath, size, DateTime.UtcNow));
+            _totalBytes += size;
             return cachePath;
         }
-
-        return null;
     }
 
     /// <summary>
@@ -122,18 +119,8 @@ public sealed class ColdCacheService : BackgroundService
             {
                 _totalBytes -= entry.Size;
             }
-        }
 
-        try
-        {
-            if (File.Exists(cachePath))
-            {
-                File.Delete(cachePath);
-            }
-        }
-        catch (IOException exception)
-        {
-            _logger.LogWarning(exception, "删除冷缓存文件失败（留待 LRU 巡检回收）：{CachePath}", cachePath);
+            TryDeleteFile(cachePath);
         }
     }
 
@@ -189,10 +176,15 @@ public sealed class ColdCacheService : BackgroundService
         {
             await _objectStore.DownloadAsync(objectKey, tempPath, cancellationToken);
             Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
-            File.Move(tempPath, cachePath, overwrite: true);
-            var size = new FileInfo(cachePath).Length;
+            var size = new FileInfo(tempPath).Length;
             lock (_lock)
             {
+                File.Move(tempPath, cachePath, overwrite: true);
+                if (_entries.TryGetValue(objectKey, out var existing))
+                {
+                    _totalBytes -= existing.Size;
+                }
+
                 _entries[objectKey] = new CacheEntry(cachePath, size, DateTime.UtcNow);
                 _totalBytes += size;
             }
