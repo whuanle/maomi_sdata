@@ -1,4 +1,5 @@
 using global::Xunit;
+using DuckDB.NET.Data;
 using Microsoft.Extensions.Logging.Abstractions;
 using SData.Infra;
 using SData.Infra.Configuration;
@@ -458,6 +459,110 @@ public class PromqlExecutorTests : IDisposable
         var result = await _executor.ExecuteAsync("rate(rate_batch[3500ms])", from, to, step);
 
         Assert.Equal(ExpectedRates(samples, from, to, step, TimeSpan.FromMilliseconds(3500)), Assert.Single(result.Result).Values);
+        Assert.Equal(2, QueryCount() - before);
+    }
+
+    [Theory]
+    [InlineData("sum", 14d, 24d, 42d, 6d)]
+    [InlineData("avg", 7d, 12d, 21d, 6d)]
+    [InlineData("min", 4d, 8d, 20d, 6d)]
+    [InlineData("max", 10d, 16d, 22d, 6d)]
+    [InlineData("count", 2d, 2d, 2d, 1d)]
+    public async Task AggregateRange_GroupsLatestSamplesAcrossColdData(
+        string operation, double first, double cold, double last, double other)
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var from = midnight.AddSeconds(-2);
+        var to = from.AddMilliseconds(4500);
+        const string hostA = """{"bucket":"alpha","value":"api","host":"a"}""";
+        const string hostB = """{"bucket":"alpha","value":"api","host":"b"}""";
+        Insert("aggregate_fixture", from, 1, hostA);
+        Insert("aggregate_fixture", from.AddMilliseconds(800), 4, hostA);
+        Insert("aggregate_fixture", from.AddMilliseconds(500), 10, hostB);
+        Insert("aggregate_fixture", from.AddMilliseconds(1250), 6, """{"bucket":"beta","value":"worker"}""");
+        Insert("aggregate_fixture", midnight.AddMilliseconds(500), 16, hostB);
+        Insert("aggregate_fixture", from.AddMilliseconds(4100), 20, hostA);
+        Insert("aggregate_fixture", to.AddMicroseconds(-1), 22, hostB);
+        Insert("aggregate_fixture", to, 999, hostB);
+
+        var parquet = Path.Combine(_tempDirectory, "aggregate.parquet");
+        var escapedPath = parquet.Replace("'", "''", StringComparison.Ordinal);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            COPY (SELECT 'aggregate_fixture' AS name, CAST($ts AS TIMESTAMP) AS ts,
+                         8::DOUBLE AS value, $labels::VARCHAR AS labels)
+            TO '{{escapedPath}}' (FORMAT PARQUET)
+            """, [new DuckDBParameter("ts", midnight.UtcDateTime), new DuckDBParameter("labels", hostA)]);
+        var executor = new PromqlExecutor(_connectionManager, new LocalOnlyResolver(_connectionManager, parquet),
+            SystemSettingsProvider.FileOnly(new SystemOptions()));
+        var before = QueryCount();
+
+        var result = await executor.ExecuteAsync($"{operation} by (bucket, value)(aggregate_fixture)", from, to, TimeSpan.FromSeconds(1));
+
+        Assert.Equal(2, result.Result.Count);
+        var alpha = Assert.Single(result.Result, series => series.Metric["bucket"] == "alpha");
+        var beta = Assert.Single(result.Result, series => series.Metric["bucket"] == "beta");
+        Assert.Equal("api", alpha.Metric["value"]);
+        Assert.Equal("worker", beta.Metric["value"]);
+        Assert.Equal([(from.AddMilliseconds(999), first), (midnight.AddMilliseconds(999), cold), (to.AddMilliseconds(-1), last)], alpha.Values);
+        Assert.Equal((midnight.AddMilliseconds(-1), other), Assert.Single(beta.Values));
+        Assert.Equal(1, QueryCount() - before);
+    }
+
+    [Theory]
+    [InlineData("sum", 7d)]
+    [InlineData("avg", 3.5d)]
+    [InlineData("min", 2d)]
+    [InlineData("max", 5d)]
+    [InlineData("count", 2d)]
+    public async Task AggregateWithoutGrouping_CombinesSeriesAndKeepsEmptyWindows(string operation, double expected)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("global_fixture", from, 100, """{"host":"a"}""");
+        Insert("global_fixture", from.AddMilliseconds(500), 2, """{"host":"a"}""");
+        Insert("global_fixture", from.AddMilliseconds(800), 5, """{"host":"b"}""");
+        Insert("global_fixture", from.AddSeconds(2), 9, """{"host":"a"}""");
+
+        var vector = await _executor.ExecuteAsync($"{operation}(global_fixture)", from, from.AddSeconds(1), null);
+        var empty = await _executor.ExecuteAsync($"{operation}(global_fixture)", from.AddSeconds(1), from.AddSeconds(2), null);
+        var matrix = await _executor.ExecuteAsync($"{operation}(global_fixture)", from, from.AddSeconds(3), TimeSpan.FromSeconds(1));
+
+        var point = Assert.Single(vector.Result);
+        Assert.Empty(point.Metric);
+        Assert.Equal((from.AddMilliseconds(999), expected), point.Value);
+        var series = Assert.Single(matrix.Result);
+        Assert.Empty(series.Metric);
+        Assert.Equal([(from.AddMilliseconds(999), expected), (from.AddMilliseconds(2999), operation == "count" ? 1d : 9d)], series.Values);
+        Assert.Empty(empty.Result);
+    }
+
+    [Theory]
+    [InlineData("sum by (service)(rate(aggregate_rate[3s]))", 7d, 10d)]
+    [InlineData("topk(1,rate(aggregate_rate[3s]))", 4d, 6d)]
+    public async Task AggregateRange_ReusesRateWindowsAcrossBatches(string expression, double overlap, double fullRate)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var table = TimeTables.Name(TimeTables.MetricsPrefix, from);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            INSERT INTO {{table}} (name, ts, value, labels, kind)
+            SELECT 'aggregate_rate', CAST($ts AS TIMESTAMP) + slot * INTERVAL '1 second', slot * scale, labels, 'counter'
+            FROM range(131) AS samples(slot), (VALUES
+                (0, 6, '{"service":"api","host":"a"}'),
+                (1, 9, '{"service":"api","host":"b"}')
+            ) AS series(first_slot, scale, labels)
+            WHERE slot >= first_slot
+            """, [new DuckDBParameter("ts", from.UtcDateTime)]);
+        var before = QueryCount();
+        var end = from.AddMilliseconds(130500);
+        var result = await _executor.ExecuteAsync(expression, from, end, TimeSpan.FromSeconds(1));
+
+        var points = result.Result.SelectMany(series => series.Values).OrderBy(sample => sample.Time).ToArray();
+        Assert.Equal(131, points.Length);
+        Assert.Equal((from.AddMilliseconds(999), 0d), points[0]);
+        Assert.Equal((from.AddMilliseconds(1999), 2d), points[1]);
+        Assert.Equal((from.AddMilliseconds(2999), overlap), points[2]);
+        Assert.Equal((from.AddMilliseconds(3999), fullRate), points[3]);
+        Assert.Equal((from.AddMilliseconds(128999), fullRate), points[128]);
+        Assert.Equal((end.AddMilliseconds(-1), fullRate), points[^1]);
         Assert.Equal(2, QueryCount() - before);
     }
 
