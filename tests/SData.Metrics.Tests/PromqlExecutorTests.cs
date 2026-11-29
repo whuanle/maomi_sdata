@@ -30,11 +30,10 @@ public class PromqlExecutorTests : IDisposable
 
         var options = new SystemOptions();
         options.DuckDb.Path = "prom-test.duckdb";
-        options.DuckDb.Threads = 2;
         options.S3 = new S3Options();
 
         _connectionManager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-        _connectionManager.InitializeAsync().GetAwaiter().GetResult();
+        _connectionManager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
         var today = DateTimeOffset.UtcNow;
         _connectionManager.EnsureDayTablesAsync(TimeTables.MetricsPrefix, [today, today.AddDays(1)]).GetAwaiter().GetResult();
 
