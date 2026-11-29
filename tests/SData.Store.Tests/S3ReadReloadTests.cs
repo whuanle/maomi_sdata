@@ -31,6 +31,25 @@ public sealed class S3ReadReloadTests
     private const string ObjectKey = "s3://fixture-bucket/logs/sample.parquet";
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MissingLocalArchiveUsesItsS3Replica(bool hasEndpointKey)
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.VerifyMissingLocalArchiveAsync(hasEndpointKey);
+    }
+
+    [Theory]
+    [InlineData(false, "20200101", 1)]
+    [InlineData(true, "20200102", 1)]
+    [InlineData(true, "20200101", 2)]
+    public async Task MissingLocalArchiveRejectsUnmatchedS3Replica(bool currentEndpoint, string replicaDay, long replicaRows)
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.VerifyUnmatchedS3ReplicaAsync(currentEndpoint, replicaDay, replicaRows);
+    }
+
+    [Theory]
     [InlineData(200, true)]
     [InlineData(200, false)]
     [InlineData(403, false)]
@@ -334,13 +353,13 @@ public sealed class S3ReadReloadTests
             }, Token);
         }
 
-        public async Task AddExpiredArchiveAsync(string objectKey, string? endpoint = null)
+        public async Task AddExpiredArchiveAsync(string objectKey, string? endpoint = null, string day = "20200101", long rowCount = 1)
         {
             using var scope = _services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
             db.ColdArchives.Add(new ColdArchiveEntity
             {
-                Domain = "logs", Day = "20200101", ObjectKey = objectKey, RowCount = 1, ArchivedTime = DateTimeOffset.UtcNow,
+                Domain = "logs", Day = day, ObjectKey = objectKey, RowCount = rowCount, ArchivedTime = DateTimeOffset.UtcNow,
                 S3EndpointKey = S3SecretBuilder.GetEndpointKey(endpoint),
             });
             await db.SaveChangesAsync(Token);
@@ -351,6 +370,76 @@ public sealed class S3ReadReloadTests
             using var scope = _services.CreateScope();
             return await scope.ServiceProvider.GetRequiredService<DatabaseContext>().ColdArchives
                 .OrderBy(x => x.ObjectKey).Select(x => x.ObjectKey).ToArrayAsync(Token);
+        }
+
+        public async Task VerifyMissingLocalArchiveAsync(bool hasEndpointKey)
+        {
+            // 两个副本都属于同一个归档批次。
+            var suffix = $"logs/{Guid.NewGuid():N}/20200101.parquet";
+            var localKey = "data/cold/" + suffix;
+            var localPath = Path.Combine(Root.FullName, localKey);
+            var s3Key = "s3://fixture-bucket/archive/" + suffix;
+            await AddExpiredArchiveAsync(localKey);
+            await AddExpiredArchiveAsync(s3Key, hasEndpointKey ? Previous.Endpoint : null);
+
+            var originalRoot = AppConst.ContentRoot;
+            AppConst.ContentRoot = Root.FullName;
+            try
+            {
+                await using var manager = CreateSettingsManager();
+                await manager.InitializeAsync(Token);
+                using var cache = CreateCache();
+                var resolver = CreateResolver(manager, cache);
+                var localBytes = await CreateMarkerAsync(manager, "local");
+                Previous.AddParquet(s3Key, await CreateMarkerAsync(manager, "replica"));
+                Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+                await File.WriteAllBytesAsync(localPath, localBytes, Token);
+
+                var day = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+                using var lease = await manager.ReadSourcesAsync(Token);
+                var original = await resolver.ResolveAsync(DataDomain.Logs, day, day.AddDays(1), cancellationToken: Token);
+                Assert.Equal(localPath, Assert.Single(original.ColdFiles));
+                Assert.Equal("local", await ReadMarkerAsync(manager, localPath));
+                Assert.Equal(0, Previous.ParquetRequests);
+
+                File.Delete(localPath);
+                var fallback = await resolver.ResolveAsync(DataDomain.Logs, day, day.AddDays(1), cancellationToken: Token);
+                var replica = Assert.Single(fallback.ColdFiles);
+                Assert.Equal(s3Key, replica);
+                Assert.Empty(fallback.ColdParquetGlobs);
+                Assert.Equal("replica", await ReadMarkerAsync(manager, replica));
+                Assert.True(Previous.ParquetRequests > 0);
+
+                var requests = Previous.ParquetRequests;
+                await File.WriteAllBytesAsync(localPath, localBytes, Token);
+                var restored = await resolver.ResolveAsync(DataDomain.Logs, day, day.AddDays(1), cancellationToken: Token);
+                Assert.Equal(localPath, Assert.Single(restored.ColdFiles));
+                Assert.Equal("local", await ReadMarkerAsync(manager, localPath));
+                Assert.Equal(requests, Previous.ParquetRequests);
+            }
+            finally
+            {
+                AppConst.ContentRoot = originalRoot;
+            }
+        }
+
+        public async Task VerifyUnmatchedS3ReplicaAsync(bool currentEndpoint, string replicaDay, long replicaRows)
+        {
+            var suffix = $"logs/{Guid.NewGuid():N}/20200101.parquet";
+            var localKey = "data/cold/" + suffix;
+            var s3Key = "s3://fixture-bucket/archive/" + suffix;
+            await AddExpiredArchiveAsync(localKey);
+            await AddExpiredArchiveAsync(s3Key, currentEndpoint ? Previous.Endpoint : Replacement.Endpoint, replicaDay, replicaRows);
+
+            await using var manager = CreateSettingsManager();
+            await manager.InitializeAsync(Token);
+            using var cache = CreateCache();
+            var resolver = CreateResolver(manager, cache);
+            var day = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            using var lease = await manager.ReadSourcesAsync(Token);
+            var result = await resolver.ResolveAsync(DataDomain.Logs, day, day.AddDays(2), cancellationToken: Token);
+            Assert.Equal(Path.Combine(AppConst.GetPath(), localKey), Assert.Single(result.ColdFiles));
+            Assert.Empty(result.ColdParquetGlobs);
         }
 
         public async Task VerifyConcurrentGlobAsync(int statusCode, bool hasFiles)
@@ -776,6 +865,7 @@ public sealed class S3ReadReloadTests
         private int _deletes;
         private int _rotatedKey;
         private int _lists;
+        private int _parquetRequests;
 
         public EndpointServer(string payload, bool blockFirstGet)
         {
@@ -858,6 +948,7 @@ public sealed class S3ReadReloadTests
                 if ((HttpMethods.IsHead(context.Request.Method) || HttpMethods.IsGet(context.Request.Method)) &&
                     _objects.TryGetValue(key, out var archived))
                 {
+                    Interlocked.Increment(ref _parquetRequests);
                     await Results.File(archived, "application/octet-stream", enableRangeProcessing: true).ExecuteAsync(context);
                     return;
                 }
@@ -901,6 +992,7 @@ public sealed class S3ReadReloadTests
         public int HeadCount => Volatile.Read(ref _heads);
         public int DeleteCount => Volatile.Read(ref _deletes);
         public int ListCount => Volatile.Read(ref _lists);
+        public int ParquetRequests => Volatile.Read(ref _parquetRequests);
         public int ArchivedFiles => _objects.Count;
         public bool UsedRotatedKey => Volatile.Read(ref _rotatedKey) == 1;
         public bool HoldUpload { get; set; }
