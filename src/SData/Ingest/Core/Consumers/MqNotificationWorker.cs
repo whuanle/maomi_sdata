@@ -17,6 +17,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
 {
     private const int BatchSize = 100;
     private const int SuppressionBatchSize = 32;
+    private const int StateCapacityLimit = 4096;
     private readonly Queue<PendingDelivery> _pending = new();
     private int _running;
 
@@ -40,7 +41,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         {
             await using var scope = scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-            foreach (var state in await db.MqNotificationStates.AsNoTracking().Take(4096).ToListAsync(stoppingToken))
+            foreach (var state in await db.MqNotificationStates.AsNoTracking().Take(StateCapacityLimit).ToListAsync(stoppingToken))
                 MqNotificationRuntime.Publish(state.InstanceId, state.Topic, state.ChannelId.ToString(), state.SuppressedUntil, state.SuppressedCount, state.DeliveryStatus == "sending" ? "unknown" : state.DeliveryStatus);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
@@ -62,6 +63,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         }
 
         var suppressions = new Queue<SuppressedDelivery>();
+        var capacity = new StateCapacity();
         Exception? firstFailure = null;
         try
         {
@@ -135,7 +137,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         {
             try
             {
-                await DeliverAsync(instance, delivery, batch, token);
+                await DeliverAsync(instance, delivery, batch, capacity, token);
                 return true;
             }
             catch (Exception exception)
@@ -216,7 +218,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
     }
 
     private async Task DeliverAsync(MqInstanceOptions instance, PendingDelivery delivery,
-        Queue<SuppressedDelivery>? suppressions, CancellationToken token)
+        Queue<SuppressedDelivery>? suppressions, StateCapacity capacity, CancellationToken token)
     {
         var (failure, channel, channelId) = delivery;
         await using var scope = scopes.CreateAsyncScope();
@@ -231,9 +233,10 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
             })
             .SingleAsync(token);
         var state = target.State;
+        var creating = state is null;
         if (state == null)
         {
-            if (await db.MqNotificationStates.CountAsync(token) >= 4096)
+            if (!await capacity.CanCreateAsync(db, token))
             {
                 MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, null, 0, "capacity");
                 return;
@@ -244,8 +247,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         if (!target.ChannelEnabled)
         {
             state.DeliveryStatus = "disabled";
-            await db.SaveChangesAsync(token);
-            delivery.Handled = true;
+            await SaveReservationAsync(db, delivery, capacity, creating, token);
             MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, state.SuppressedUntil, state.SuppressedCount, "disabled");
             return;
         }
@@ -259,8 +261,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         var suppressed = state.SuppressedCount;
         var send = Reserve(state, now, Math.Clamp(instance.AlertCooldownMinutes, 1, 1440), failure.Count);
         state.LastFailureId = failure.Code;
-        await db.SaveChangesAsync(token);
-        delivery.Handled = true;
+        await SaveReservationAsync(db, delivery, capacity, creating, token);
         if (!send)
         {
             PublishSuppressed(delivery, state);
@@ -304,6 +305,27 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
             state.SuppressedUntil, suppressed, "unknown");
     }
 
+    private static async Task SaveReservationAsync(DatabaseContext db, PendingDelivery delivery, StateCapacity capacity,
+        bool creating, CancellationToken token)
+    {
+        try
+        {
+            await db.SaveChangesAsync(token);
+        }
+        catch when (creating)
+        {
+            capacity.Invalidate();
+            throw;
+        }
+
+        if (creating)
+        {
+            capacity.RecordCreated();
+        }
+
+        delivery.Handled = true;
+    }
+
     private static void PublishSuppressed(PendingDelivery delivery, MqNotificationStateEntity state)
     {
         var status = state.DeliveryStatus == "sending" ? "unknown" : state.DeliveryStatus;
@@ -316,6 +338,22 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         public (long InstanceId, string Topic, long ChannelId) Key => (Failure.InstanceId, Failure.Topic, ChannelId);
 
         public bool Handled { get; set; }
+    }
+
+    // The hosted worker is the only state creator. Each serial run starts with a fresh count.
+    private sealed class StateCapacity
+    {
+        private int? _remaining;
+
+        public async ValueTask<bool> CanCreateAsync(DatabaseContext db, CancellationToken token)
+        {
+            _remaining ??= StateCapacityLimit - await db.MqNotificationStates.CountAsync(token);
+            return _remaining > 0;
+        }
+
+        public void RecordCreated() => _remaining--;
+
+        public void Invalidate() => _remaining = null;
     }
 
     private sealed record SuppressedDelivery(MqInstanceOptions Instance, PendingDelivery Delivery, MqNotificationStateEntity State);
