@@ -17,6 +17,7 @@ namespace SData.Metrics.Promql;
 public class PromqlExecutor : IPromqlExecutor
 {
     private const int RangeBucketsPerBatch = 128;
+    private const int RawSeriesCacheLimit = 4096;
 
     private readonly DuckDbConnectionManager _connectionManager;
     private readonly ITableResolver _tableResolver;
@@ -126,6 +127,8 @@ public class PromqlExecutor : IPromqlExecutor
     private async Task ReadBatchRangeAsync(PromqlNode node, DateTimeOffset from, DateTimeOffset to, TimeSpan step, ResolvedTables tables, PromqlResult result, CancellationToken cancellationToken)
     {
         var seriesByMetric = new Dictionary<Dictionary<string, string>, PromqlSeries>(MetricLabelSetComparer.Instance);
+        // SQL 返回的原标签在每个桶重复。缓存本次请求已注册的序列。
+        var seriesByRawLabels = new Dictionary<(string? Name, string? Labels), PromqlSeries>();
         // 限制一次 DuckDB 聚合覆盖的桶数，长区间仍按原步长取完所有点。
         var batchTicks = Math.Min(step.Ticks, long.MaxValue / RangeBucketsPerBatch) * RangeBucketsPerBatch;
         for (var batchFrom = from; batchFrom < to;)
@@ -152,8 +155,27 @@ public class PromqlExecutor : IPromqlExecutor
                         lastBucket = bucket;
                     }
 
-                    var (metric, value) = ReadSample(reader, plan.ProjectsLabels, firstLabelColumn: 1);
-                    AppendRangePoint(result, seriesByMetric, metric, stamp, value);
+                    if (plan.ProjectsLabels)
+                    {
+                        var (metric, value) = ReadSample(reader, plan, firstLabelColumn: 1);
+                        AppendRangePoint(result, seriesByMetric, metric, stamp, value);
+                        continue;
+                    }
+
+                    var rawKey = ReadRawSeriesKey(reader, plan.HasMetricName, firstLabelColumn: 1);
+                    var sample = Convert.ToDouble(reader.GetValue(reader.FieldCount - 1));
+                    if (seriesByRawLabels.TryGetValue(rawKey, out var series))
+                    {
+                        series.Values.Add((stamp, sample));
+                    }
+                    else
+                    {
+                        series = AppendRangePoint(result, seriesByMetric, DecodeRawMetric(rawKey), stamp, sample);
+                        if (seriesByRawLabels.Count < RawSeriesCacheLimit)
+                        {
+                            seriesByRawLabels.Add(rawKey, series);
+                        }
+                    }
                 }
 
                 return 0;
@@ -162,7 +184,7 @@ public class PromqlExecutor : IPromqlExecutor
         }
     }
 
-    private static void AppendRangePoint(PromqlResult result, Dictionary<Dictionary<string, string>, PromqlSeries> seriesByMetric, Dictionary<string, string> metric, DateTimeOffset stamp, double value)
+    private static PromqlSeries AppendRangePoint(PromqlResult result, Dictionary<Dictionary<string, string>, PromqlSeries> seriesByMetric, Dictionary<string, string> metric, DateTimeOffset stamp, double value)
     {
         if (!seriesByMetric.TryGetValue(metric, out var existing))
         {
@@ -172,6 +194,7 @@ public class PromqlExecutor : IPromqlExecutor
         }
 
         existing.Values.Add((stamp, value));
+        return existing;
     }
 
     private static PromqlSqlPlan? BuildPlan(PromqlNode node, DateTimeOffset from, DateTimeOffset to, ResolvedTables tables)
@@ -200,7 +223,7 @@ public class PromqlExecutor : IPromqlExecutor
         {
             while (await reader.ReadAsync(cancellationToken))
             {
-                series.Add(ReadSample(reader, plan.ProjectsLabels));
+                series.Add(ReadSample(reader, plan));
             }
 
             return 0;
@@ -208,35 +231,48 @@ public class PromqlExecutor : IPromqlExecutor
         return series;
     }
 
-    private static (Dictionary<string, string> Metric, double Value) ReadSample(DbDataReader reader, bool projectsLabels, int firstLabelColumn = 0)
+    private static (Dictionary<string, string> Metric, double Value) ReadSample(DbDataReader reader, PromqlSqlPlan plan, int firstLabelColumn = 0)
     {
-        var metric = new Dictionary<string, string>();
         var valueColumn = reader.FieldCount - 1;
-        // 只有源列 name 和 labels 需要转换，分组列使用查询指定的标签名。
+        if (!plan.ProjectsLabels)
+        {
+            return (DecodeRawMetric(ReadRawSeriesKey(reader, plan.HasMetricName, firstLabelColumn)),
+                Convert.ToDouble(reader.GetValue(valueColumn)));
+        }
+
+        // 分组列使用查询指定的标签名。
+        var metric = new Dictionary<string, string>();
         for (var column = firstLabelColumn; column < valueColumn; column++)
         {
-            if (reader.IsDBNull(column))
+            if (reader.GetValue(column) is string labelValue)
             {
-                continue;
-            }
-
-            if (reader.GetValue(column) is not string labelValue)
-            {
-                continue;
-            }
-
-            var key = reader.GetName(column);
-            if (!projectsLabels && key == "labels")
-            {
-                MergeLabels(metric, labelValue);
-            }
-            else
-            {
-                metric[!projectsLabels && key == "name" ? "__name__" : key] = labelValue;
+                metric[reader.GetName(column)] = labelValue;
             }
         }
 
         return (metric, Convert.ToDouble(reader.GetValue(valueColumn)));
+    }
+
+    private static (string? Name, string? Labels) ReadRawSeriesKey(DbDataReader reader, bool hasMetricName, int firstLabelColumn)
+    {
+        return (hasMetricName ? reader.GetValue(firstLabelColumn) as string : null,
+            reader.GetValue(reader.FieldCount - 2) as string);
+    }
+
+    private static Dictionary<string, string> DecodeRawMetric((string? Name, string? Labels) raw)
+    {
+        var metric = new Dictionary<string, string>();
+        if (raw.Name != null)
+        {
+            metric["__name__"] = raw.Name;
+        }
+
+        if (raw.Labels != null)
+        {
+            MergeLabels(metric, raw.Labels);
+        }
+
+        return metric;
     }
 
     private static void MergeLabels(Dictionary<string, string> metric, string labelsJson)

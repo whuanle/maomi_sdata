@@ -988,6 +988,34 @@ public class PromqlExecutorTests : IDisposable
         Assert.All(instant.Result, series => Assert.Equal("a", series.Metric["host"]));
     }
 
+    [Theory]
+    [InlineData("cache_fixture")]
+    [InlineData("topk(3, cache_fixture)")]
+    public async Task RangeSeries_ReusesIdentityAcrossRawAliasesAndBatches(string expression)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddMilliseconds(130500);
+        Insert("cache_fixture", from, 1, "invalid-a");
+        Insert("cache_fixture", from.AddSeconds(1), 2, "[]");
+        Insert("cache_fixture", from.AddSeconds(128), 3, "invalid-a");
+        Insert("cache_fixture", from.AddSeconds(129), 4, """{"host":"a"}""");
+        Insert("cache_fixture", from.AddSeconds(130), 5, """{"host":"A"}""");
+        var before = QueryCount();
+        var result = await _executor.ExecuteAsync(expression, from, to, TimeSpan.FromSeconds(1));
+
+        Assert.Equal(3, result.Result.Count);
+        Assert.Equal(2, QueryCount() - before);
+        var historical = result.Result[0];
+        Assert.Equal(new KeyValuePair<string, string>("__name__", "cache_fixture"), Assert.Single(historical.Metric));
+        Assert.Equal([(from.AddMilliseconds(999), 1d), (from.AddMilliseconds(1999), 2d), (from.AddMilliseconds(128999), 3d)], historical.Values);
+        Assert.Equal(["a", "A"], result.Result.Skip(1).Select(series => series.Metric["host"]));
+        Assert.Equal((to.AddMilliseconds(-1), 5d), Assert.Single(result.Result[^1].Values));
+
+        var again = await _executor.ExecuteAsync(expression, from, to, TimeSpan.FromSeconds(1));
+        Assert.NotSame(historical.Metric, again.Result[0].Metric);
+        Assert.Equal(historical.Values, again.Result[0].Values);
+    }
+
     private static List<(DateTimeOffset Time, double Value)> ExpectedRates(
         (DateTimeOffset Time, double Value)[] samples, DateTimeOffset from, DateTimeOffset to, TimeSpan step, TimeSpan window)
     {

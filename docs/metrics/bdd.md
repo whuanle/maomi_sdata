@@ -135,6 +135,13 @@ Feature: 指标查询
     Then 每个有样本的窗口使用整个逻辑序列的极值计算一个速率
     And 部分末桶使用实际结束时间
 
+  @METRICS-PROM20 @auto:xunit
+  Scenario: PromQL 范围回复跨批次复用同一序列
+    Given 相同标签的序列出现在多个查询批次，历史文本也可能解析为同一组标签
+    When 返回范围查询或范围排名
+    Then 所有点按时间归入同一序列，标签大小写仍可区分
+    And 每次查询构建独立结果
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列
