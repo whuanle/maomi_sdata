@@ -1,7 +1,18 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using global::Xunit;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SData.Infra;
+using SData.Infra.Api.Conventions;
 using SData.Infra.Configuration;
+using SData.Metrics.Api.Controllers;
 using SData.Metrics.Promql;
 using SData.Settings.Services;
 using SData.Store;
@@ -30,11 +41,10 @@ public class PromqlExecutorTests : IDisposable
 
         var options = new SystemOptions();
         options.DuckDb.Path = "prom-test.duckdb";
-        options.DuckDb.Threads = 2;
         options.S3 = new S3Options();
 
         _connectionManager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-        _connectionManager.InitializeAsync().GetAwaiter().GetResult();
+        _connectionManager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
         var today = DateTimeOffset.UtcNow;
         _connectionManager.EnsureDayTablesAsync(TimeTables.MetricsPrefix, [today, today.AddDays(1)]).GetAwaiter().GetResult();
 
@@ -117,6 +127,69 @@ public class PromqlExecutorTests : IDisposable
     {
         await Assert.ThrowsAsync<PromqlParseException>(
             () => _executor.ExecuteAsync("sum(", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, null));
+    }
+
+    [Theory]
+    [InlineData("250ms")]
+    [InlineData("0.25")]
+    public async Task QueryRange_HttpKeepsSubsecondPointsDistinct(string step)
+    {
+        var start = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("wire_metric", start.AddMilliseconds(20), 1.25, """{"Host":"a"}""");
+        Insert("wire_metric", start.AddMilliseconds(280), -2.5, """{"Host":"a"}""");
+        Insert("wire_metric", start.AddMilliseconds(520), 3.75, """{"Host":"a"}""");
+        var from = start.ToUnixTimeSeconds();
+        var url = FormattableString.Invariant($"/api/v1/query_range?query=wire_metric&start={from}&end={from + 0.7m}&step={step}");
+
+        var data = await QueryHttpAsync(url);
+
+        Assert.Equal("matrix", data.GetProperty("resultType").GetString());
+        var series = Assert.Single(data.GetProperty("result").EnumerateArray());
+        Assert.Equal("a", series.GetProperty("metric").GetProperty("Host").GetString());
+        var points = series.GetProperty("values").EnumerateArray().ToArray();
+        Assert.Equal([from + 0.249m, from + 0.499m, from + 0.699m], points.Select(point => point[0].GetDecimal()));
+        Assert.Equal(["1.25", "-2.5", "3.75"], points.Select(point => point[1].GetString()));
+    }
+
+    [Fact]
+    public async Task Query_HttpPreservesFractionalUnixSecondsAndStringValue()
+    {
+        var start = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("wire_instant", start.AddMilliseconds(100), 794.625, "{}");
+        var requested = Uri.EscapeDataString(start.AddTicks(4_567_891).ToString("O", CultureInfo.InvariantCulture));
+
+        var data = await QueryHttpAsync($"/api/v1/query?query=wire_instant&time={requested}");
+
+        Assert.Equal("vector", data.GetProperty("resultType").GetString());
+        var series = Assert.Single(data.GetProperty("result").EnumerateArray());
+        Assert.Equal("wire_instant", series.GetProperty("metric").GetProperty("__name__").GetString());
+        var point = series.GetProperty("value");
+        Assert.Equal(start.ToUnixTimeSeconds() + 0.4557891m, point[0].GetDecimal());
+        Assert.Equal("794.625", point[1].GetString());
+    }
+
+    private async Task<JsonElement> QueryHttpAsync(string url)
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.AddSingleton<IPromqlExecutor>(_executor);
+        builder.Services.AddControllers(options => options.Conventions.Add(new ApiRouteConvention("api")))
+            .AddApplicationPart(typeof(PromController).Assembly)
+            .AddJsonOptions(options => options.JsonSerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull);
+        await using var app = builder.Build();
+        app.MapControllers().AllowAnonymous();
+        await app.StartAsync();
+        using var client = new HttpClient
+        {
+            BaseAddress = new Uri(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()),
+        };
+        using var response = await client.GetAsync(new Uri(url, UriKind.Relative));
+        response.EnsureSuccessStatusCode();
+        await using var json = await response.Content.ReadAsStreamAsync();
+        using var document = await JsonDocument.ParseAsync(json);
+        Assert.Equal("success", document.RootElement.GetProperty("status").GetString());
+        return document.RootElement.GetProperty("data").Clone();
     }
 
     private void Insert(string name, DateTimeOffset ts, double value, string labels)

@@ -12,6 +12,7 @@
 | 现象 | 处置 |
 |---|---|
 | `/api/v1/query` 返回 bad_data | 表达式超出 PromQL 子集（二元运算/子查询不支持）；错误消息含位置定位 |
+| 毫秒步长的多个点显示在同一秒 | 核对 PromQL 响应中的第一个样本元素是否保留 Unix 秒小数，以及客户端是否按小数秒读取。第二个元素仍是样本值字符串 |
 | Grafana 探活失败 | 确认账户读权限；URL 填 SData 根（Grafana 自动追加 /api/v1）；防火墙放行 5300 |
 | 长区间查询慢 | >24h 建议走 DSL search（自动 rollup 分派）；PromQL 直查原始天表受 MaxQueryDays 兜底 |
 | 序列缺标签 | labels 为 JSON 字符串列，查询经 json_extract_string 提取；确认写入侧标签完整 |

@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using SData.Metrics;
@@ -106,12 +109,12 @@ public class PromController : ControllerBase
             ? [.. result.Result.Select(x => (object)new
             {
                 metric = x.Metric,
-                values = x.Values.Select(v => new object[] { v.Time.ToUnixTimeSeconds(), v.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) }).ToArray(),
+                values = x.Values.Select(v => new QuerySample(v.Time, v.Value)),
             })]
             : [.. result.Result.Select(x => (object)new
             {
                 metric = x.Metric,
-                value = x.Value == null ? null : new object[] { x.Value.Value.Time.ToUnixTimeSeconds(), x.Value.Value.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) },
+                value = x.Value is { } point ? new QuerySample(point.Time, point.Value) : (QuerySample?)null,
             })];
     }
 
@@ -169,5 +172,31 @@ public class PromController : ControllerBase
             _ => TimeSpan.Zero,
         };
         return span > TimeSpan.Zero;
+    }
+
+    [JsonConverter(typeof(QuerySampleJsonConverter))]
+    private readonly record struct QuerySample(DateTimeOffset Time, double Value);
+
+    private sealed class QuerySampleJsonConverter : JsonConverter<QuerySample>
+    {
+        public override QuerySample Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            => throw new NotSupportedException();
+
+        public override void Write(Utf8JsonWriter writer, QuerySample sample, JsonSerializerOptions options)
+        {
+            writer.WriteStartArray();
+            writer.WriteNumberValue((sample.Time.UtcTicks - DateTimeOffset.UnixEpoch.Ticks) / (decimal)TimeSpan.TicksPerSecond);
+            Span<byte> formatted = stackalloc byte[32];
+            if (sample.Value.TryFormat(formatted, out var written, provider: CultureInfo.InvariantCulture))
+            {
+                writer.WriteStringValue(formatted[..written]);
+            }
+            else
+            {
+                writer.WriteStringValue(sample.Value.ToString(CultureInfo.InvariantCulture));
+            }
+
+            writer.WriteEndArray();
+        }
     }
 }
