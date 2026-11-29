@@ -71,15 +71,15 @@ public class MetricStore : IMetricStore
             ? new ResolvedTables(_connectionManager.GetDayTables(TimeTables.MetricsPrefix, start, end), [])
             : await _tableResolver.ResolveAsync(DataDomain.Metrics, start, end, cancellationToken: cancellationToken);
         var tables = resolved.LocalTables;
-        var response = new SeriesResponse();
         if (tables.Count == 0 && resolved.ColdFiles.Count == 0 && resolved.ColdParquetGlobs.Count == 0)
         {
-            return response;
+            return new SeriesResponse();
         }
 
+        var name = query.Name;
         var parameters = new List<DuckDBParameter>
         {
-            new("name", query.Name),
+            new("name", name),
             new("start", LogStore.ToDb(start)),
             new("end", LogStore.ToDb(end)),
             new("stepMs", (long)stepSeconds * 1000),
@@ -95,38 +95,17 @@ public class MetricStore : IMetricStore
         }
 
         var union = QueryDslCompiler.BuildBranchUnion(resolved, "name, labels, ts, value");
-        var sql = $"""
-            SELECT name, labels, bucket, {AggExpression(query.Aggregation, "value")} AS value FROM (
-                SELECT name, labels, (epoch_ms(ts) // $stepMs) * $stepMs AS bucket, value
-                FROM ({union})
-                WHERE {string.Join(" AND ", where)}
+        var sql = $$"""
+            SELECT labels, bucket, CAST({{AggExpression(query.Aggregation, "value")}} AS DOUBLE) AS value FROM (
+                SELECT coalesce(labels, '{}') AS labels, (epoch_ms(ts) // $stepMs) * $stepMs AS bucket, value, ts
+                FROM ({{union}})
+                WHERE {{string.Join(" AND ", where)}}
             )
-            GROUP BY name, labels, bucket
+            GROUP BY labels, bucket
             ORDER BY bucket
             """;
 
-        return await _connectionManager.QueryAsync(sql, parameters, async reader =>
-        {
-            var byLabels = new Dictionary<string, SeriesResponse.Series>(StringComparer.Ordinal);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                var name = reader.GetString(0);
-                var labelsJson = reader.IsDBNull(1) ? "{}" : reader.GetString(1);
-                var bucket = reader.GetInt64(2);
-                var value = reader.IsDBNull(3) ? (double?)null : Convert.ToDouble(reader.GetValue(3));
-                var key = name + "|" + labelsJson;
-                if (!byLabels.TryGetValue(key, out var series))
-                {
-                    series = new SeriesResponse.Series { Name = name, LabelsJson = labelsJson };
-                    byLabels[key] = series;
-                    response.SeriesList.Add(series);
-                }
-
-                series.Points.Add(new SeriesPoint { TimestampMs = bucket, Value = value });
-            }
-
-            return response;
-        }, cancellationToken);
+        return await ReadSeriesAsync(sql, parameters, name, cancellationToken);
     }
 
     /// <summary>
@@ -139,11 +118,11 @@ public class MetricStore : IMetricStore
     /// <returns>序列响应.</returns>
     internal async Task<SeriesResponse> QueryRollupAsync(MetricSeriesQuery query, DateTimeOffset start, DateTimeOffset end, CancellationToken cancellationToken)
     {
-        var response = new SeriesResponse();
+        var name = query.Name;
         var stepSeconds = Math.Max(Math.Clamp(query.StepSeconds, 10, 86400), 3600);
         var parameters = new List<DuckDBParameter>
         {
-            new("name", query.Name),
+            new("name", name),
             new("start", LogStore.ToDb(start)),
             new("end", LogStore.ToDb(end)),
             new("stepMs", (long)stepSeconds * 1000),
@@ -167,34 +146,40 @@ public class MetricStore : IMetricStore
             _ => "sum(\"count\")",
         };
 
-        var sql = $"""
-            SELECT name, labels, bucket, {aggregation} AS value FROM (
-                SELECT name, labels, (epoch_ms(bucket_ts) // $stepMs) * $stepMs AS bucket, "min", "max", "sum", "count"
-                FROM {TimeTables.Rollup1hTable}
-                WHERE {string.Join(" AND ", where)}
+        var sql = $$"""
+            SELECT labels, bucket, CAST({{aggregation}} AS DOUBLE) AS value FROM (
+                SELECT coalesce(labels, '{}') AS labels, (epoch_ms(bucket_ts) // $stepMs) * $stepMs AS bucket, "min", "max", "sum", "count"
+                FROM {{TimeTables.Rollup1hTable}}
+                WHERE {{string.Join(" AND ", where)}}
             )
-            GROUP BY name, labels, bucket
+            GROUP BY labels, bucket
             ORDER BY bucket
             """;
 
-        return await _connectionManager.QueryAsync(sql, parameters, async reader =>
+        return await ReadSeriesAsync(sql, parameters, name, cancellationToken);
+    }
+
+    private Task<SeriesResponse> ReadSeriesAsync(string sql, IReadOnlyCollection<DuckDBParameter> parameters, string name, CancellationToken cancellationToken)
+    {
+        return _connectionManager.QueryAsync(sql, parameters, async reader =>
         {
+            var response = new SeriesResponse();
             var byLabels = new Dictionary<string, SeriesResponse.Series>(StringComparer.Ordinal);
             while (await reader.ReadAsync(cancellationToken))
             {
-                var name = reader.GetString(0);
-                var labelsJson = reader.IsDBNull(1) ? "{}" : reader.GetString(1);
-                var bucket = reader.GetInt64(2);
-                var value = reader.IsDBNull(3) ? (double?)null : Convert.ToDouble(reader.GetValue(3));
-                var key = name + "|" + labelsJson;
-                if (!byLabels.TryGetValue(key, out var series))
+                var labelsJson = reader.GetString(0);
+                if (!byLabels.TryGetValue(labelsJson, out var series))
                 {
                     series = new SeriesResponse.Series { Name = name, LabelsJson = labelsJson };
-                    byLabels[key] = series;
+                    byLabels.Add(labelsJson, series);
                     response.SeriesList.Add(series);
                 }
 
-                series.Points.Add(new SeriesPoint { TimestampMs = bucket, Value = value });
+                series.Points.Add(new SeriesPoint
+                {
+                    TimestampMs = reader.GetInt64(1),
+                    Value = reader.IsDBNull(2) ? null : reader.GetDouble(2),
+                });
             }
 
             return response;

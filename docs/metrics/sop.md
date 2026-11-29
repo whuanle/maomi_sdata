@@ -13,8 +13,9 @@
 |---|---|
 | `/api/v1/query` 返回 bad_data | 表达式超出 PromQL 子集（二元运算/子查询不支持）；错误消息含位置定位 |
 | Grafana 探活失败 | 确认账户读权限；URL 填 SData 根（Grafana 自动追加 /api/v1）；防火墙放行 5300 |
-| 长区间查询慢 | >24h 建议走 DSL search（自动 rollup 分派）；PromQL 直查原始天表受 MaxQueryDays 兜底 |
+| 长区间查询慢 | 核对请求范围、分桶步长及冷热分片数。生产指标序列与 PromQL 都读取原始明细。PromQL 受 MaxQueryDays 配置约束 |
 | 序列缺标签 | labels 为 JSON 字符串列，查询经 json_extract_string 提取；确认写入侧标签完整 |
+| 无标签序列在同一时间桶重复出现 | 同桶的 SQL NULL 与 `{}` 归为同一序列。核对版本及桶内样本聚合，尤其是跨冷热的查询 |
 
 ## 验收流程
 

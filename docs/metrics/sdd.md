@@ -19,7 +19,9 @@
 
 ## 数据布局
 
-metrics_{day}（name/ts/value/labels/kind）+ metrics_rollup_5m/1h（C6）。查询 >24h 的 avg/sum/min/max/count 由 MetricStore 分派 rollup（T312）；PromQL 查询当前走原始天表（rollup 分派待二期接入 PromqlExecutor——区间与步长分派逻辑与 MetricStore 一致时对齐）。
+metrics_{day}（name/ts/value/labels/kind）和 metrics_rollup_5m/1h（C6）。生产指标序列查询通过解析器读取时间区间内的冷热明细。内置小时汇总读取路径用于未注入解析器时的长区间 avg、sum、min、max、count。生产分派还需验证小时汇总覆盖、迟到数据和区间首尾。PromQL 查询走原始明细。
+
+序列查询在聚合前把历史 SQL NULL 标签归入空标签对象。结果按标签与时间桶分组，取最后值时使用原始时间戳。明细与小时汇总按响应约定输出双精度数值，小时计数按汇总行的样本数累加。
 
 ## 关键决策
 
