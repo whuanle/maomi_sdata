@@ -1,8 +1,10 @@
+using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using SData.Infra.Configuration;
 using SData.Infra.Services;
 using SData.Ingest;
 using SData.Ingest.Consumers;
+using SData.Ingest.Services;
 using SData.Store.Core;
 using SData.Store.Models;
 using Xunit;
@@ -82,6 +84,90 @@ public class MqMessageAdmissionTests
 
         Assert.Equal(records.Length, await harness.Manager.CountAsync(harness.Table, timeout.Token));
         Assert.Equal(0, harness.Buffer.GetStats().BufferedBytes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BudgetOnlyRetriesDoNotDecodeAgainUntilTheLargestRecordFits(bool cancel)
+    {
+        await using var harness = await Harness.CreateAsync(1024);
+        await harness.Writer.StartAsync(CancellationToken.None);
+        var topic = new MqTopicOptions { Name = "budget-retry-test", Format = "json" };
+        var instance = new MqInstanceOptions
+        {
+            Id = Random.Shared.NextInt64(1, long.MaxValue), Name = "budget-retry-test",
+            RetryInitialSeconds = 1, RetryMaxSeconds = 1, Topics = [topic],
+        };
+        MqRuntime.Start(instance.Id, [(topic.Name, topic.MatchMode)]);
+        var decoder = new CountingDecoder();
+        var timestampMs = harness.Log(0).Timestamp.ToUnixTimeMilliseconds();
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new[]
+        {
+            new { timestampMs, body = new string('a', 1600) },
+            new { timestampMs, body = new string('b', 3500) },
+        });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var processing = MqConsumerSupport.ProcessMessageAsync(instance, topic, payload, "test:budget",
+            harness.Buffer, decoder, NullLogger.Instance, timeout.Token);
+        MqTopicRuntimeItem State() => MqRuntime.Snapshot().Single(item => item.InstanceId == instance.Id).Topics.Single();
+        try
+        {
+            Assert.Contains(State().Failures, failure => failure.Code == "record_over_buffer_budget");
+            harness.Buffer.Resize(64, 2500);
+            while (!State().Failures.Any(failure => failure.Code == "record_over_buffer_budget" && failure.Occurrences >= 3))
+            {
+                await Task.Delay(15, timeout.Token);
+            }
+
+            Assert.Equal(1, decoder.Calls);
+            Assert.Equal(1, State().BlockedMessages);
+            Assert.Equal(0, State().PendingConfirmation);
+            Assert.Equal(0, await harness.Manager.CountAsync(harness.Table, timeout.Token));
+            if (cancel)
+            {
+                await timeout.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => processing);
+                Assert.Equal(1, decoder.Calls);
+                Assert.Equal(0, State().BlockedMessages);
+                return;
+            }
+
+            harness.Buffer.Resize(64, 8192);
+            await processing;
+            Assert.Equal(2, decoder.Calls);
+            Assert.Equal(1, State().PendingConfirmation);
+            Assert.Contains(State().Failures, failure => failure.Code == "record_over_buffer_budget" && failure.RecoveredAt.HasValue);
+            Assert.Equal(2, await harness.Manager.CountAsync(harness.Table, timeout.Token));
+        }
+        finally
+        {
+            await timeout.CancelAsync();
+            try
+            {
+                await processing;
+            }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+            {
+                // 结束仍在退避中的测试消息。
+            }
+            MqRuntime.Remove(instance.Id);
+            MqRetry.Remove(instance.Id);
+        }
+    }
+
+    private sealed class CountingDecoder : IMqLogDecoder
+    {
+        private readonly MqLogDecoder _decoder = new(new OtlpProtoParserService());
+        private int _calls;
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public bool TryDecode(byte[] payload, MqTopicOptions topic, string source, out List<LogRecord> records, out string? error)
+        {
+            Interlocked.Increment(ref _calls);
+            return _decoder.TryDecode(payload, topic, source, out records, out error);
+        }
     }
 
     private sealed class Harness(string directory, DuckDbConnectionManager manager, IngestWriterService writer, IngestBuffer buffer, DateTimeOffset day)
