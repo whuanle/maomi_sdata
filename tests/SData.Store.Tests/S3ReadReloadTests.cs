@@ -245,6 +245,198 @@ public sealed class S3ReadReloadTests
     }
 
     [Fact]
+    public async Task RetentionBoundsS3RequestsAndKeepsFailedGroupPending()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        var previousRoot = AppConst.ContentRoot;
+        AppConst.ContentRoot = fixture.Root.FullName;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var keys = await fixture.SeedRetentionObjectsAsync(8);
+            var admitted = new ConcurrentQueue<string>();
+            var wave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var inFlight = 0;
+            var peak = 0;
+            fixture.Previous.DeleteHandler = async (path, token) =>
+            {
+                admitted.Enqueue(path);
+                var active = Interlocked.Increment(ref inFlight);
+                var maximum = Volatile.Read(ref peak);
+                while (active > maximum && Interlocked.CompareExchange(ref peak, active, maximum) != maximum)
+                {
+                    maximum = Volatile.Read(ref peak);
+                }
+
+                if (active == 4)
+                {
+                    wave.TrySetResult();
+                }
+
+                try
+                {
+                    await release.Task.WaitAsync(token);
+                    return path.EndsWith("/retention-0.idx.parquet", StringComparison.Ordinal)
+                        ? StatusCodes.Status403Forbidden : StatusCodes.Status204NoContent;
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref inFlight);
+                }
+            };
+
+            var retention = fixture.RunRetentionAfterRestartAsync();
+            try
+            {
+                await wave.Task.WaitAsync(TimeSpan.FromSeconds(5), fixture.Token);
+                Assert.Equal(keys, await fixture.ReadPendingArchiveKeysAsync());
+            }
+            finally
+            {
+                release.TrySetResult();
+                await retention;
+            }
+
+            Assert.Equal(4, peak);
+            var paths = admitted.ToArray();
+            Assert.All(keys.Skip(1), key =>
+            {
+                var path = key["s3:/".Length..];
+                var sidecar = path.Replace(".parquet", ".idx.parquet", StringComparison.Ordinal);
+                Assert.Contains(sidecar, paths);
+                Assert.Contains(path, paths);
+                Assert.True(Array.IndexOf(paths, sidecar) < Array.IndexOf(paths, path));
+            });
+            Assert.DoesNotContain(keys[0]["s3:/".Length..], paths);
+            Assert.Equal(keys[0], Assert.Single(await fixture.ReadPendingArchiveKeysAsync()));
+            Assert.Equal(keys[0], Assert.Single(await fixture.ReadArchiveKeysAsync()));
+            fixture.Previous.DeleteHandler = null;
+            await fixture.RunRetentionAfterRestartAsync();
+            Assert.Empty(await fixture.ReadArchiveKeysAsync());
+        }
+        finally
+        {
+            release.TrySetResult();
+            AppConst.ContentRoot = previousRoot;
+        }
+    }
+
+    [Fact]
+    public async Task RetentionSwitchDuringParallelSidecarsDoesNotDeleteFromReplacementEndpoint()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        var previousRoot = AppConst.ContentRoot;
+        AppConst.ContentRoot = fixture.Root.FullName;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var keys = await fixture.SeedRetentionObjectsAsync(8);
+            var wave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started = 0;
+            fixture.Previous.DeleteHandler = async (_, token) =>
+            {
+                if (Interlocked.Increment(ref started) == 4)
+                {
+                    wave.TrySetResult();
+                }
+
+                await release.Task.WaitAsync(token);
+                return StatusCodes.Status204NoContent;
+            };
+
+            var retention = fixture.RunRetentionAfterRestartAsync();
+            try
+            {
+                await wave.Task.WaitAsync(TimeSpan.FromSeconds(5), fixture.Token);
+                await fixture.SaveAsync(fixture.Replacement.Endpoint, "fixture-key");
+            }
+            finally
+            {
+                release.TrySetResult();
+                await retention;
+            }
+
+            Assert.Equal(4, fixture.Previous.DeleteCount);
+            Assert.Equal(0, fixture.Replacement.DeleteCount);
+            Assert.Equal(keys, await fixture.ReadPendingArchiveKeysAsync());
+            fixture.Previous.DeleteHandler = null;
+            await fixture.SaveAsync(fixture.Previous.Endpoint, "fixture-key");
+            await fixture.RunRetentionAfterRestartAsync();
+            Assert.Empty(await fixture.ReadArchiveKeysAsync());
+        }
+        finally
+        {
+            release.TrySetResult();
+            AppConst.ContentRoot = previousRoot;
+        }
+    }
+
+    [Fact]
+    public async Task RetentionCancellationCommitsCompletedS3GroupAndRestartsTheRemainder()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        var previousRoot = AppConst.ContentRoot;
+        AppConst.ContentRoot = fixture.Root.FullName;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var keys = await fixture.SeedRetentionObjectsAsync(8);
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(fixture.Token);
+            var wave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            string? completedGroup = null;
+            var blocked = 0;
+            fixture.Previous.DeleteHandler = async (path, token) =>
+            {
+                var group = path.Replace(".idx.parquet", ".parquet", StringComparison.Ordinal);
+                Interlocked.CompareExchange(ref completedGroup, group, null);
+                if (group == Volatile.Read(ref completedGroup))
+                {
+                    return StatusCodes.Status204NoContent;
+                }
+
+                // 第四个阻塞请求只能在首个对象（索引及主件）完成后被调度。
+                if (Interlocked.Increment(ref blocked) == 4)
+                {
+                    wave.TrySetResult();
+                }
+
+                await release.Task.WaitAsync(token);
+                return StatusCodes.Status204NoContent;
+            };
+
+            var retention = fixture.RunRetentionAfterRestartAsync(cancellation.Token);
+            try
+            {
+                await wave.Task.WaitAsync(TimeSpan.FromSeconds(5), fixture.Token);
+                await cancellation.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retention);
+            }
+            finally
+            {
+                release.TrySetResult();
+                if (!retention.IsCompleted)
+                {
+                    await cancellation.CancelAsync();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retention);
+                }
+            }
+
+            var remaining = keys.Where(key => key["s3:/".Length..] != completedGroup).ToArray();
+            Assert.Equal(keys.Length - 1, remaining.Length);
+            Assert.Equal(remaining, await fixture.ReadPendingArchiveKeysAsync());
+            Assert.Equal(remaining, await fixture.ReadArchiveKeysAsync());
+            fixture.Previous.DeleteHandler = null;
+            await fixture.RunRetentionAfterRestartAsync();
+            Assert.Empty(await fixture.ReadArchiveKeysAsync());
+        }
+        finally
+        {
+            release.TrySetResult();
+            AppConst.ContentRoot = previousRoot;
+        }
+    }
+
+    [Fact]
     public async Task ArchiveChecksAppliedRouteBeforeUploadAndRecordsActualEndpoint()
     {
         await using var fixture = await Fixture.StartAsync();
@@ -412,6 +604,24 @@ public sealed class S3ReadReloadTests
             using var scope = _services.CreateScope();
             return await scope.ServiceProvider.GetRequiredService<DatabaseContext>().ColdArchives
                 .OrderBy(x => x.ObjectKey).Select(x => x.ObjectKey).ToArrayAsync(Token);
+        }
+
+        public async Task<string[]> SeedRetentionObjectsAsync(int count)
+        {
+            var keys = Enumerable.Range(0, count).Select(i => $"s3://fixture-bucket/logs/retention-{i}.parquet").ToArray();
+            foreach (var key in keys)
+            {
+                await AddExpiredArchiveAsync(key, Previous.Endpoint);
+            }
+
+            return keys;
+        }
+
+        public async Task<string[]> ReadPendingArchiveKeysAsync()
+        {
+            using var scope = _services.CreateScope();
+            return await scope.ServiceProvider.GetRequiredService<DatabaseContext>().ColdArchives
+                .Where(x => x.DeletePending).OrderBy(x => x.ObjectKey).Select(x => x.ObjectKey).ToArrayAsync(Token);
         }
 
         public async Task VerifyLedgerWindowAsync()
@@ -893,7 +1103,7 @@ public sealed class S3ReadReloadTests
                 $"""UPDATE "ColdArchives" SET "delete_pending" = 1 WHERE "ObjectKey" = {key}""", Token);
         }
 
-        public async Task RunRetentionAfterRestartAsync()
+        public async Task RunRetentionAfterRestartAsync(CancellationToken? cancellationToken = null)
         {
             var settings = _services.GetRequiredService<ISystemSettingsProvider>();
             var options = new SystemOptions { S3 = settings.GetS3() };
@@ -909,7 +1119,7 @@ public sealed class S3ReadReloadTests
             var factory = _services.GetRequiredService<IServiceScopeFactory>();
             var ledger = new ColdLedgerCache(factory, NullLogger<ColdLedgerCache>.Instance);
             using var retention = new RetentionService(manager, options, settings, objects, cache, ledger, factory, NullLogger<RetentionService>.Instance);
-            await retention.RunOnceAsync(Token);
+            await retention.RunOnceAsync(cancellationToken ?? Token);
         }
 
         public async Task<ColdArchiveEntity[]> ArchiveMetricAfterSwitchAsync()
@@ -1106,7 +1316,8 @@ public sealed class S3ReadReloadTests
                 if (HttpMethods.IsDelete(context.Request.Method))
                 {
                     Interlocked.Increment(ref _deletes);
-                    context.Response.StatusCode = StatusCodes.Status204NoContent;
+                    context.Response.StatusCode = DeleteHandler is { } handler
+                        ? await handler(key, context.RequestAborted) : StatusCodes.Status204NoContent;
                     return;
                 }
 
@@ -1125,6 +1336,7 @@ public sealed class S3ReadReloadTests
         public int GetCount => Volatile.Read(ref _gets);
         public int HeadCount => Volatile.Read(ref _heads);
         public int DeleteCount => Volatile.Read(ref _deletes);
+        public Func<string, CancellationToken, Task<int>>? DeleteHandler { get; set; }
         public int ListCount => Volatile.Read(ref _lists);
         public int ParquetRequests => Volatile.Read(ref _parquetRequests);
         public int ArchivedFiles => _objects.Count;

@@ -1,5 +1,6 @@
-using System.Globalization;
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -20,6 +21,10 @@ namespace SData.Store;
 /// </summary>
 public class RetentionService : BackgroundService
 {
+    private const int DeleteBatchSize = 32;
+    private const int S3DeleteConcurrency = 4;
+    private const int LedgerWriteChunkSize = 512;
+
     private readonly DuckDbConnectionManager _connectionManager;
     private readonly SystemOptions _systemOptions;
     private readonly ISystemSettingsProvider _settingsProvider;
@@ -279,9 +284,6 @@ public class RetentionService : BackgroundService
         return expired;
     }
 
-    private const int DeleteBatchSize = 32;
-    private const int LedgerWriteChunkSize = 512;
-
     private async Task ExpireColdObjectsAsync(IReadOnlyList<ArchivedObject> archived, HashSet<string> shared, HashSet<string> newlyHidden,
         HashSet<string> metadataOnly, CancellationToken cancellationToken)
     {
@@ -298,7 +300,8 @@ public class RetentionService : BackgroundService
                     newlyHidden.ExceptWith(physical.Select(group => group.Key));
                 }
 
-                var completed = new List<long[]>(batch.Length);
+                var completed = new ConcurrentQueue<long[]>();
+                var remote = new List<(IGrouping<string, ArchivedObject> Group, long[] Ids)>();
                 try
                 {
                     foreach (var group in batch)
@@ -314,7 +317,7 @@ public class RetentionService : BackgroundService
                                 continue;
                             }
 
-                            completed.Add(ids);
+                            completed.Enqueue(ids);
                             metadataOnly.Add(key);
                             continue;
                         }
@@ -330,25 +333,31 @@ public class RetentionService : BackgroundService
                             newlyHidden.Remove(key);
                         }
 
-                        try
+                        if (key.StartsWith("s3://", StringComparison.Ordinal))
                         {
-                            await DeleteColdObjectAsync(key, group.First().S3EndpointKey, group.Select(row => row.Domain).Distinct(), cancellationToken);
-                            completed.Add(ids);
+                            remote.Add((group, ids));
                         }
-                        catch (Exception exception)
+                        else if (await TryDeleteColdObjectAsync(group, ids, cancellationToken))
                         {
-                            if (!key.StartsWith("s3://", StringComparison.Ordinal))
-                            {
-                                await TryRestoreLocalObjectAsync(key, ids);
-                            }
-
-                            if (exception is OperationCanceledException)
-                            {
-                                throw;
-                            }
-
-                            _logger.LogWarning(exception, "冷存归档 {ObjectKey} 清理未完成，将按台账状态重试", key);
+                            completed.Enqueue(ids);
                         }
+                    }
+
+                    if (remote.Count != 0)
+                    {
+                        // 只并发已登记的 S3 对象。每组仍先删索引，再删归档。
+                        var parallelOptions = new ParallelOptions
+                        {
+                            MaxDegreeOfParallelism = S3DeleteConcurrency,
+                            CancellationToken = cancellationToken,
+                        };
+                        await Parallel.ForEachAsync(remote, parallelOptions, async (item, token) =>
+                        {
+                            if (await TryDeleteColdObjectAsync(item.Group, item.Ids, token))
+                            {
+                                completed.Enqueue(item.Ids);
+                            }
+                        });
                     }
                 }
                 finally
@@ -380,7 +389,33 @@ public class RetentionService : BackgroundService
         }
     }
 
-    private async Task CommitDeletedRowsAsync(List<long[]> completed)
+    private async Task<bool> TryDeleteColdObjectAsync(IGrouping<string, ArchivedObject> group, long[] ids, CancellationToken cancellationToken)
+    {
+        var key = group.Key;
+        try
+        {
+            await DeleteColdObjectAsync(key, group.First().S3EndpointKey, group.Select(row => row.Domain).Distinct(), cancellationToken);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            var isRemote = key.StartsWith("s3://", StringComparison.Ordinal);
+            if (!isRemote)
+            {
+                await TryRestoreLocalObjectAsync(key, ids);
+            }
+
+            if (exception is OperationCanceledException && (!isRemote || cancellationToken.IsCancellationRequested))
+            {
+                throw;
+            }
+
+            _logger.LogWarning(exception, "冷存归档 {ObjectKey} 清理未完成，将按台账状态重试", key);
+            return false;
+        }
+    }
+
+    private async Task CommitDeletedRowsAsync(ConcurrentQueue<long[]> completed)
     {
         if (completed.Count == 0)
         {
