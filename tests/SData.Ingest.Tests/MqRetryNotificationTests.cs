@@ -373,9 +373,103 @@ public class MqRetryNotificationTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CapacityCountsDurableReservationsEvenWhenOneChannelFails(bool afterSend)
+    {
+        const long id = 8_700_000_000_000_000_300;
+        var directory = Directory.CreateTempSubdirectory("sdata-notification-capacity-");
+        try
+        {
+            var reads = new ReadCounter();
+            var sender = new Sender();
+            var settings = new Settings(id);
+            settings.Instance.NotificationChannelIds = ["1", "2", "3", "4"];
+            await using var services = new ServiceCollection()
+                .AddDbContext<DatabaseContext>(builder => builder.UseSqlite("Data Source=" + Path.Combine(directory.FullName, "test.db"))
+                    .AddInterceptors(reads))
+                .AddSingleton<INotificationSender>(sender).BuildServiceProvider();
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                await db.Database.EnsureCreatedAsync();
+                db.NotificationChannels.AddRange(Enumerable.Range(1, 4).Select(channel => new NotificationChannelEntity
+                {
+                    Id = channel, Enabled = true, Name = $"fixture-{channel}", Type = "webhook", ProtectedConfig = "unused",
+                }));
+                db.MqNotificationStates.AddRange(Enumerable.Range(0, afterSend ? 4095 : 4094)
+                    .Select(index => new MqNotificationStateEntity
+                    {
+                        Id = 1_000 + index, InstanceId = id, Topic = $"seed-{index}", ChannelId = 1,
+                    }));
+                await db.SaveChangesAsync();
+                if (afterSend)
+                {
+                    await db.Database.ExecuteSqlRawAsync("""
+                        CREATE TRIGGER fail_capacity AFTER UPDATE OF delivery_status ON mq_notification_state
+                        WHEN NEW.topic = 'reserve' AND NEW.channel_id = 1 AND NEW.delivery_status = 'failed'
+                        BEGIN SELECT RAISE(ABORT, 'fixture completion failure'); END
+                        """);
+                }
+                else
+                {
+                    await db.Database.ExecuteSqlRawAsync("""
+                        CREATE TRIGGER fail_capacity BEFORE INSERT ON mq_notification_state
+                        WHEN NEW.topic = 'reserve' AND NEW.channel_id = 1
+                        BEGIN SELECT RAISE(ABORT, 'fixture reservation failure'); END
+                        """);
+                }
+            }
+
+            using var worker = new MqNotificationWorker(services.GetRequiredService<IServiceScopeFactory>(),
+                settings, new DefaultIdProvider(1), NullLogger<MqNotificationWorker>.Instance);
+            MqFailureEvents.Publish(new(id, "reserve", "parse", "fixture", "fixture", DateTimeOffset.UtcNow));
+            await worker.RunOnceAsync(default);
+            var countQueries = reads.CapacityChecks;
+            Assert.Equal(afterSend ? new long[] { 1 } : [2, 3], sender.Deliveries.Select(item => item.ChannelId).ToArray());
+            Assert.Contains(MqNotificationRuntime.Snapshot(), item => item.InstanceId == id &&
+                item.Topic == "reserve" && item.ChannelId == "4" && item.Status == "capacity");
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                Assert.Equal(4096, await db.MqNotificationStates.CountAsync());
+                if (afterSend)
+                {
+                    var reserved = await db.MqNotificationStates.SingleAsync(item => item.Topic == "reserve");
+                    Assert.Equal("sending", reserved.DeliveryStatus);
+                }
+                else
+                {
+                    await db.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_capacity");
+                    await db.MqNotificationStates.Where(item => item.Topic == "seed-0").ExecuteDeleteAsync();
+                }
+            }
+
+            if (!afterSend)
+            {
+                reads.CapacityChecks = 0;
+                await worker.RunOnceAsync(default);
+                Assert.Equal(1, reads.CapacityChecks);
+                Assert.Equal(new long[] { 2, 3, 1 }, sender.Deliveries.Select(item => item.ChannelId).ToArray());
+                await using var scope = services.CreateAsyncScope();
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                Assert.Equal(4096, await db.MqNotificationStates.CountAsync());
+            }
+
+            Assert.Equal(afterSend ? 1 : 2, countQueries);
+        }
+        finally
+        {
+            Directory.Delete(directory.FullName, recursive: true);
+        }
+    }
+
     private sealed class ReadCounter : DbCommandInterceptor
     {
         public int Count { get; set; }
+
+        public int CapacityChecks { get; set; }
 
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
             CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
@@ -383,6 +477,11 @@ public class MqRetryNotificationTests
             if (command.CommandText.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
             {
                 Count++;
+                if (command.CommandText.TrimStart().StartsWith("SELECT COUNT(", StringComparison.OrdinalIgnoreCase)
+                    && command.CommandText.Contains("mq_notification_state", StringComparison.Ordinal))
+                {
+                    CapacityChecks++;
+                }
             }
 
             return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);

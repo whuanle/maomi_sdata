@@ -341,6 +341,13 @@ Feature: 数据接入
     Then 最多 32 条抑制更新一起持久化，发送器调用次数不增加
     And 批次失败后逐渠道重试，已处理的计数不重复增加
 
+  @INGEST-MQ-DELIVERY-CAPACITY @auto:xunit
+  Scenario: 新告警状态按轮复用容量检查
+    Given 多个渠道需要新建告警状态，SQLite 状态数接近 4096
+    When 工作器预留冷却，某个渠道的预留或发送结果写入失败
+    Then 同轮复用可用容量，新状态持久化后才占用容量
+    And 预留写入失败后重读容量，发送结果写入失败时保留已经提交的容量占用
+
   @INGEST-MQ-DELIVERY-STATE-READ @auto:xunit
   Scenario: 一次读取渠道可用性和已有冷却窗口
     Given 渠道启用、停用或已删除，可能已有消息的冷却记录
