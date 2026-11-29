@@ -203,6 +203,82 @@ public class PromqlExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task OffsetInstant_ReadsTheHistoricalUtcDayAndKeepsTheEvaluationTime()
+    {
+        var dataFrom = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var from = dataFrom.AddDays(1).ToOffset(TimeSpan.FromHours(8));
+        var to = from.AddMinutes(5);
+        Insert("offset_fixture", dataFrom.AddMicroseconds(-1), 99, "{}");
+        Insert("offset_fixture", dataFrom.AddMinutes(4), 2, "{}");
+        Insert("offset_fixture", dataFrom.AddMinutes(5), 99, "{}");
+        Insert("offset_fixture", from.AddMinutes(4), 77, "{}");
+
+        var shifted = await _executor.ExecuteAsync("offset_fixture offset 1d", from, to, null);
+        var current = await _executor.ExecuteAsync("offset_fixture offset 0s", from, to, null);
+
+        var point = Assert.Single(shifted.Result).Value!.Value;
+        Assert.Equal(2, point.Value);
+        Assert.True(point.Time.EqualsExact(to.AddMilliseconds(-1)));
+        Assert.Equal((to.AddMilliseconds(-1), 77d), Assert.Single(current.Result).Value);
+    }
+
+    [Theory]
+    [InlineData("offset_fixture offset 1d", 2)]
+    [InlineData("sum by (host) (rate(offset_fixture[1s] offset 1d))", 2)]
+    [InlineData("sum(sum by (host) (rate(offset_fixture[1s] offset 1d)))", 130)]
+    public async Task OffsetRange_PreservesBatchBoundariesAndThePartialTail(string expression, int expectedQueries)
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var dataFrom = midnight.AddSeconds(-128);
+        var from = dataFrom.AddDays(1);
+        var to = from.AddSeconds(129.5);
+        var isRate = expression.Contains("rate(", StringComparison.Ordinal);
+        const string labels = """{"host":"prod"}""";
+        foreach (var second in new[] { 0, 127, 128, 129 })
+        {
+            Insert("offset_fixture", dataFrom.AddSeconds(second), 1, labels);
+            Insert("offset_fixture", dataFrom.AddSeconds(second).AddMilliseconds(250), second + 3, labels);
+        }
+
+        Insert("offset_fixture", dataFrom.AddSeconds(129.5), 99, labels);
+        var before = QueryCount();
+
+        var result = await _executor.ExecuteAsync(expression, from, to, TimeSpan.FromSeconds(1));
+
+        Assert.Equal(
+            [(from.AddSeconds(1).AddMilliseconds(-1), isRate ? 2d : 3d),
+             (from.AddSeconds(128).AddMilliseconds(-1), isRate ? 129d : 130d),
+             (from.AddSeconds(129).AddMilliseconds(-1), isRate ? 130d : 131d),
+             (to.AddMilliseconds(-1), isRate ? 131d : 132d)],
+            Assert.Single(result.Result).Values);
+        Assert.Equal(expectedQueries, QueryCount() - before);
+    }
+
+    [Fact]
+    public async Task OffsetRange_UsesShiftedPrecisionToChooseTheExecutionPath()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("offset_fixture", from.AddMilliseconds(100), 1, "{}");
+        Insert("offset_fixture", from.AddMilliseconds(1100), 2, "{}");
+        var before = QueryCount();
+
+        var result = await _executor.ExecuteAsync("offset_fixture offset 0.0001ms", from, from.AddSeconds(2), TimeSpan.FromSeconds(1));
+
+        Assert.Equal([(from.AddMilliseconds(999), 1d), (from.AddMilliseconds(1999), 2d)], Assert.Single(result.Result).Values);
+        Assert.Equal(2, QueryCount() - before);
+    }
+
+    [Fact]
+    public async Task OffsetBeforeSupportedDates_ReturnsAPromqlError()
+    {
+        var from = DateTimeOffset.MinValue.AddDays(1);
+        var error = await Assert.ThrowsAsync<PromqlParseException>(
+            () => _executor.ExecuteAsync("offset_fixture offset 2d", from, from.AddMinutes(5), null));
+
+        Assert.Contains("offset", error.Message);
+    }
+
+    [Fact]
     public async Task SelectorRange_KeepsHotAndParquetBucketBoundaries()
     {
         var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
