@@ -297,6 +297,8 @@ public class TableResolverTests
         /// <summary>表解析器.</summary>
         public readonly TableResolver Resolver;
 
+        public readonly ColdCacheService ColdCache;
+
         /// <summary>SQLite 台账上下文.</summary>
         public readonly DatabaseContext Ledger;
 
@@ -311,7 +313,7 @@ public class TableResolverTests
         /// </summary>
         /// <param name="configure">配置回调.</param>
         /// <param name="resolverLogger">解析器日志（缺省 NullLogger，可传入记录用 logger 断言告警）.</param>
-        public ResolverHarness(Action<SystemOptions>? configure = null, ILogger<TableResolver>? resolverLogger = null)
+        public ResolverHarness(Action<SystemOptions>? configure = null, ILogger<TableResolver>? resolverLogger = null, IObjectStore? objectStore = null)
         {
             TempDirectory = Path.Combine(Path.GetTempPath(), "sdata-tresolver-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(TempDirectory);
@@ -319,12 +321,13 @@ public class TableResolverTests
 
             var options = new SystemOptions();
             options.DuckDb.Path = Path.Combine(TempDirectory, "tresolver-test.duckdb");
-            options.DuckDb.Threads = 2;
             configure?.Invoke(options);
 
             Manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-            Manager.InitializeAsync().GetAwaiter().GetResult();
-            Writer = new IngestWriterService(new IngestBuffer(options), Manager, SystemSettingsProvider.FileOnly(options), new DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+            Manager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
+            var tuning = new TuningState();
+            var ids = new DefaultIdProvider(1);
+            Writer = new IngestWriterService(new IngestBuffer(tuning), Manager, tuning, new ResourceInterner(ids), ids, NullLogger<IngestWriterService>.Instance);
 
             var sqlitePath = Path.Combine(TempDirectory, "ledger.db");
             var dbOptions = new DbContextOptionsBuilder<DatabaseContext>().UseSqlite($"Data Source={sqlitePath}").Options;
@@ -332,15 +335,18 @@ public class TableResolverTests
             Ledger.Database.EnsureCreated();
             var scopeFactory = new SingleScopeFactory(Ledger);
             Settings = new SystemSettingsProvider(options, scopeFactory, new DefaultIdProvider(1), NullLogger<SystemSettingsProvider>.Instance);
-            var objectStore = new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(options, NullLogger<S3ObjectStore>.Instance));
-            var coldCache = new ColdCacheService(Settings, objectStore, NullLogger<ColdCacheService>.Instance);
+            objectStore ??= new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(options, NullLogger<S3ObjectStore>.Instance));
+            ColdCache = new ColdCacheService(Settings, tuning, objectStore, NullLogger<ColdCacheService>.Instance);
             var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
-            Resolver = new TableResolver(Manager, options, Settings, ledgerCache, coldCache, resolverLogger ?? NullLogger<TableResolver>.Instance);
+            Resolver = new TableResolver(Manager, options, Settings, ledgerCache, ColdCache, resolverLogger ?? NullLogger<TableResolver>.Instance);
         }
 
         /// <inheritdoc/>
         public void Dispose()
         {
+            ColdCache.Dispose();
+            Writer.Dispose();
+            Ledger.Dispose();
             Manager.DisposeAsync().AsTask().GetAwaiter().GetResult();
             try
             {

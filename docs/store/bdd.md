@@ -219,8 +219,9 @@ Feature: DuckDB 观测数据存储
 
   @STORE-S3 @auto:xunit
   Scenario: 指标按步长聚合
-    When 5 秒内写入 5 个 cpu_usage 数据点
-    Then 按 60s 步长 avg 聚合应得到非空序列且均值正确
+    Given 五个连续的指标点位于同一分钟内或跨过整分钟边界
+    When 按 60 秒步长查询平均值
+    Then 每个桶返回自身的开始时间及其覆盖数据点的平均值
 
   @STORE-S4 @auto:xunit
   Scenario: 遥测最新值与聚合

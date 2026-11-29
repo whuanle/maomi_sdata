@@ -42,12 +42,12 @@ public class StorageMetricsTests
         Directory.CreateDirectory(directory);
         var options = new SystemOptions
         {
-            DuckDb = new DuckDbOptions { Path = Path.Combine(directory, "metrics.duckdb"), MemoryLimit = "128MB", Threads = 2 },
+            DuckDb = new DuckDbOptions { Path = Path.Combine(directory, "metrics.duckdb") },
         };
         var manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
         try
         {
-            await manager.InitializeAsync();
+            await manager.InitializeAsync(memoryLimit: "128MB", threads: 2);
             using var sampler = new StorageMetricsService(manager, options, new Settings(), NullLogger<StorageMetricsService>.Instance);
             var snapshot = await sampler.SampleLocalAsync(CancellationToken.None);
             Assert.Equal("ok", snapshot.DuckDbState);
@@ -128,7 +128,6 @@ public class StorageMetricsTests
     {
         public S3Options Target { get; set; } = new();
         public S3Options GetS3() => Target;
-        public DuckDbSettings GetDuckDb() => new();
         public RuntimeSettings GetRuntime() => new();
         public List<MqInstanceOptions> GetMqInstances() => [];
         public RetentionPlanOptions GetRetention() => new();
