@@ -580,6 +580,7 @@ public class IngestBuffer : IIngestBuffer
     private static long EstimateRecord(object record)
     {
         const long fixedCost = 64;
+        const long defaultFixedCost = fixedCost + 128;
         return record switch
         {
             LogRecord log => fixedCost
@@ -594,7 +595,17 @@ public class IngestBuffer : IIngestBuffer
                 + Utf8(metric.LabelsJson) + Utf8(metric.Kind),
             TelemetryRecord telemetry => fixedCost + Utf8(telemetry.DeviceKey)
                 + Utf8(telemetry.Signal) + Utf8(telemetry.StrValue),
-            _ => fixedCost + 128,
+            RumEventRecord rumEvent => defaultFixedCost
+                + Utf8(rumEvent.ProjectKey) + Utf8(rumEvent.SessionId) + Utf8(rumEvent.EventType)
+                + Utf8(rumEvent.EventName) + Utf8(rumEvent.PagePath) + Utf8(rumEvent.PayloadJson),
+            RumSessionRecord rumSession => defaultFixedCost
+                + Utf8(rumSession.ProjectKey) + Utf8(rumSession.SessionId)
+                + Utf8(rumSession.UserAgent) + Utf8(rumSession.Domain),
+            RumReplayRecord rumReplay => defaultFixedCost
+                + Utf8(rumReplay.ProjectKey) + Utf8(rumReplay.SessionId) + Utf8(rumReplay.BlobBase64),
+            MqConsumptionRecord mq => defaultFixedCost
+                + Utf8(mq.SessionId) + Utf8(mq.Rule) + Utf8(mq.MatchMode) + Utf8(mq.State) + Utf8(mq.DiagnosticsJson),
+            _ => defaultFixedCost,
         };
     }
 

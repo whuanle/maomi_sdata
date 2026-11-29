@@ -34,6 +34,13 @@ Feature: DuckDB 观测数据存储
     When MQ 开始等待回执、队列达到半批或等待截止
     Then 写入器进入落库，停止信号取消等待，MQ 仍在事务提交后收到回执
 
+  @STORE-PF26 @auto:xunit
+  Scenario: RUM 和 MQ 采样按载荷估算接入字节
+    Given 共享缓冲接收 RUM 事件、会话、回放或 MQ 消费统计采样
+    When UTF-8 文本和固定开销超过剩余预算，或正好占满预算
+    Then 超预算记录不占额度并增加对应拒绝数，恰好够用的记录可入队且于提交后释放额度
+    And 超预算的回放 beacon 返回 429，后续能入队的小分片返回 204
+
   @STORE-PF04 @auto:xunit
   Scenario: Rollup 仅重算前进水位附近固定迟到窗口内的桶
     Given 首轮回填已将水位写入 DuckDB，随后 DuckDB 连接管理器重启且水位前固定迟到窗口（10 分钟）内的桶又收到迟到指标
