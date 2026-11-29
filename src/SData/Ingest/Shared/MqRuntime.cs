@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using SData.Store.Models;
 
 namespace SData.Ingest;
 
@@ -79,9 +80,7 @@ public static class MqRuntime
 
     public static IReadOnlyList<MqRuntimeItem> Snapshot(DateTimeOffset now)
     {
-        // Use the dictionary's own snapshot before sorting. LINQ's Count and CopyTo can see different memberships.
-        var entries = Items.ToArray();
-        Array.Sort(entries, static (left, right) => left.Key.CompareTo(right.Key));
+        var entries = SortedEntries();
         var items = new List<MqRuntimeItem>(entries.Length);
         foreach (var pair in entries)
         {
@@ -319,6 +318,39 @@ public static class MqRuntime
         return result;
     }
 
+    internal static void CaptureConsumption(DateTimeOffset now, List<(MqConsumptionRecord Record, MqConsumptionDiagnostics Diagnostics)> samples)
+    {
+        var second = now.ToUnixTimeSeconds();
+        foreach (var (id, entry) in SortedEntries())
+        {
+            lock (entry)
+            {
+                foreach (var topic in entry.Topics.Values)
+                {
+                    var connection = TopicConnection(entry, topic);
+                    var record = new MqConsumptionRecord
+                    {
+                        Timestamp = now, InstanceId = id, SessionId = entry.SessionId,
+                        Rule = topic.Name, MatchMode = topic.Mode,
+                        State = TopicState(topic, connection, connection == "connected" && HasRecentMessages(topic, second)),
+                        ReceivedMessages = topic.Received, ReceivedBytes = topic.Bytes,
+                        PersistedRecords = topic.Persisted, ParseFailures = topic.ParseFailures,
+                        ConfirmedMessages = topic.Confirmed, ConfirmationFailures = topic.ConfirmationFailures,
+                    };
+                    samples.Add((record, CopyDiagnostics(topic, connection)));
+                }
+            }
+        }
+    }
+
+    private static KeyValuePair<long, Entry>[] SortedEntries()
+    {
+        // Use the dictionary snapshot before sorting. LINQ's Count and CopyTo can see different memberships.
+        var entries = Items.ToArray();
+        Array.Sort(entries, static (left, right) => left.Key.CompareTo(right.Key));
+        return entries;
+    }
+
     private static MqRuntimeItem CopyInstance(long id, Entry entry, DateTimeOffset now, bool includeTopics)
     {
         lock (entry)
@@ -332,15 +364,8 @@ public static class MqRuntime
             foreach (var topic in entry.Topics.Values)
             {
                 var window = ReadWindow(topic, second);
-                var connection = entry.State;
-                if (connection == "connected" && topic.States.Count > 0)
-                {
-                    connection = topic.States.Values.Any(x => x == "error") ? "error"
-                        : topic.States.Values.Any(x => x == "starting") ? "starting" : "connected";
-                }
-
-                var state = topic.Blocked.Count > 0 || topic.Failures.Values.Any(f => f.RecoveredAt == null) || topic.PersistenceError
-                    ? "error" : connection == "connected" ? topic.InFlight > 0 ? "persisting" : window.Messages > 0 ? "consuming" : "idle" : connection;
+                var connection = TopicConnection(entry, topic);
+                var state = TopicState(topic, connection, window.Messages > 0);
                 priority = Math.Max(priority, state switch { "error" => 4, "starting" => 3, "persisting" => 2, "consuming" => 1, _ => 0 });
                 persistedRecords = checked(persistedRecords + topic.Persisted);
                 if (lastPersistedAt is null || topic.LastPersistedAt > lastPersistedAt)
@@ -435,22 +460,81 @@ public static class MqRuntime
         return (messages, records, bytes);
     }
 
+    private static string TopicConnection(Entry entry, TopicEntry topic)
+    {
+        if (entry.State != "connected" || topic.States.Count == 0)
+        {
+            return entry.State;
+        }
+
+        return topic.States.Values.Any(state => state == "error") ? "error"
+            : topic.States.Values.Any(state => state == "starting") ? "starting" : "connected";
+    }
+
+    private static string TopicState(TopicEntry topic, string connection, bool recentMessages)
+        => topic.Blocked.Count > 0 || topic.Failures.Values.Any(failure => failure.RecoveredAt == null) || topic.PersistenceError
+            ? "error"
+            : connection == "connected" ? topic.InFlight > 0 ? "persisting" : recentMessages ? "consuming" : "idle" : connection;
+
+    private static bool HasRecentMessages(TopicEntry topic, long second)
+    {
+        var cutoff = second - 60;
+        foreach (var bucket in topic.Window)
+        {
+            if (bucket.Messages > 0 && bucket.Second > cutoff && bucket.Second <= second)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static MqConsumptionDiagnostics CopyDiagnostics(TopicEntry topic, string connection)
+    {
+        DateTimeOffset? blockedSince = null;
+        foreach (var since in topic.Blocked.Values)
+        {
+            if (blockedSince is null || since < blockedSince)
+            {
+                blockedSince = since;
+            }
+        }
+
+        var stage = topic.InFlight > 0 || topic.PersistenceError ? "persist"
+            : topic.PendingConfirmation > 0 || topic.Error != null ? "confirm"
+            : topic.Blocked.Count > 0 ? "parse" : connection is "starting" or "error" ? "connecting" : "receive";
+        var stageSince = topic.InFlight > 0 ? topic.PersistenceSince
+            : topic.PendingConfirmation > 0 ? topic.ConfirmationSince : blockedSince;
+        IReadOnlyList<MqFailureItem> failures = topic.Failures.Count == 0
+            ? Array.Empty<MqFailureItem>()
+            : topic.Failures.Values
+                .Select(failure => new MqFailureItem
+                {
+                    Id = failure.Id, ActualTopic = failure.ActualTopic, Stage = failure.Stage, Code = failure.Code,
+                    Reason = failure.Reason, At = failure.At, RecoveredAt = failure.RecoveredAt, Occurrences = failure.Occurrences,
+                })
+                .OrderByDescending(failure => failure.At)
+                .ToList();
+        return new(stage, stageSince, topic.InFlight, topic.PendingConfirmation, topic.LastProgressAt,
+            failures, topic.Blocked.Count, blockedSince);
+    }
+
     private static MqTopicRuntimeItem CopyTopic(TopicEntry topic, string connection, string state,
         (long Messages, long Records, long Bytes) window, string? error)
     {
+        var diagnostics = CopyDiagnostics(topic, connection);
         return new MqTopicRuntimeItem
         {
-            Stage = topic.InFlight > 0 || topic.PersistenceError ? "persist" : topic.PendingConfirmation > 0 || topic.Error != null ? "confirm" : topic.Blocked.Count > 0 ? "parse" : connection is "starting" or "error" ? "connecting" : "receive",
-            StageSince = topic.InFlight > 0 ? topic.PersistenceSince : topic.PendingConfirmation > 0 ? topic.ConfirmationSince : topic.Blocked.Values.Cast<DateTimeOffset?>().Min(),
-            PendingPersistence = topic.InFlight, PendingConfirmation = topic.PendingConfirmation,
-            LastProgressAt = topic.LastProgressAt,
-            Failures = topic.Failures.Values.Select(f => new MqFailureItem { Id = f.Id, ActualTopic = f.ActualTopic, Stage = f.Stage, Code = f.Code, Reason = f.Reason, At = f.At, RecoveredAt = f.RecoveredAt, Occurrences = f.Occurrences }).OrderByDescending(f => f.At).ToList(),
+            Stage = diagnostics.Stage, StageSince = diagnostics.StageSince,
+            PendingPersistence = diagnostics.PendingPersistence, PendingConfirmation = diagnostics.PendingConfirmation,
+            LastProgressAt = diagnostics.LastProgressAt, Failures = diagnostics.Failures,
             Name = topic.Name, MatchMode = topic.Mode,
             State = state,
             MatchedTopics = topic.Matched.Count,
             ReceivedMessages = topic.Received, ReceivedBytes = topic.Bytes,
             PersistedRecords = topic.Persisted, ParseFailures = topic.ParseFailures,
-            BlockedMessages = topic.Blocked.Count, BlockedSince = topic.Blocked.Values.Cast<DateTimeOffset?>().Min(),
+            BlockedMessages = diagnostics.BlockedMessages, BlockedSince = diagnostics.BlockedSince,
             ConfirmedMessages = topic.Confirmed,
             ConfirmationFailures = topic.ConfirmationFailures,
             MessagesPerSecond = window.Messages / 60d,
