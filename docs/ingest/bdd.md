@@ -161,6 +161,12 @@ Feature: 数据接入
     Then 每条文档解析为日志记录：_index 映射服务名与来源属性、@timestamp/log.level/trace.id 正确
     Then 响应为 ES 形状 {took, errors:false, items:[{index:{status:201}}]}
 
+  @INGEST-ES7 @auto:xunit
+  Scenario: ES Bulk 按行切片时保留配对和文档正文
+    Given NDJSON 使用 LF 或 CRLF，包含空行、转义字符或无尾换行
+    When 按原始请求的字符切片解析动作行与文档行
+    Then 保留动作顺序、索引和文档 ID，入队日志保留 JSON 正文，失败项仍能定位
+
   @INGEST-ES2 @auto:xunit
   Scenario: update/delete 返回 ES 形状错误项
     When NDJSON 含 update（带 doc 行）与 delete（无文档行）动作

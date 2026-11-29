@@ -18,11 +18,13 @@ public static class EsBulkParser
     public static EsBulkParseResult Parse(string ndjson, string? urlIndex = null)
     {
         var result = new EsBulkParseResult();
+        var payload = ndjson.AsMemory();
+        var lines = payload.Span.Split('\n');
         EsBulkItem? pending = null;
-        foreach (var rawLine in ndjson.Split('\n'))
+        while (lines.MoveNext())
         {
-            var line = rawLine.TrimEnd('\r');
-            if (string.IsNullOrWhiteSpace(line))
+            var line = payload[lines.Current].TrimEnd('\r');
+            if (line.Span.IsWhiteSpace())
             {
                 continue;
             }
@@ -46,7 +48,7 @@ public static class EsBulkParser
         return result;
     }
 
-    private static EsBulkItem ParseActionLine(EsBulkParseResult result, string line, string? urlIndex)
+    private static EsBulkItem ParseActionLine(EsBulkParseResult result, ReadOnlyMemory<char> line, string? urlIndex)
     {
         var item = new EsBulkItem();
         result.Items.Add(item);
@@ -74,7 +76,9 @@ public static class EsBulkParser
             var hasKnownAction = false;
             foreach (var property in root.EnumerateObject())
             {
-                var action = property.Name.ToLowerInvariant();
+                var action = property.NameEquals("index"u8) ? "index"
+                    : property.NameEquals("create"u8) ? "create"
+                    : property.Name.ToLowerInvariant();
                 if (action is not ("index" or "create" or "update" or "delete"))
                 {
                     continue;
@@ -139,7 +143,7 @@ public static class EsBulkParser
         }
     }
 
-    private static void CompleteWithDocument(EsBulkItem item, string line)
+    private static void CompleteWithDocument(EsBulkItem item, ReadOnlyMemory<char> line)
     {
         if (!item.Success && item.ErrorType != null)
         {
@@ -176,10 +180,10 @@ public static class EsBulkParser
                 TraceId = TryGetString(root, "trace.id"),
                 SpanId = TryGetString(root, "span.id"),
                 Source = item.Index,
-                AttributesJson = JsonSerializer.Serialize(new Dictionary<string, object?>(StringComparer.Ordinal)
+                AttributesJson = JsonSerializer.Serialize(new
                 {
-                    ["_index"] = item.Index,
-                    ["_id"] = item.DocumentId ?? string.Empty,
+                    _index = item.Index,
+                    _id = item.DocumentId ?? string.Empty,
                 }),
                 ResourceJson = null,
             };
