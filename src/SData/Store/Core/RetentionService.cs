@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using SData.Database;
+using SData.Database.Entities;
 using SData.Infra;
 using SData.Infra.Configuration;
 using SData.Settings;
@@ -125,8 +126,7 @@ public class RetentionService : BackgroundService
 
     private async Task DropAndExpireAsync(CancellationToken cancellationToken)
     {
-        var archived = await LoadArchivedRowsAsync(cancellationToken);
-        var expired = SelectExpiredColdObjects(archived);
+        var expired = await LoadExpiredColdObjectsAsync(cancellationToken);
         using (await _connectionManager.ChangeSourcesAsync(cancellationToken))
         {
             var (mqDays, _) = ArchiveService.ResolveRetention(DataDomain.Logs, _settingsProvider.GetRetention(), _systemOptions.DuckDb);
@@ -150,7 +150,16 @@ public class RetentionService : BackgroundService
             _ledgerCache.Suppress(expired.Select(item => item.ObjectKey));
         }
 
-        await ExpireColdObjectsAsync(expired, cancellationToken);
+        if (expired.Count != 0)
+        {
+            await ExpireColdObjectsAsync(expired, cancellationToken);
+        }
+
+        // 消化本轮已提交删除和以往遗留的隐藏项。无隐藏对象时，台账由 TTL 按需全量刷新。
+        if (_ledgerCache.HasSuppressedObjects)
+        {
+            await _ledgerCache.RefreshAsync(CancellationToken.None);
+        }
     }
 
     /// <summary>汇总表与指标总保留期一致；非正值表示永久保留.</summary>
@@ -169,53 +178,60 @@ public class RetentionService : BackgroundService
         }
     }
 
-    private async Task<List<ArchivedObject>> LoadArchivedRowsAsync(CancellationToken cancellationToken)
-    {
-        var list = new List<ArchivedObject>();
-        await using var scope = _scopeFactory.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-        var rows = await db.ColdArchives.Select(x => new { x.Id, x.Domain, x.Day, x.ObjectKey, x.S3EndpointKey }).ToListAsync(cancellationToken);
-        foreach (var row in rows)
-        {
-            list.Add(new ArchivedObject(row.Id, row.Domain, row.Day, row.ObjectKey, row.S3EndpointKey));
-        }
-
-        return list;
-    }
-
-    private List<ArchivedObject> SelectExpiredColdObjects(List<ArchivedObject> archived)
+    private async Task<List<ArchivedObject>> LoadExpiredColdObjectsAsync(CancellationToken cancellationToken)
     {
         var today = new DateTimeOffset(DateTimeOffset.UtcNow.UtcDateTime.Date, TimeSpan.Zero);
-        var expired = new List<ArchivedObject>();
         var retention = _settingsProvider.GetRetention();
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+        IQueryable<ColdArchiveEntity>? candidates = null;
+        foreach (var (domain, _) in ArchiveService.Domains)
+        {
+            var (hotDays, coldDays) = ArchiveService.ResolveRetention(domain, retention, _systemOptions.DuckDb);
+            if (coldDays <= 0)
+            {
+                continue;
+            }
+
+            var name = ArchiveService.DomainName(domain);
+            var cutoff = today.AddDays(-(hotDays + coldDays)).ToString(TimeTables.DayFormat, CultureInfo.InvariantCulture);
+            // UTC yyyyMMdd 可按字符串范围定位。保留下面的精确日期校验，避免误删历史错误格式。
+            var range = db.ColdArchives.FromSql($"""
+                SELECT * FROM "ColdArchives" WHERE "Domain" = {name} AND "Day" < {cutoff}
+                """);
+            candidates = candidates is null ? range : candidates.Concat(range);
+        }
+
+        if (candidates is null)
+        {
+            return [];
+        }
+
+        var rows = await candidates.Select(x => new ArchivedObject(x.Id, x.Domain, x.Day, x.ObjectKey, x.S3EndpointKey))
+            .ToListAsync(cancellationToken);
+        if (rows.Count == 0)
+        {
+            return rows;
+        }
+
+        var expired = new List<ArchivedObject>(rows.Count);
         var endpointKey = S3SecretBuilder.GetEndpointKey(_settingsProvider.GetS3().GetConfiguredEndpoint());
         var deferred = 0;
-        foreach (var item in archived)
+        foreach (var item in rows)
         {
-            var parsedDomain = ArchiveService.Domains.Select(x => x.Domain).Cast<DataDomain?>()
-                .FirstOrDefault(x => ArchiveService.DomainName(x!.Value) == item.Domain);
-            if (parsedDomain is not { } parsed)
+            if (!DateTimeOffset.TryParseExact(item.Day, TimeTables.DayFormat, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _))
             {
                 continue;
             }
 
-            var (hotDays, coldDays) = ArchiveService.ResolveRetention(parsed, retention, _systemOptions.DuckDb);
-            if (coldDays <= 0 || !DateTimeOffset.TryParseExact(item.Day, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var dayTime))
+            if (item.ObjectKey.StartsWith("s3://", StringComparison.Ordinal) &&
+                (endpointKey is null || endpointKey != item.S3EndpointKey))
             {
+                deferred++;
                 continue;
             }
 
-            if (dayTime.UtcDateTime.Date < today.AddDays(-(hotDays + coldDays)))
-            {
-                if (item.ObjectKey.StartsWith("s3://", StringComparison.Ordinal) &&
-                    (endpointKey is null || endpointKey != item.S3EndpointKey))
-                {
-                    deferred++;
-                    continue;
-                }
-
-                expired.Add(item);
-            }
+            expired.Add(item);
         }
 
         if (deferred != 0)
@@ -295,8 +311,6 @@ public class RetentionService : BackgroundService
             }
         }
 
-        // 始终刷新：也可收敛上轮主对象已删、台账提交失败后遗留的隐藏项。
-        await _ledgerCache.RefreshAsync(CancellationToken.None);
     }
 
     private async Task DropExpiredAsync(DataDomain domain, string prefix, CancellationToken cancellationToken)

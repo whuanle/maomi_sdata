@@ -9,12 +9,12 @@ namespace SData.Database.Sqlite;
 internal static class ColdArchiveLookupSchema
 {
     private const int BackfillPageSize = 512;
+    private const string CreateIndexPrefix = "CREATE INDEX ";
 
     internal static void Apply(DbConnection connection, string[] statements, ILogger logger)
     {
         var indexName = DatabaseContext.ColdArchiveBatchLookupIndexName;
-        var createIndex = Array.Find(statements, statement =>
-            statement.StartsWith($"CREATE INDEX \"{indexName}\" ON ", StringComparison.Ordinal));
+        var createIndex = FindIndexStatement(statements, indexName);
         if (createIndex is null)
         {
             return;
@@ -47,8 +47,19 @@ internal static class ColdArchiveLookupSchema
             logger.LogInformation("Schema reconcile: indexed cold archive batch lookup ({Rows} ledger rows)", updated);
         }
 
+        var expiryIndex = FindIndexStatement(statements, DatabaseContext.ColdArchiveExpiryIndexName);
+        if (expiryIndex is not null)
+        {
+            command.Parameters.Clear();
+            command.CommandText = "CREATE INDEX IF NOT EXISTS " + expiryIndex[CreateIndexPrefix.Length..];
+            command.ExecuteNonQuery();
+        }
+
         transaction.Commit();
     }
+
+    private static string? FindIndexStatement(string[] statements, string indexName) =>
+        Array.Find(statements, statement => statement.StartsWith($"{CreateIndexPrefix}\"{indexName}\" ON ", StringComparison.Ordinal));
 
     private static int Backfill(DbConnection connection, DbTransaction transaction)
     {

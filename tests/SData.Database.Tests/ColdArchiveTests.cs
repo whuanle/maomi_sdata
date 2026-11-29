@@ -135,6 +135,29 @@ public class ColdArchiveTests : IDisposable
             $"""SELECT COALESCE("lookup_batch_id", '<fallback>') AS "Value" FROM "ColdArchives" WHERE "Id" = {id}""").SingleAsync();
     }
 
+    [Fact]
+    public async Task SchemaReconcilerAddsExpiryIndexToExistingLedger()
+    {
+        const string indexName = "IX_ColdArchives_Domain_Day";
+        var created = await ColumnsAsync();
+        Assert.Equal(["Domain", "Day"], created);
+        await _dbContext.Database.ExecuteSqlRawAsync("""DROP INDEX "IX_ColdArchives_Domain_Day" """);
+        _dbContext.ColdArchives.Add(new ColdArchiveEntity
+        {
+            Domain = "logs", Day = "20210101", ObjectKey = "data/cold/logs/20210101.parquet", RowCount = 1,
+        });
+        await _dbContext.SaveChangesAsync();
+
+        SchemaReconciler.Apply(_dbContext, NullLogger.Instance);
+        SchemaReconciler.Apply(_dbContext, NullLogger.Instance);
+
+        Assert.Equal(created, await ColumnsAsync());
+        Assert.Equal("20210101", (await _dbContext.ColdArchives.AsNoTracking().SingleAsync()).Day);
+
+        Task<List<string>> ColumnsAsync() => _dbContext.Database.SqlQuery<string>(
+            $"""SELECT name AS "Value" FROM pragma_index_info({indexName}) ORDER BY seqno""").ToListAsync();
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
