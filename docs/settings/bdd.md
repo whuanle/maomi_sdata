@@ -199,6 +199,13 @@ Feature: 系统设置
     When 开关关闭并保存（endpoint 置空）
     Then 关闭冷层，归档回退本地 data/cold/ 目录
 
+  @SET-S57 @auto:xunit
+  Scenario: S3 读取客户端按已保存连接热更新
+    Given 一个 S3 下载正在旧端点进行，归档台账记录对象桶和键
+    When 保存新端点或轮换访问凭据
+    Then 新的下载和验存使用当前设置，已发出的下载可以完成
+    And 运行中改端点或关闭 S3 时保留待清理的归档对象及台账以待核对
+
   @SET-S4 @manual
   Scenario: S3 连接测试
     When admin 在 S3 卡片点「测试连接」（POST /api/settings/s3/test）
