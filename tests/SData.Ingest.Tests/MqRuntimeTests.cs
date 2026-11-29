@@ -60,6 +60,57 @@ public class MqRuntimeTests
     }
 
     [Fact]
+    public void UpdatesKeepRuleKeysAndConcurrentPersistenceWaitsIndependent()
+    {
+        const long id = 8_500_000_000_000_000_001;
+        const string rule = "a:b";
+        MqRuntime.Start(id, [(rule, "exact"), (rule, "prefix"), ("A:B", "exact")]);
+        MqRuntime.Connected(id);
+        try
+        {
+            Parallel.For(0, 128, index =>
+            {
+                var mode = index % 2 == 0 ? "exact" : "prefix";
+                MqRuntime.Received(id, rule, mode, rule, 11);
+                MqRuntime.Persisted(id, rule, mode, 2);
+                MqRuntime.ConfirmationPending(id, rule, mode, 1);
+                MqRuntime.Confirmed(id, rule, mode, 1);
+            });
+
+            var first = MqRuntime.BeginPersistence(id, rule, "exact");
+            var start = MqRuntime.Snapshot().Single(item => item.InstanceId == id).Topics[0].StageSince;
+            var second = MqRuntime.BeginPersistence(id, rule, "exact");
+            var current = MqRuntime.Snapshot().Single(item => item.InstanceId == id);
+            Assert.Collection(current.Topics, topic => AssertRule(topic, rule, "exact", 64),
+                topic => AssertRule(topic, rule, "prefix", 64), topic => AssertRule(topic, "A:B", "exact", 0));
+            Assert.Equal((2, start), (current.Topics[0].PendingPersistence, current.Topics[0].StageSince));
+            Assert.Equal(0, current.Topics[1].PendingPersistence);
+
+            MqRuntime.EndPersistence(id, rule, "exact", second);
+            var remaining = MqRuntime.Snapshot().Single(item => item.InstanceId == id).Topics[0];
+            Assert.Equal((1, start), (remaining.PendingPersistence, remaining.StageSince));
+
+            MqRuntime.EndPersistence(id, rule, "exact", first);
+            MqRuntime.EndPersistence(id, rule, "exact", first);
+            var released = MqRuntime.Snapshot().Single(item => item.InstanceId == id).Topics[0];
+            Assert.Equal(0, released.PendingPersistence);
+            Assert.Null(released.StageSince);
+            Assert.Equal(0, released.PendingConfirmation);
+        }
+        finally
+        {
+            MqRuntime.Remove(id);
+        }
+    }
+
+    private static void AssertRule(MqTopicRuntimeItem topic, string name, string mode, long messages)
+    {
+        Assert.Equal((name, mode), (topic.Name, topic.MatchMode));
+        Assert.Equal((messages, messages * 11, messages * 2, messages),
+            (topic.ReceivedMessages, topic.ReceivedBytes, topic.PersistedRecords, topic.ConfirmedMessages));
+    }
+
+    [Fact]
     public void UnknownJsonPreservesOriginalBodyAndReportsFailure()
     {
         const string json = """{"message":"must not disappear"}""";

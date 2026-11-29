@@ -68,7 +68,7 @@ public static class MqRuntime
         var entry = new Entry();
         foreach (var topic in topics)
         {
-            entry.Topics.TryAdd(Key(topic.Name, topic.MatchMode), new TopicEntry(topic.Name, topic.MatchMode));
+            entry.Topics.TryAdd((topic.Name, topic.MatchMode), new TopicEntry(topic.Name, topic.MatchMode));
         }
 
         Items[id] = entry;
@@ -130,8 +130,9 @@ public static class MqRuntime
     public static void Connected(long id) => SetState(id, "connected");
 
     public static void TopicState(long id, string name, string mode, string actualTopic, string state)
-        => Change(id, name, mode, topic =>
+        => Change(id, name, mode, (ActualTopic: actualTopic, State: state), static (topic, change) =>
         {
+            var (actualTopic, state) = change;
             topic.States[actualTopic] = state;
             if (state == "error")
             {
@@ -143,7 +144,7 @@ public static class MqRuntime
 
     public static void Matched(long id, string name, string mode, IEnumerable<string> actualTopics)
     {
-        Change(id, name, mode, topic =>
+        Change(id, name, mode, actualTopics, static (topic, actualTopics) =>
         {
             topic.Matched.Clear();
             topic.Matched.UnionWith(actualTopics);
@@ -152,8 +153,9 @@ public static class MqRuntime
 
     public static void Received(long id, string name, string mode, string actualTopic, int bytes)
     {
-        Change(id, name, mode, topic =>
+        Change(id, name, mode, (ActualTopic: actualTopic, Bytes: bytes), static (topic, state) =>
         {
+            var (actualTopic, bytes) = state;
             topic.Matched.Add(actualTopic);
             topic.Received++;
             topic.Bytes += bytes;
@@ -165,19 +167,27 @@ public static class MqRuntime
 
     public static string? ParseFailed(long id, string name, string mode, string code, string reason, string actualTopic)
     {
-        string? diagnosticId = null;
-        Change(id, name, mode, topic =>
+        if (!Items.TryGetValue(id, out var entry))
         {
+            return null;
+        }
+
+        lock (entry)
+        {
+            if (!entry.Topics.TryGetValue((name, mode), out var topic))
+            {
+                return null;
+            }
+
             Failure(topic, "parse", code, reason);
             var failure = topic.Failures["parse"];
             failure.ActualTopic = actualTopic;
-            diagnosticId = failure.Id;
-        });
-        return diagnosticId;
+            return failure.Id;
+        }
     }
 
     public static void Decoded(long id, string name, string mode, bool failed)
-        => Change(id, name, mode, topic =>
+        => Change(id, name, mode, failed, static (topic, failed) =>
         {
             if (failed) topic.ParseFailures++;
             else Recover(topic, "parse");
@@ -186,21 +196,21 @@ public static class MqRuntime
     public static Guid BeginPersistence(long id, string name, string mode)
     {
         var token = Guid.NewGuid();
-        Change(id, name, mode, topic =>
+        Change(id, name, mode, token, static (topic, token) =>
         {
             topic.PersistenceWaits[token] = DateTimeOffset.UtcNow;
             topic.InFlight = topic.PersistenceWaits.Count;
-            topic.PersistenceSince = topic.PersistenceWaits.Values.Min();
+            topic.PersistenceSince = Earliest(topic.PersistenceWaits.Values);
         });
         return token;
     }
 
     public static void EndPersistence(long id, string name, string mode, Guid token)
-        => Change(id, name, mode, topic =>
+        => Change(id, name, mode, token, static (topic, token) =>
         {
             topic.PersistenceWaits.Remove(token);
             topic.InFlight = topic.PersistenceWaits.Count;
-            topic.PersistenceSince = topic.PersistenceWaits.Values.Cast<DateTimeOffset?>().Min();
+            topic.PersistenceSince = Earliest(topic.PersistenceWaits.Values);
         });
 
     public static void ResetPending(long id)
@@ -217,21 +227,21 @@ public static class MqRuntime
     }
 
     public static void Blocked(long id, string name, string mode, Guid token)
-        => Change(id, name, mode, topic => topic.Blocked.TryAdd(token, DateTimeOffset.UtcNow));
+        => Change(id, name, mode, token, static (topic, token) => topic.Blocked.TryAdd(token, DateTimeOffset.UtcNow));
 
     public static void Unblocked(long id, string name, string mode, Guid token)
-        => Change(id, name, mode, topic => topic.Blocked.Remove(token));
+        => Change(id, name, mode, token, static (topic, token) => topic.Blocked.Remove(token));
 
     public static void PersistenceFailed(long id, string name, string mode, string code = "persistence_failed",
         string reason = "日志持久化失败，消息尚未确认")
-        => Change(id, name, mode, topic =>
+        => Change(id, name, mode, (Code: code, Reason: reason), static (topic, failure) =>
         {
             topic.PersistenceError = true;
-            Failure(topic, "persist", code, reason);
+            Failure(topic, "persist", failure.Code, failure.Reason);
         });
 
     public static void Persisting(long id, string name, string mode, int delta)
-        => Change(id, name, mode, topic =>
+        => Change(id, name, mode, delta, static (topic, delta) =>
         {
             if (delta > 0 && topic.InFlight == 0) topic.PersistenceSince = DateTimeOffset.UtcNow;
             topic.InFlight = Math.Max(0, topic.InFlight + delta);
@@ -239,7 +249,7 @@ public static class MqRuntime
         });
 
     public static void Persisted(long id, string name, string mode, int count)
-        => Change(id, name, mode, topic =>
+        => Change(id, name, mode, count, static (topic, count) =>
         {
             topic.PersistenceError = false;
             Recover(topic, "persist");
@@ -260,7 +270,7 @@ public static class MqRuntime
     }
 
     public static void Confirmed(long id, string name, string mode, int count)
-        => Change(id, name, mode, topic =>
+        => Change(id, name, mode, count, static (topic, count) =>
         {
             topic.Confirmed += count;
             topic.PendingConfirmation = Math.Max(0, topic.PendingConfirmation - count);
@@ -274,15 +284,15 @@ public static class MqRuntime
         });
 
     public static void ConfirmationFailed(long id, string name, string mode)
-        => Change(id, name, mode, topic =>
+        => Change(id, name, mode, "消息确认失败，可能发生重投递", static (topic, reason) =>
         {
             topic.ConfirmationFailures++;
-            topic.Error = "消息确认失败，可能发生重投递";
-            Failure(topic, "confirm", "confirmation_failed", topic.Error);
+            topic.Error = reason;
+            Failure(topic, "confirm", "confirmation_failed", reason);
         });
 
     public static void ConfirmationPending(long id, string name, string mode, int delta)
-        => Change(id, name, mode, topic =>
+        => Change(id, name, mode, delta, static (topic, delta) =>
         {
             if (delta > 0 && topic.PendingConfirmation == 0) topic.ConfirmationSince = DateTimeOffset.UtcNow;
             topic.PendingConfirmation = Math.Max(0, topic.PendingConfirmation + delta);
@@ -414,15 +424,27 @@ public static class MqRuntime
             failure.RecoveredAt = DateTimeOffset.UtcNow;
     }
 
-    private static string Key(string name, string mode) => mode + ":" + name;
-
-    private static void Change(long id, string name, string mode, Action<TopicEntry> action)
+    private static void Change<TState>(long id, string name, string mode, TState state, Action<TopicEntry, TState> action)
     {
         if (!Items.TryGetValue(id, out var entry)) return;
         lock (entry)
         {
-            if (entry.Topics.TryGetValue(Key(name, mode), out var topic)) action(topic);
+            if (entry.Topics.TryGetValue((name, mode), out var topic)) action(topic, state);
         }
+    }
+
+    private static DateTimeOffset? Earliest(Dictionary<Guid, DateTimeOffset>.ValueCollection times)
+    {
+        DateTimeOffset? earliest = null;
+        foreach (var time in times)
+        {
+            if (earliest is null || time < earliest)
+            {
+                earliest = time;
+            }
+        }
+
+        return earliest;
     }
 
     private static WindowBucket Bucket(TopicEntry topic, DateTimeOffset now)
@@ -492,14 +514,7 @@ public static class MqRuntime
 
     private static MqConsumptionDiagnostics CopyDiagnostics(TopicEntry topic, string connection)
     {
-        DateTimeOffset? blockedSince = null;
-        foreach (var since in topic.Blocked.Values)
-        {
-            if (blockedSince is null || since < blockedSince)
-            {
-                blockedSince = since;
-            }
-        }
+        var blockedSince = Earliest(topic.Blocked.Values);
 
         var stage = topic.InFlight > 0 || topic.PersistenceError ? "persist"
             : topic.PendingConfirmation > 0 || topic.Error != null ? "confirm"
@@ -553,7 +568,7 @@ public static class MqRuntime
         public string? Error { get; set; }
         public long LegacyPersisted { get; set; }
         public DateTimeOffset? LastPersistedAt { get; set; }
-        public Dictionary<string, TopicEntry> Topics { get; } = new(StringComparer.Ordinal);
+        public Dictionary<(string Name, string Mode), TopicEntry> Topics { get; } = new();
     }
 
     private sealed class TopicEntry(string name, string mode)
