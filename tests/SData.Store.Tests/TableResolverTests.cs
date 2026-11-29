@@ -218,7 +218,11 @@ public class TableResolverTests
     [Fact]
     public async Task Resolve_S3OnlyShard_StillResolvesS3Path()
     {
-        using var harness = new ResolverHarness();
+        using var harness = new ResolverHarness(options =>
+        {
+            options.S3.Endpoint = "http://127.0.0.1:1";
+            options.S3.Bucket = "bkt";
+        });
         var d1 = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
         var s3OnlyBatch = Guid.NewGuid().ToString("N");
         harness.Ledger.ColdArchives.Add(
@@ -335,7 +339,7 @@ public class TableResolverTests
             var objectStore = new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(options, NullLogger<S3ObjectStore>.Instance));
             var coldCache = new ColdCacheService(Settings, objectStore, NullLogger<ColdCacheService>.Instance);
             var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
-            Resolver = new TableResolver(Manager, options, Settings, ledgerCache, coldCache, resolverLogger ?? NullLogger<TableResolver>.Instance);
+            Resolver = new TableResolver(Manager, ledgerCache, coldCache, resolverLogger ?? NullLogger<TableResolver>.Instance);
         }
 
         /// <inheritdoc/>

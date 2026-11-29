@@ -192,7 +192,7 @@ public class QueryDslExecutorTests
             var objectStore = new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(options, NullLogger<S3ObjectStore>.Instance));
             var coldCache = new ColdCacheService(settings, objectStore, NullLogger<ColdCacheService>.Instance);
             var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
-            Executor = new QueryDslExecutorService(Manager, settings, new TableResolver(Manager, options, settings, ledgerCache, coldCache, NullLogger<TableResolver>.Instance));
+            Executor = new QueryDslExecutorService(Manager, settings, new TableResolver(Manager, ledgerCache, coldCache, NullLogger<TableResolver>.Instance));
         }
 
         /// <inheritdoc/>

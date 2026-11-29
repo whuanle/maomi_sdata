@@ -512,7 +512,7 @@ namespace SData.Store.Tests;
             var coldCache = new ColdCacheService(settings, objectStore, NullLogger<ColdCacheService>.Instance);
             var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
             LedgerCache = ledgerCache;
-            Resolver = new TableResolver(Manager, options, settings, ledgerCache, coldCache, NullLogger<TableResolver>.Instance);
+            Resolver = new TableResolver(Manager, ledgerCache, coldCache, NullLogger<TableResolver>.Instance);
             Archive = new ArchiveService(Manager, options, settings, ledgerCache, scopeFactory, NullLogger<ArchiveService>.Instance);
             Retention = new RetentionService(Manager, options, settings, objectStore, coldCache, ledgerCache, scopeFactory, NullLogger<RetentionService>.Instance);
             Settings = settings;

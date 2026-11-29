@@ -1,9 +1,7 @@
 using System.Collections.Concurrent;
-using Microsoft.Extensions.DependencyInjection;
+using DuckDB.NET.Data;
 using Microsoft.Extensions.Logging;
 using SData.Infra;
-using SData.Infra.Configuration;
-using SData.Settings;
 using SData.Store.QueryDsl;
 
 namespace SData.Store.Core;
@@ -36,19 +34,17 @@ public sealed class TableResolver : ITableResolver
     internal static readonly TimeSpan LocalColdEmptyTtl = TimeSpan.FromSeconds(60);
 
     private readonly DuckDbConnectionManager _connectionManager;
-    private readonly SystemOptions _systemOptions;
-    private readonly ISystemSettingsProvider _settingsProvider;
     private readonly ColdLedgerCache _ledgerCache;
     private readonly ColdCacheService _coldCache;
     private readonly ILogger<TableResolver> _logger;
 
     /// <summary>
-    /// 兜底通配验存缓存（键 = S3 配置指纹 + 域文件夹，配置变更自动换键）：
+    /// 兜底通配验存缓存（键 = 数据域，结果仅在当前 S3 路由版本有效）：
     /// HasFiles true=有对象 / false=零命中 / null=验存异常（熔断）。
     /// 探测发生在查询请求路径上，S3 故障时一次探测可能拖住整次查询——
     /// 按窗口缓存探测结果，每个窗口每域最多触碰一次 S3.
     /// </summary>
-    private readonly ConcurrentDictionary<string, (bool? HasFiles, DateTimeOffset ExpiresAt)> _globProbes = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<DataDomain, (long Generation, bool? HasFiles, DateTimeOffset ExpiresAt)> _globProbes = new();
 
     /// <summary>
     /// 本地冷存目录"无归档对象"判定缓存（键 = 目录路径）：无冷层部署下省掉每查询 2 次目录 syscall；
@@ -60,16 +56,12 @@ public sealed class TableResolver : ITableResolver
     /// Initializes a new instance of the <see cref="TableResolver"/> class.
     /// </summary>
     /// <param name="connectionManager">连接管理器.</param>
-    /// <param name="systemOptions">系统配置（S3 段）.</param>
-    /// <param name="settingsProvider">运行时系统设置（S3 热生效）.</param>
     /// <param name="ledgerCache">台账内存镜像.</param>
     /// <param name="coldCache">冷数据本地缓存.</param>
     /// <param name="logger">日志.</param>
-    public TableResolver(DuckDbConnectionManager connectionManager, SystemOptions systemOptions, ISystemSettingsProvider settingsProvider, ColdLedgerCache ledgerCache, ColdCacheService coldCache, ILogger<TableResolver> logger)
+    public TableResolver(DuckDbConnectionManager connectionManager, ColdLedgerCache ledgerCache, ColdCacheService coldCache, ILogger<TableResolver> logger)
     {
         _connectionManager = connectionManager;
-        _systemOptions = systemOptions;
-        _settingsProvider = settingsProvider;
         _ledgerCache = ledgerCache;
         _coldCache = coldCache;
         _logger = logger;
@@ -98,7 +90,7 @@ public sealed class TableResolver : ITableResolver
             _ => throw new ArgumentOutOfRangeException(nameof(domain)),
         };
 
-        var ledger = await _ledgerCache.GetAsync(ArchiveService.DomainName(domain), cancellationToken);
+        var (ledger, hasLedger) = await _ledgerCache.GetSnapshotAsync(ArchiveService.DomainName(domain), cancellationToken);
         foreach (var table in _connectionManager.GetManagedTables(prefix).Where(TimeTables.IsArchive))
         {
             if (ledger.Any(entry => entry.ObjectKey.Replace("\\", "/").Contains("/" + TimeTables.ArchiveId(table) + "/", StringComparison.Ordinal)))
@@ -108,9 +100,9 @@ public sealed class TableResolver : ITableResolver
         }
 
         var local = _connectionManager.GetDayTables(prefix, from, to);
-        var coldFiles = await ResolveColdFilesAsync(domain, from, to, searchKeyword, cancellationToken);
-        var hasLedger = await _ledgerCache.HasEntriesAsync(ArchiveService.DomainName(domain), cancellationToken);
-        var coldGlobs = !hasLedger && coldFiles.Count == 0 ? await ResolveFallbackGlobsAsync(domain, cancellationToken) : new List<string>();
+        var s3Route = _connectionManager.AppliedS3Route;
+        var coldFiles = await ResolveColdFilesAsync(ledger, s3Route, domain, from, to, searchKeyword, cancellationToken);
+        var coldGlobs = !hasLedger ? await ResolveFallbackGlobsAsync(domain, s3Route, cancellationToken) : new List<string>();
         return new ResolvedTables(local, coldGlobs) { ColdFiles = coldFiles };
     }
 
@@ -119,9 +111,13 @@ public sealed class TableResolver : ITableResolver
     /// 双写并存（T512）：同一分片的本地与 S3 两行台账派生相同 ShardName——两遍扫描，本地键恒收录（绝对路径直读），
     /// S3 键仅兜底无本地副本的分片（缓存命中/直读+预热），防同分片重复扫描出重复行、双写分片零 S3 依赖.
     /// </summary>
-    private async Task<List<string>> ResolveColdFilesAsync(DataDomain domain, DateTimeOffset from, DateTimeOffset to, string? searchKeyword, CancellationToken cancellationToken)
+    private async Task<List<string>> ResolveColdFilesAsync(IReadOnlyList<ColdLedgerCache.ShardEntry> ledger, DuckDbConnectionManager.S3Route? s3Route, DataDomain domain, DateTimeOffset from, DateTimeOffset to, string? searchKeyword, CancellationToken cancellationToken)
     {
-        var ledger = await _ledgerCache.GetAsync(ArchiveService.DomainName(domain), cancellationToken);
+        if (ledger.Count == 0)
+        {
+            return [];
+        }
+
         bool InWindow(ColdLedgerCache.ShardEntry entry)
         {
             return entry.RowCount > 0 && entry.Day.AddDays(1) > from && entry.Day < to;
@@ -143,12 +139,13 @@ public sealed class TableResolver : ITableResolver
 
         foreach (var entry in ledger)
         {
-            if (!InWindow(entry) || !entry.ObjectKey.StartsWith("s3://", StringComparison.Ordinal) || !resolved.Add(entry.ShardName))
+            if (s3Route is null || !InWindow(entry) || !s3Route.ContainsObject(entry.ObjectKey) ||
+                (entry.S3EndpointKey is not null && entry.S3EndpointKey != s3Route.EndpointKey) || !resolved.Add(entry.ShardName))
             {
-                continue; // 已有本地副本（双写）或同分片重复行：跳过 S3
+                continue;
             }
 
-            var cached = _coldCache.TryGetLocalPath(entry.ObjectKey);
+            var cached = _coldCache.TryGetLocalPath(entry.ObjectKey, s3Route.Endpoint);
             if (cached != null)
             {
                 entries.Add((entry.ShardName, cached));
@@ -157,7 +154,7 @@ public sealed class TableResolver : ITableResolver
             {
                 // S3 直读 + fire-and-forget 后台预热（本轮查询直读，下轮命中本地）
                 entries.Add((entry.ShardName, entry.ObjectKey));
-                _coldCache.Warm(entry.ObjectKey);
+                _coldCache.Warm(entry.ObjectKey, s3Route.Endpoint);
             }
         }
 
@@ -221,17 +218,16 @@ public sealed class TableResolver : ITableResolver
     /// S3 通配输出前先经 glob() 验存（零命中/验存失败一律跳过冷层分支，保证本地查询可用），
     /// 探测结果按窗口缓存（命中 60s / 零命中 30s / 异常熔断 5min），窗口内不触碰 S3.
     /// </summary>
-    private async Task<List<string>> ResolveFallbackGlobsAsync(DataDomain domain, CancellationToken cancellationToken)
+    private async Task<List<string>> ResolveFallbackGlobsAsync(DataDomain domain, DuckDbConnectionManager.S3Route? s3Route, CancellationToken cancellationToken)
     {
         var globs = new List<string>();
-        var s3 = _settingsProvider.GetS3();
-        if (!string.IsNullOrWhiteSpace(s3.Endpoint) && !string.IsNullOrWhiteSpace(s3.Bucket))
+        if (s3Route is not null)
         {
-            var prefixPath = string.IsNullOrWhiteSpace(s3.Prefix) ? string.Empty : s3.Prefix.TrimEnd('/') + "/";
-            var glob = $"s3://{s3.Bucket}/{prefixPath}{DomainFolder(domain)}/*[0-9].parquet";
-            var fingerprint = $"{s3.Endpoint}|{s3.Bucket}|{s3.Prefix}|{DomainFolder(domain)}";
+            var prefixPath = string.IsNullOrWhiteSpace(s3Route.Prefix) ? string.Empty : s3Route.Prefix.TrimEnd('/') + "/";
+            var glob = $"s3://{s3Route.Bucket}/{prefixPath}{DomainFolder(domain)}/*[0-9].parquet";
+            var generation = _connectionManager.S3SourceGeneration;
             var now = DateTimeOffset.UtcNow;
-            if (_globProbes.TryGetValue(fingerprint, out var probe) && probe.ExpiresAt > now)
+            if (_globProbes.TryGetValue(domain, out var probe) && probe.Generation == generation && probe.ExpiresAt > now)
             {
                 // 缓存窗口内不再触碰 S3：命中=带通配；零命中/熔断=直接跳过冷层（S3 故障每次窗口最多探测一次，不逐查询付延迟）
                 if (probe.HasFiles == true)
@@ -245,16 +241,16 @@ public sealed class TableResolver : ITableResolver
             var hasFiles = await ProbeGlobAsync(glob, cancellationToken);
             if (hasFiles == true)
             {
-                _globProbes[fingerprint] = (true, now + ProbeHitTtl);
+                _globProbes[domain] = (generation, true, now + ProbeHitTtl);
                 globs.Add(glob);
             }
             else if (hasFiles == false)
             {
-                _globProbes[fingerprint] = (false, now + ProbeEmptyTtl);
+                _globProbes[domain] = (generation, false, now + ProbeEmptyTtl);
             }
             else
             {
-                _globProbes[fingerprint] = (null, now + ProbeBrokenTtl);
+                _globProbes[domain] = (generation, null, now + ProbeBrokenTtl);
             }
 
             return globs;
@@ -284,16 +280,15 @@ public sealed class TableResolver : ITableResolver
     /// S3 通配验存：glob() 至少命中 1 个对象返回 true，零命中返回 false，验存异常返回 null（熔断态）.
     /// glob 与 read_parquet 同引擎同 SECRET，验存结果与后续查询视角一致；零命中记 Debug；
     /// 端点不可达/鉴权错误/桶不存在等验存异常记 Warning（fail-open）——S3 配置问题在归档写入路径仍显性失败，
-    /// 不应连累本地天表查询。通配值来自 S3 配置（管理员配置，非终端用户输入），单引号转义防 SQL 结构破坏
-    /// （与冷层路径拼接同一惯例，见表占位符展开处）.
+    /// 不应连累本地天表查询。通配值来自已生效的 S3 配置.
     /// </summary>
     private async Task<bool?> ProbeGlobAsync(string glob, CancellationToken cancellationToken)
     {
         try
         {
             var count = await _connectionManager.QueryAsync(
-                $"SELECT count(*) FROM glob('{glob.Replace("'", "''")}')",
-                null,
+                "SELECT count(*) FROM glob($path)",
+                [new DuckDBParameter("path", glob)],
                 async reader =>
                 {
                     await reader.ReadAsync(cancellationToken);

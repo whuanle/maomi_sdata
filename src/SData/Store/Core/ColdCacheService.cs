@@ -63,9 +63,11 @@ public sealed class ColdCacheService : BackgroundService
     /// </summary>
     /// <param name="objectKey">归档对象键.</param>
     /// <returns>本地缓存路径或 null.</returns>
-    public string? TryGetLocalPath(string objectKey)
+    public string? TryGetLocalPath(string objectKey) => TryGetLocalPath(objectKey, null);
+
+    internal string? TryGetLocalPath(string objectKey, string? s3Endpoint)
     {
-        if (!_settings.IsColdCacheEnabled() || GetCacheIdentity(objectKey) is not { } identity)
+        if (!_settings.IsColdCacheEnabled() || GetCacheIdentity(objectKey, s3Endpoint) is not { } identity)
         {
             return null;
         }
@@ -108,9 +110,11 @@ public sealed class ColdCacheService : BackgroundService
     /// 后台预热（fire-and-forget）：已命中或未启用时直接返回，否则入队等待串行下载.
     /// </summary>
     /// <param name="objectKey">归档对象键.</param>
-    public void Warm(string objectKey)
+    public void Warm(string objectKey) => Warm(objectKey, null);
+
+    internal void Warm(string objectKey, string? s3Endpoint)
     {
-        if (!_settings.IsColdCacheEnabled() || GetCacheIdentity(objectKey) is not { } identity || !_pendingWarms.TryAdd(identity, 0))
+        if (!_settings.IsColdCacheEnabled() || GetCacheIdentity(objectKey, s3Endpoint) is not { } identity || !_pendingWarms.TryAdd(identity, 0))
         {
             return;
         }
@@ -287,7 +291,7 @@ public sealed class ColdCacheService : BackgroundService
         }
     }
 
-    private CacheIdentity? GetCacheIdentity(string objectKey) => _objectStore.GetCacheSource(objectKey) is { } source
+    private CacheIdentity? GetCacheIdentity(string objectKey, string? s3Endpoint = null) => (s3Endpoint ?? _objectStore.GetCacheSource(objectKey)) is { } source
         ? new CacheIdentity(objectKey, source) : null;
 
     internal static string GetCachePath(string objectKey) => GetCachePath(new CacheIdentity(objectKey, string.Empty));

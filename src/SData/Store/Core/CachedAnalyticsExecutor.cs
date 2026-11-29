@@ -19,14 +19,21 @@ public class CachedAnalyticsExecutor : IAnalyticsExecutor
 
     private readonly IAnalyticsExecutor _inner;
     private readonly MemoryCache _cache;
+    private readonly Func<long> _readS3Generation;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CachedAnalyticsExecutor"/> class.
     /// </summary>
     /// <param name="inner">内层执行器.</param>
     public CachedAnalyticsExecutor(IAnalyticsExecutor inner)
+        : this(inner, static () => 0)
+    {
+    }
+
+    internal CachedAnalyticsExecutor(IAnalyticsExecutor inner, Func<long> readS3Generation)
     {
         _inner = inner;
+        _readS3Generation = readS3Generation;
         _cache = new MemoryCache(new MemoryCacheOptions
         {
             SizeLimit = CacheMaxEntries,
@@ -50,7 +57,8 @@ public class CachedAnalyticsExecutor : IAnalyticsExecutor
             return await _inner.ExecuteSearchAsync(sql, from, to, rowLimit, parameters, cancellationToken);
         }
 
-        var key = JsonSerializer.Serialize(new
+        var generation = _readS3Generation();
+        var queryKey = JsonSerializer.Serialize(new
         {
             sql,
             from = from.UtcTicks,
@@ -58,13 +66,14 @@ public class CachedAnalyticsExecutor : IAnalyticsExecutor
             rowLimit,
             parameters,
         }, JsonOpts);
-        if (_cache.TryGetValue(key, out AnalyticsQueryResult? cached) && cached != null)
+        var key = (generation, queryKey);
+        if (_cache.TryGetValue(key, out AnalyticsQueryResult? cached) && cached != null && generation == _readS3Generation())
         {
             return cached;
         }
 
         var result = await _inner.ExecuteSearchAsync(sql, from, to, rowLimit, parameters, cancellationToken);
-        if (result.Rows.Count <= CacheMaxRows)
+        if (result.Rows.Count <= CacheMaxRows && generation == _readS3Generation())
         {
             _cache.Set(key, result, new MemoryCacheEntryOptions
             {

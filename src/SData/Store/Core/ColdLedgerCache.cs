@@ -18,7 +18,7 @@ public sealed class ColdLedgerCache
     public static readonly TimeSpan Ttl = TimeSpan.FromMinutes(5);
 
     /// <summary>单域台账条目（day = 过期桶；shardName = 分片名；rowCount = 归档行数，0 = 空表无对象）.</summary>
-    public sealed record ShardEntry(DateTimeOffset Day, string ShardName, string ObjectKey, long RowCount);
+    public sealed record ShardEntry(DateTimeOffset Day, string ShardName, string ObjectKey, long RowCount, string? S3EndpointKey = null);
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<ColdLedgerCache> _logger;
@@ -45,6 +45,10 @@ public sealed class ColdLedgerCache
     /// <param name="cancellationToken">取消.</param>
     /// <returns>条目列表（可能为空）.</returns>
     public async Task<IReadOnlyList<ShardEntry>> GetAsync(string domainName, CancellationToken cancellationToken = default)
+        => (await GetSnapshotAsync(domainName, cancellationToken)).Entries;
+
+    /// <summary>同一快照返回可见条目，以及是否有包含暂时隐藏记录的域台账.</summary>
+    internal async Task<(IReadOnlyList<ShardEntry> Entries, bool HasEntries)> GetSnapshotAsync(string domainName, CancellationToken cancellationToken)
     {
         if (IsStale)
         {
@@ -52,24 +56,8 @@ public sealed class ColdLedgerCache
         }
 
         return _snapshot.TryGetValue(domainName, out var list)
-            ? FilterSuppressed(list)
-            : Array.Empty<ShardEntry>();
-    }
-
-    /// <summary>
-    /// 判断域台账是否有条目（含保留任务正在删除、暂时隐藏的条目）.
-    /// </summary>
-    /// <param name="domainName">域名.</param>
-    /// <param name="cancellationToken">取消.</param>
-    /// <returns>台账至少一条时返回 true.</returns>
-    internal async Task<bool> HasEntriesAsync(string domainName, CancellationToken cancellationToken = default)
-    {
-        if (IsStale)
-        {
-            await ReloadAsync(cancellationToken);
-        }
-
-        return _snapshot.TryGetValue(domainName, out var list) && list.Count > 0;
+            ? (FilterSuppressed(list), list.Count > 0)
+            : (Array.Empty<ShardEntry>(), false);
     }
 
     /// <summary>保留删除开始前隐藏对象，防止锁外删除时新查询解析到即将过期的对象.</summary>
@@ -112,7 +100,7 @@ public sealed class ColdLedgerCache
             await using var scope = _scopeFactory.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
             var rows = await db.ColdArchives
-                .Select(x => new { x.Domain, x.Day, x.ObjectKey, x.RowCount })
+                .Select(x => new { x.Domain, x.Day, x.ObjectKey, x.RowCount, x.S3EndpointKey })
                 .ToListAsync(cancellationToken);
 
             var snapshot = new Dictionary<string, List<ShardEntry>>(StringComparer.Ordinal);
@@ -135,7 +123,7 @@ public sealed class ColdLedgerCache
                     snapshot[row.Domain] = list;
                 }
 
-                list.Add(new ShardEntry(day, shardName, row.ObjectKey, row.RowCount));
+                list.Add(new ShardEntry(day, shardName, row.ObjectKey, row.RowCount, row.S3EndpointKey));
             }
 
             foreach (var list in snapshot.Values)
