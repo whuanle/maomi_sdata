@@ -31,6 +31,7 @@
 | @INGEST-G2 | `OtlpGrpcIntegrationTests.Export_BufferFull_ReportsPartialSuccess` | 通过（2026-11-15） |
 | @INGEST-G3 | `OtlpGrpcIntegrationTests.BuiltinGrpcPort_ServesGrpc`（ApplyListeners 内置 4317 端口 h2c） | 通过（2026-11-15） |
 | @INGEST-G4 | OTel Collector gRPC 直连 e2e | e2e 待集成窗（见 configs/otel-collector-example.yaml） |
+| @INGEST-G5 | `OtlpGrpcDecodedRequestTests.Export_PreservesDecodedFieldsAndReportsRejectionsForEachSignal`（h2c + 真实接入缓冲） | 2026-11-30 本地 Monitor 83/83；154 Linux 通过 82 项，跳过 1 项 macOS 专属测试。三信号均覆盖字段和部分成功计数 |
 | @INGEST-AUTH1 | `IngestApiKeyFilterTests`（三态提取 6 例 + 401/放行语义） | 通过（2026-11-15） |
 | @INGEST-MQ1 | `MqLogDecoderTests`（otlp-proto/otlp-json/json/raw + json 字段映射、来源打标、RFC3339 嗅探） | 通过（2026-11-17，Ingest.Tests 64/64） |
 | @INGEST-MQ2 / @INGEST-MQ11 / @INGEST-MQ13 / @INGEST-MQ15 | `MqMessageBlockingTests`（坏格式/空载荷/空结果/部分失败阻塞、原载荷重试、取消及提交前不确认） | 2026-11-20：专项17/17、Ingest全量129/129通过；旧版原文保底确认语义已废止，真实broker故障注入未执行；其余结果见 [Monitor验证](../monitor/tdd.md) |
