@@ -10,13 +10,18 @@ namespace SData.Store;
 /// </summary>
 public class MetricStore : IMetricStore
 {
-    // 每种原始标签文本只生成一次归并键。等价对象使用同一个原始文本作为响应标签。
+    // 每种原始标签文本只生成一次归并键。别名表只包含存在多种写法的标签组。
     private const string LabelAliases = """
-        label_aliases AS (
-            SELECT labels, min(labels) OVER (PARTITION BY coalesce(
-                try(to_json(map_from_entries(list_sort(map_entries(labels::JSON::MAP(VARCHAR, JSON)))))::VARCHAR),
-                labels)) AS series_labels
-            FROM (SELECT DISTINCT labels FROM selected)
+        label_aliases AS MATERIALIZED (
+            SELECT unnest(spellings) AS labels, series_labels
+            FROM (
+                SELECT list(labels) AS spellings, min(labels) AS series_labels
+                FROM (SELECT DISTINCT labels FROM selected)
+                GROUP BY coalesce(
+                    try(to_json(map_from_entries(list_sort(map_entries(labels::JSON::MAP(VARCHAR, JSON)))))::VARCHAR),
+                    labels)
+                HAVING count(*) > 1
+            )
         )
         """;
 
@@ -99,9 +104,11 @@ public class MetricStore : IMetricStore
         AddLabelFilters(query.Labels, parameters, where);
 
         var union = QueryDslCompiler.BuildBranchUnion(resolved, "name, labels, ts, value");
-        var (partial, aggregate) = MergeableSeriesAggregation(query.Aggregation);
+        var (partial, single, merged) = SeriesAggregations(query.Aggregation);
         // p95 必须使用分桶内的原始值，其他聚合可以先收缩到每种原始标签和时间桶。
-        var group = query.Aggregation == MetricAggregation.P95 ? string.Empty : "GROUP BY 1, 2";
+        var needsRawSamples = query.Aggregation == MetricAggregation.P95;
+        var group = needsRawSamples ? string.Empty : "GROUP BY 1, 2";
+        var groupSingle = needsRawSamples ? "GROUP BY labels, bucket" : string.Empty;
         var sql = $$"""
             WITH selected AS MATERIALIZED (
                 SELECT coalesce(labels, '{}') AS labels, (epoch_ms(ts) // $stepMs) * $stepMs AS bucket, {{partial}}
@@ -109,8 +116,12 @@ public class MetricStore : IMetricStore
                 WHERE {{string.Join(" AND ", where)}}
                 {{group}}
             ), {{LabelAliases}}
-            SELECT series_labels, bucket, CAST({{aggregate}} AS DOUBLE) AS value
-            FROM selected JOIN label_aliases USING (labels)
+            SELECT labels, bucket, CAST({{single}} AS DOUBLE) AS value
+            FROM selected ANTI JOIN label_aliases USING (labels)
+            {{groupSingle}}
+            UNION ALL
+            SELECT series_labels, bucket, CAST({{merged}} AS DOUBLE) AS value
+            FROM selected INNER JOIN label_aliases USING (labels)
             GROUP BY series_labels, bucket
             ORDER BY bucket
             """;
@@ -156,24 +167,24 @@ public class MetricStore : IMetricStore
                 FROM {{TimeTables.Rollup1hTable}}
                 WHERE {{string.Join(" AND ", where)}}
             ), {{LabelAliases}}
-            SELECT series_labels, bucket, CAST({{aggregation}} AS DOUBLE) AS value
-            FROM selected JOIN label_aliases USING (labels)
-            GROUP BY series_labels, bucket
+            SELECT coalesce(series_labels, labels) AS series_key, bucket, CAST({{aggregation}} AS DOUBLE) AS value
+            FROM selected LEFT JOIN label_aliases USING (labels)
+            GROUP BY series_key, bucket
             ORDER BY bucket
             """;
 
         return await ReadSeriesAsync(sql, parameters, name, cancellationToken);
     }
 
-    private static (string Partial, string Aggregate) MergeableSeriesAggregation(MetricAggregation aggregation) => aggregation switch
+    private static (string Partial, string Single, string Merged) SeriesAggregations(MetricAggregation aggregation) => aggregation switch
     {
-        MetricAggregation.Sum => ("sum(value) AS subtotal", "sum(subtotal)"),
-        MetricAggregation.Count => ("count(value) AS n", "sum(n)"),
-        MetricAggregation.Min => ("min(value) AS extreme", "min(extreme)"),
-        MetricAggregation.Max => ("max(value) AS extreme", "max(extreme)"),
-        MetricAggregation.Last => ("arg_max(value, ts) AS latest, max(ts) FILTER (WHERE value IS NOT NULL) AS latest_ts", "arg_max(latest, latest_ts)"),
-        MetricAggregation.P95 => ("value", AggExpression(aggregation, "value")),
-        _ => ("sum(value) AS subtotal, count(value) AS n", "sum(subtotal) / NULLIF(sum(n), 0)"),
+        MetricAggregation.Sum => ("sum(value) AS subtotal", "subtotal", "sum(subtotal)"),
+        MetricAggregation.Count => ("count(value) AS n", "n", "sum(n)"),
+        MetricAggregation.Min => ("min(value) AS extreme", "extreme", "min(extreme)"),
+        MetricAggregation.Max => ("max(value) AS extreme", "extreme", "max(extreme)"),
+        MetricAggregation.Last => ("arg_max(value, ts) AS latest, max(ts) FILTER (WHERE value IS NOT NULL) AS latest_ts", "latest", "arg_max(latest, latest_ts)"),
+        MetricAggregation.P95 => ("value", AggExpression(aggregation, "value"), AggExpression(aggregation, "value")),
+        _ => ("sum(value) AS subtotal, count(value) AS n", "subtotal / NULLIF(n, 0)", "sum(subtotal) / NULLIF(sum(n), 0)"),
     };
 
     private static void AddLabelFilters(IReadOnlyDictionary<string, string> requested, List<DuckDBParameter> parameters, List<string> where)
