@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text.Json;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -99,7 +100,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
 
     private async Task ReconcileCoreAsync()
     {
-        Dictionary<long, (MqInstanceOptions Instance, string Fingerprint)> desired;
+        Dictionary<long, (MqInstanceOptions Instance, byte[] Fingerprint)> desired;
         List<MqInstanceOptions> configured;
         try
         {
@@ -112,7 +113,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             else
             {
                 configured = instances;
-                desired = ComputeDesired(configured);
+                desired = ComputeDesiredWithUtf8Fingerprints(configured);
                 _savedConfiguration = revision is null ? null : new(revision, configured, desired);
             }
         }
@@ -131,7 +132,9 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
 
         foreach (var id in _running.Keys.ToList())
         {
-            if (desired.TryGetValue(id, out var target) && target.Fingerprint == _running[id].Fingerprint && !_running[id].Task.IsCompleted && !_running[id].Cts.IsCancellationRequested)
+            var current = _running[id];
+            if (desired.TryGetValue(id, out var target) && target.Fingerprint.AsSpan().SequenceEqual(current.Fingerprint)
+                && !current.Task.IsCompleted && !current.Cts.IsCancellationRequested)
             {
                 continue;
             }
@@ -163,8 +166,12 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     /// <param name="instances">实例列表.</param>
     /// <returns>期望运行集.</returns>
     public static Dictionary<long, (MqInstanceOptions Instance, string Fingerprint)> ComputeDesired(List<MqInstanceOptions> instances)
+        => ComputeDesired(instances, static instance => JsonSerializer.Serialize(instance, JsonOptions));
+
+    private static Dictionary<long, (MqInstanceOptions Instance, TFingerprint Fingerprint)> ComputeDesired<TFingerprint>(
+        List<MqInstanceOptions> instances, Func<MqInstanceOptions, TFingerprint> fingerprint)
     {
-        var desired = new Dictionary<long, (MqInstanceOptions, string)>();
+        var desired = new Dictionary<long, (MqInstanceOptions, TFingerprint)>();
         foreach (var instance in instances)
         {
             if (!IsRunnable(instance))
@@ -172,10 +179,32 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
                 continue;
             }
 
-            desired[instance.Id] = (instance, JsonSerializer.Serialize(instance, JsonOptions));
+            desired[instance.Id] = (instance, fingerprint(instance));
         }
 
         return desired;
+    }
+
+    private Dictionary<long, (MqInstanceOptions Instance, byte[] Fingerprint)> ComputeDesiredWithUtf8Fingerprints(
+        List<MqInstanceOptions> instances)
+    {
+        if (instances.Count == 0)
+        {
+            return [];
+        }
+
+        var buffer = new ArrayBufferWriter<byte>();
+        using var writer = new Utf8JsonWriter(buffer);
+        return ComputeDesired(instances, instance =>
+        {
+            buffer.ResetWrittenCount();
+            writer.Reset();
+            JsonSerializer.Serialize(writer, instance, MqInstanceFingerprintJsonContext.Default.MqInstanceOptions);
+            writer.Flush();
+            return _running.TryGetValue(instance.Id, out var current) && buffer.WrittenSpan.SequenceEqual(current.Fingerprint)
+                ? current.Fingerprint
+                : buffer.WrittenSpan.ToArray();
+        });
     }
 
     /// <summary>
@@ -208,7 +237,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             .ToList();
     }
 
-    private void LaunchConsumer(long id, MqInstanceOptions instance, string fingerprint)
+    private void LaunchConsumer(long id, MqInstanceOptions instance, byte[] fingerprint)
     {
         if (!_consumerEntries.TryGetValue(instance.Type, out var entry))
         {
@@ -283,14 +312,14 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     }
 
     private sealed record SavedConfiguration(object Revision, List<MqInstanceOptions> Configured,
-        Dictionary<long, (MqInstanceOptions Instance, string Fingerprint)> Desired);
+        Dictionary<long, (MqInstanceOptions Instance, byte[] Fingerprint)> Desired);
 
     /// <summary>
     /// 单实例运行态：配置指纹 + 消费任务 + 取消令牌.
     /// </summary>
-    private sealed class ConsumerHandle(string fingerprint, Task task, CancellationTokenSource cts)
+    private sealed class ConsumerHandle(byte[] fingerprint, Task task, CancellationTokenSource cts)
     {
-        public string Fingerprint { get; } = fingerprint;
+        public byte[] Fingerprint { get; } = fingerprint;
 
         public Task Task { get; } = task;
 

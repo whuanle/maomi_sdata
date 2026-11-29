@@ -320,6 +320,13 @@ Feature: 数据接入
     Then 配置未变时复用期望实例集，原样保存保留现有会话
     And 规则变更只重启其所属实例，无法读取已保存配置时重新检查文件回退
 
+  @INGEST-MQ-FILE-FINGERPRINT @auto:xunit
+  Scenario: 文件配置原地修改规则时识别受影响的实例
+    Given 两个实例按文件配置运行，规则包含非 ASCII 字符和需要转义的字符
+    When 管理器重复协调，再分别原地修改两个实例的规则
+    Then 配置未变时保留两条会话
+    And 每次规则变化只重建其所属实例的会话
+
   @INGEST-MQ-RUNTIME-PRUNE @auto:xunit
   Scenario: 清理已删除的实例时保留正在更新的活跃实例
     Given 一个运行中的实例正在更新主题，另有一个已删除实例和一个配置中已禁用的实例
