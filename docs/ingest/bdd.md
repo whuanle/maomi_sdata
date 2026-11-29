@@ -277,6 +277,12 @@ Feature: 数据接入
     When 收到匹配多个规则的日志
     Then 优先使用精确规则，否则使用最长前缀，且只解析一次
 
+  @INGEST-MQ18 @auto:xunit
+  Scenario: 单条记录超过预算时整条消息等待重试
+    Given 一条 MQ 消息的后段记录超过当前接入缓冲预算
+    When 处理该消息并重新投递
+    Then 超限期间保持未确认且无任何记录落库，预算允许后原消息的记录完整落库并可确认
+
   @INGEST-MQ11 @auto:xunit
   Scenario: 日志持久化后才允许确认消息
     Given 日志正在等待批量写入

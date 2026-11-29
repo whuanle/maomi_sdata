@@ -30,7 +30,7 @@ public interface IIngestBuffer
     (long Accepted, long Dropped, IReadOnlyList<LogRecord> Rejected) TryEnqueueLogs(IReadOnlyList<LogRecord> records)
         => EnqueueBatch(records, TryEnqueueLog);
 
-    /// <summary>异步写入日志并等待批量落库完成；取消时调用方不得确认 MQ 消息.</summary>
+    /// <summary>异步写入日志并等待批量落库完成。任一记录超过准入预算时拒绝整条消息，取消或失败时保留未确认状态.</summary>
     Task PersistLogsAsync(IReadOnlyList<LogRecord> records, CancellationToken cancellationToken)
         => throw new NotSupportedException("接入缓冲未实现持久化确认");
 

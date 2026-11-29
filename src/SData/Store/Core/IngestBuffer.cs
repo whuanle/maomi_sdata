@@ -275,39 +275,63 @@ public class IngestBuffer : IIngestBuffer
     /// <inheritdoc/>
     public async Task PersistLogsAsync(IReadOnlyList<LogRecord> records, CancellationToken cancellationToken)
     {
-        if (records.Count == 0)
+        var count = records.Count;
+        if (count == 0)
         {
             return;
         }
 
-        Interlocked.Increment(ref _persistWaiters);
+        cancellationToken.ThrowIfCancellationRequested();
+        var budget = Volatile.Read(ref _byteBudgetBytes);
+        var estimates = ArrayPool<long>.Shared.Rent(count);
         try
         {
-            // 单读者 FIFO 且批次顺序落库：最后一条落库即代表整批已提交，只需一个回执
-            var receipt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            for (var i = 0; i < records.Count; i++)
+            // 先逐条检查能否在空缓冲下容纳，避免前缀落库后被超限记录阻断。
+            for (var i = 0; i < count; i++)
             {
                 var estimated = EstimateRecord(records[i]);
-                await WaitReserveBytesAsync(estimated, cancellationToken);
-                var item = i == records.Count - 1
-                    ? new IngestItem(IngestKind.Log, records[i], estimated, receipt, counted: false)
-                    : new IngestItem(IngestKind.Log, records[i], estimated, counted: false);
-                try
+                if (estimated > budget)
                 {
-                    await _channel.Writer.WriteAsync(item, cancellationToken);
+                    throw new IngestRecordBudgetException(estimated, budget);
                 }
-                catch
-                {
-                    ReleaseBufferedBytes(estimated);
-                    throw;
-                }
+
+                estimates[i] = estimated;
             }
 
-            await receipt.Task.WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            Interlocked.Increment(ref _persistWaiters);
+            try
+            {
+                // 单读者 FIFO 且批次顺序落库，最后一条落库即代表整批已提交。
+                var receipt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                for (var i = 0; i < count; i++)
+                {
+                    var estimated = estimates[i];
+                    await WaitReserveBytesAsync(estimated, cancellationToken);
+                    var item = i == count - 1
+                        ? new IngestItem(IngestKind.Log, records[i], estimated, receipt, counted: false)
+                        : new IngestItem(IngestKind.Log, records[i], estimated, counted: false);
+                    try
+                    {
+                        await _channel.Writer.WriteAsync(item, cancellationToken);
+                    }
+                    catch
+                    {
+                        ReleaseBufferedBytes(estimated);
+                        throw;
+                    }
+                }
+
+                await receipt.Task.WaitAsync(cancellationToken);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _persistWaiters);
+            }
         }
         finally
         {
-            Interlocked.Decrement(ref _persistWaiters);
+            ArrayPool<long>.Shared.Return(estimates);
         }
     }
 
@@ -429,7 +453,7 @@ public class IngestBuffer : IIngestBuffer
         }
     }
 
-    private bool TryReserveBytes(long bytes)
+    private bool TryReserveBytes(long bytes, long minimumBudget = 0)
     {
         if (bytes <= 0)
         {
@@ -438,7 +462,7 @@ public class IngestBuffer : IIngestBuffer
 
         while (true)
         {
-            var budget = Volatile.Read(ref _byteBudgetBytes);
+            var budget = Math.Max(Volatile.Read(ref _byteBudgetBytes), minimumBudget);
             var current = Volatile.Read(ref _estimatedBytes);
             if (current > budget || bytes > budget - current)
             {
@@ -455,7 +479,8 @@ public class IngestBuffer : IIngestBuffer
 
     private async Task WaitReserveBytesAsync(long bytes, CancellationToken cancellationToken)
     {
-        while (!TryReserveBytes(bytes))
+        // 缩容只约束新准入。已经通过检查的较大记录在旧字节排空后仍能入队。
+        while (!TryReserveBytes(bytes, minimumBudget: bytes))
         {
             await Task.Delay(TimeSpan.FromMilliseconds(10), cancellationToken);
         }

@@ -89,10 +89,13 @@ public static class MqConsumerSupport
             MqRuntime.Persisted(instance.Id, name, mode, records.Count);
             MqRuntime.ConfirmationPending(instance.Id, name, mode, 1);
         }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
-            MqRuntime.PersistenceFailed(instance.Id, name, mode);
-            MqFailureEvents.Publish(new(instance.Id, topic.Name, "persist", "persistence_failed", "日志持久化失败，消息尚未确认", DateTimeOffset.UtcNow));
+            var (code, reason) = exception is IngestRecordBudgetException budget
+                ? ("record_over_buffer_budget", $"{budget.Message}，消息尚未确认")
+                : ("persistence_failed", "日志持久化失败，消息尚未确认");
+            MqRuntime.PersistenceFailed(instance.Id, name, mode, code, reason);
+            MqFailureEvents.Publish(new(instance.Id, topic.Name, "persist", code, reason, DateTimeOffset.UtcNow));
             throw;
         }
         finally
