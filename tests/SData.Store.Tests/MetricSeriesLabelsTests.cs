@@ -1,3 +1,4 @@
+using System.Text.Json;
 using DuckDB.NET.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -101,6 +102,97 @@ public sealed class MetricSeriesLabelsTests
         var point = Assert.Single(series.Points);
         Assert.Equal(Bucket.ToUnixTimeMilliseconds(), point.TimestampMs);
         Assert.Equal(expected, Assert.IsType<double>(point.Value), 6);
+    }
+
+    [Theory]
+    [InlineData("host.name")]
+    [InlineData("route[0]")]
+    [InlineData("a/b~c")]
+    [InlineData("zone\"\\name")]
+    [InlineData("地域")]
+    [InlineData("0")]
+    public async Task SeriesHandlerMatchesLiteralLabelsInHotRowsAndParquet(string key)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var manager = fixture.Manager;
+        var table = TimeTables.Name(TimeTables.MetricsPrefix, Bucket);
+        await manager.EnsureDayTablesAsync(TimeTables.MetricsPrefix, [Bucket], fixture.Token);
+        var production = JsonSerializer.Serialize(new Dictionary<string, string>
+        {
+            [key] = "blue", ["tenant"] = "prod", ["zone"] = "west", ["stage"] = "stable",
+        });
+        var development = JsonSerializer.Serialize(new Dictionary<string, string> { [key] = "blue", ["tenant"] = "dev" });
+        const string nested = """{"host":{"name":"blue"},"route":["blue"],"tenant":"prod"}""";
+        await manager.ExecuteWriteAsync($"""
+            INSERT INTO {table} (name, ts, value, labels, kind)
+            VALUES ('fixture', $bucket, 2, $production, 'gauge'),
+                   ('fixture', $bucket, 50, $development, 'gauge'),
+                   ('fixture', $bucket, 900, $nested, 'gauge'),
+                   ('fixture', $bucket, 950, '["blue"]', 'gauge')
+            """, [new DuckDBParameter("bucket", Bucket.UtcDateTime), new DuckDBParameter("production", production),
+                new DuckDBParameter("development", development), new DuckDBParameter("nested", nested)], fixture.Token);
+
+        await manager.ExecuteWriteAsync("CREATE TABLE fixture_cold (name VARCHAR, ts TIMESTAMP, value DOUBLE, labels VARCHAR)",
+            cancellationToken: fixture.Token);
+        await manager.ExecuteWriteAsync("INSERT INTO fixture_cold VALUES ('fixture', $bucket, 4, $labels)",
+            [new DuckDBParameter("bucket", Bucket.UtcDateTime), new DuckDBParameter("labels", production)], fixture.Token);
+        const string objectKey = "data/cold/metrics/literal/20250115.parquet";
+        var file = Path.Combine(fixture.Directory.FullName, objectKey);
+        System.IO.Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        await manager.ExecuteWriteAsync($"COPY fixture_cold TO '{file.Replace("'", "''", StringComparison.Ordinal)}' (FORMAT PARQUET)",
+            cancellationToken: fixture.Token);
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+        db.ColdArchives.Add(new ColdArchiveEntity { Domain = "metrics", Day = "20250115", ObjectKey = objectKey, RowCount = 1 });
+        await db.SaveChangesAsync(fixture.Token);
+
+        var handler = new QueryMetricSeriesCommandHandler(scope.ServiceProvider.GetRequiredService<IMetricStore>());
+        var request = new QueryMetricSeriesCommand
+        {
+            Name = "fixture", Start = Bucket, End = Bucket.AddMinutes(1), Labels = new() { [key] = "blue" },
+        };
+        var matched = (await handler.Handle(request, fixture.Token)).Series;
+        Assert.Equal(2, matched.Count);
+        Assert.Contains(matched, item => item.Labels == development);
+        var merged = Assert.Single(matched, item => item.Labels == production);
+        Assert.Equal(3d, Assert.Single(merged.Points).Value);
+
+        request.Labels.Add("tenant", "prod");
+        var filtered = Assert.Single((await handler.Handle(request, fixture.Token)).Series);
+        Assert.Equal(production, filtered.Labels);
+        Assert.Equal(3d, Assert.Single(filtered.Points).Value);
+
+        request.Labels = new() { ["tenant"] = "prod", ["zone"] = "west", ["stage"] = "stable", [key] = "blue" };
+        Assert.Equal(production, Assert.Single((await handler.Handle(request, fixture.Token)).Series).Labels);
+        request.Labels["stage"] = "canary";
+        Assert.Empty((await handler.Handle(request, fixture.Token)).Series);
+    }
+
+    [Fact]
+    public async Task HourlyFiltersDistinguishAnEmptyLabelFromAMissingOrNullLabel()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        const string matching = """{"host.name":"blue","note":"","env":"prod","fleet":"core"}""";
+        await fixture.Manager.ExecuteWriteAsync($$"""
+            INSERT INTO {{TimeTables.Rollup1hTable}}
+            VALUES ('fixture', 'empty', $matching, $bucket, 5, 5, 5, 1),
+                   ('fixture', 'missing', '{"host.name":"blue","env":"prod","fleet":"core"}', $bucket, 50, 50, 50, 1),
+                   ('fixture', 'null', '{"host.name":"blue","note":null,"env":"prod","fleet":"core"}', $bucket, 60, 60, 60, 1),
+                   ('fixture', 'nested', '{"host":{"name":"blue"},"note":"","env":"prod","fleet":"core"}', $bucket, 80, 80, 80, 1)
+            """, [new DuckDBParameter("matching", matching), new DuckDBParameter("bucket", Bucket.UtcDateTime)], fixture.Token);
+        var store = new MetricStore(fixture.Manager, fixture.Services.GetRequiredService<SystemOptions>());
+        var query = new MetricSeriesQuery
+        {
+            Name = "fixture", Start = Bucket.AddDays(-2), End = Bucket.AddHours(1), StepSeconds = 3600,
+            Labels = new() { ["host.name"] = "blue", ["fleet"] = "core", ["note"] = string.Empty, ["env"] = "prod" },
+        };
+
+        var series = Assert.Single((await store.QueryRangeAsync(query, fixture.Token)).SeriesList);
+        Assert.Equal(matching, series.LabelsJson);
+        Assert.Equal(5d, Assert.Single(series.Points).Value);
+
+        query.Labels["note"] = null!;
+        Assert.Empty((await store.QueryRangeAsync(query, fixture.Token)).SeriesList);
     }
 
     private sealed class Fixture : IAsyncDisposable

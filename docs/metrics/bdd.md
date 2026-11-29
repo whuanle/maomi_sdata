@@ -28,6 +28,13 @@ Feature: 指标查询
     And 时间桶使用所有样本聚合，取最后值时比较原始时间戳
     And 按标签查询时只返回命中标签的序列
 
+  @METRICS-SERIES2 @auto:xunit
+  Scenario: 序列查询按完整标签键匹配
+    Given 热表、冷归档或小时汇总保存了特殊字符或纯数字的标签键
+    When 按完整键筛选并追加其他标签条件
+    Then 返回同时满足全部条件的序列，嵌套字段与数组元素不命中
+    And 空字符串值只命中实际存在的空字符串标签
+
   @METRICS-PROM1 @auto:xunit
   Scenario: PromQL rate 端到端（Prometheus 兼容）
     Given counter 三样本 (100,200,400) 跨 300 秒写入 metrics 天表
