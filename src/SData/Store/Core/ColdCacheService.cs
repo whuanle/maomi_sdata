@@ -198,7 +198,7 @@ public sealed class ColdCacheService : BackgroundService
 
     private async Task DownloadAsync(string objectKey, CancellationToken cancellationToken)
     {
-        if (TryGetLocalPath(objectKey) != null)
+        if (!_settings.IsColdCacheEnabled() || TryGetLocalPath(objectKey) != null)
         {
             return;
         }
@@ -208,6 +208,12 @@ public sealed class ColdCacheService : BackgroundService
         try
         {
             await _objectStore.DownloadAsync(objectKey, tempPath, cancellationToken);
+            if (!_settings.IsColdCacheEnabled())
+            {
+                TryDeleteFile(tempPath);
+                return;
+            }
+
             Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
             File.Move(tempPath, cachePath, overwrite: true);
             var size = new FileInfo(cachePath).Length;
