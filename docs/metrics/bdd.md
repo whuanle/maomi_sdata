@@ -108,6 +108,19 @@ Feature: 指标查询
     When 对范围或即时查询执行带 without 的排名
     Then 每组独立选出前 K 或后 K，入选序列保留原标签和指标名
 
+  @METRICS-PROM16 @auto:xunit
+  Scenario: PromQL by 按指定标签为每个桶独立排名
+    Given 多个服务或地域各有候选序列，查询包含冷热数据、部分尾桶或跨批次的速率窗口
+    When 执行带 by 的即时或范围排名
+    Then 每个桶内的各组独立选出至多 K 个，返回入选序列的原标签
+    And 缺失、非字符串和不可读分组键统一按缺失值处理
+
+  @METRICS-PROM17 @auto:xunit
+  Scenario: PromQL 排名优先保留可比较的样本
+    Given 同一组存在 NaN、正无穷和负无穷
+    When 选取前 K 或后 K 个序列
+    Then NaN 排在所有可比较值之后，无穷值按数值顺序参与排名
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列
