@@ -24,6 +24,7 @@ metrics_{day}（name/ts/value/labels/kind）+ metrics_rollup_5m/1h（C6）。查
 ## 关键决策
 
 - .NET PromQL 标签比较先将缺失值统一为空字符串，历史无效 JSON 或非对象当作无标签处理。正则用 RE2 整值匹配，点号默认可匹配换行。纯字面量用等值比较，最多八个纯字面量的析取使用绑定列表判断。[Prometheus 选择器](https://prometheus.io/docs/prometheus/latest/querying/basics/#time-series-selectors) · [DuckDB 正则函数](https://duckdb.org/docs/1.5/sql/functions/regular_expressions)
+- .NET PromQL 范围查询在单次请求内按完整标签键值集合索引响应序列。索引忽略属性枚举顺序，按序数比较名称及值。响应仍按序列第一次出现的顺序返回，点位继续按桶追加。
 
 - 解析选型手写零依赖（对比见 STATE.md 决策日志 T710）。
 - PromqlParseException 定义在 Metrics.Shared（Api 层 Controller 捕获转 Prometheus error，保持 Api→Shared 单向）。

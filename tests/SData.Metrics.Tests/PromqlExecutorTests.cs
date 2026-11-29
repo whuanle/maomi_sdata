@@ -174,6 +174,34 @@ public class PromqlExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task RangeSeries_UseCompleteLabelSetsAndKeepFirstAppearanceOrder()
+    {
+        var from = DateTimeOffset.UtcNow;
+        Insert("series_fixture", from.AddSeconds(1), 1, """{"env":"prod","host":"node"}""");
+        Insert("series_fixture", from.AddSeconds(61), 2, """{"host":"node","env":"prod"}""");
+        Insert("series_fixture", from.AddSeconds(61), 10, """{"env":"prod","host":"Node"}""");
+        Insert("series_fixture", from.AddSeconds(121), 20, """{"host":"node|env=prod"}""");
+        Insert("series_fixture", from.AddSeconds(181), 30, """{"host":"node"}""");
+        Insert("series_fixture", from.AddSeconds(241), 40, """{"host":"node","env":""}""");
+
+        var result = await _executor.ExecuteAsync("series_fixture", from, from.AddMinutes(5), TimeSpan.FromMinutes(1));
+
+        Assert.Equal("matrix", result.ResultType);
+        Assert.Equal(["node", "Node", "node|env=prod", "node", "node"], result.Result.Select(series => series.Metric["host"]));
+        Assert.Equal(["prod", "prod", null, null, ""], result.Result.Select(series => series.Metric.GetValueOrDefault("env")));
+        Assert.All(result.Result, series => Assert.Equal("series_fixture", series.Metric["__name__"]));
+        Assert.Equal(["__name__", "env", "host"], result.Result[0].Metric.Keys);
+        Assert.Equal([1d, 2d], result.Result[0].Values.Select(point => point.Value));
+        Assert.Equal([10d, 20d, 30d, 40d], result.Result.Skip(1).Select(series => Assert.Single(series.Values).Value));
+        Assert.Equal(
+            [from.AddMinutes(1).AddMilliseconds(-1), from.AddMinutes(2).AddMilliseconds(-1)],
+            result.Result[0].Values.Select(point => point.Time));
+        Assert.Equal(
+            Enumerable.Range(2, 4).Select(minute => from.AddMinutes(minute).AddMilliseconds(-1)),
+            result.Result.Skip(1).Select(series => Assert.Single(series.Values).Time));
+    }
+
+    [Fact]
     public async Task LabelMatchers_TreatHistoricalNonObjectsAndInvalidJsonAsAbsent()
     {
         var now = DateTimeOffset.UtcNow;

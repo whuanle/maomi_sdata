@@ -2,5 +2,6 @@
 | @METRICS-PROM2 | `PromqlExecutorTests.SumBy_GroupsByLabel` / `Topk_And_RangeQuery` | 通过（2026-11-15） |
 | @METRICS-PROM3 | `Topk_And_RangeQuery`（matrix）+ `InvalidExpression_ThrowsParseError` | 通过（2026-11-15） |
 | @METRICS-PROM4 | `PromqlExecutorTests.LabelMatchers_UseEmptyAndWholeValueSemantics`、`RangeLabelMatchers_ReturnEachNonMatchingValueInItsOwnSeries` 与 `LabelMatchers_TreatHistoricalNonObjectsAndInvalidJsonAsAbsent` | 基线复现 15 项，本地及 154 各 65/65。覆盖真实 DuckDB 即时与范围查询、四种匹配器、完整正则、空值及历史数据形状 |
+| @METRICS-PROM5 | `PromqlExecutorTests.RangeSeries_UseCompleteLabelSetsAndKeepFirstAppearanceOrder` | 基线契约通过，候选本地和 154 各 66/66。覆盖键顺序、大小写、缺失和空值边界，逐一校验序列顺序和时间戳 |
 | @METRICS-S1 | `ui/src/design-system/__tests__/charts.test.tsx`、`Chart.test.tsx` | 2026-11-18：全量前端 209/209，构建通过；指标页缩放的浏览器交互验收待完成 |
 | @METRICS-GO1 | `go/cmd/sdata/prometheus_parity_test.go` | 2026-11-22：真实临时 DuckDB 定向通过，selector/aggregate=70、rate=0.5、bad_data 与面板毫秒精度；PromQL 仅对齐当前 C# 子集 |
