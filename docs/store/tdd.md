@@ -46,6 +46,7 @@
 | @STORE-MQ4 | `MqPersistenceTests`（旧表重复补列、诊断往返、writer 安全故障与恢复） | 通过（2026-11-19，消费存储专项 5/5） |
 | @STORE-MQ3 | `MqPersistenceTests.ConsumptionSamplesRoundTripAcrossDaysWithBoundParameters` | 通过（2026-11-19，消费存储专项 4/4）；本次未执行真实 broker 故障注入 |
 | @STORE-MQ1 | `MqPersistenceTests`（3 例） | 回执提交、真实并发满载与取消通过（2026-11-18） |
+| @STORE-MQ6 | `MqFlushWindowTests.PersistLogsAsync_DuringLowWaterWait_FlushesWithoutWaitingForWindow` | 2026-11-29：已进入低水位时提交待回执日志，基线等回执超时，修复后在限定时间内完成并回读同批两条日志 |
 | @STORE-JSONDISC | `AnalyticsSearchSqlTests`（FacetKeysSql/FacetValuesSql 抽样与转义 + JsonNestedPathParam 互不串查 / ChildKeysSql 子属性枚举 / JsonProjectionQuotedAlias 列别名，真实 DuckDB 28/28） | 通过（2026-11-18，支撑 logs @LOGS-UI-JSONDISC1/2） |
 | @STORE-MQ2 | `LogSourceTests.LegacyLogTable_MigratedWithSource`（迁移后 Appender 追加） | 通过，定向回归 7/7（2026-11-18） |
 | MQ 最终回归 | Store 128/128；`Metric_WriteThenAggregate_RoundTrip` 曾在全量中偶发失败，单项及全量复跑通过，原因未定位 | 如实保留偶发记录（2026-11-18） |
