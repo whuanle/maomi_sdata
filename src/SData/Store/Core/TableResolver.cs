@@ -98,28 +98,32 @@ public sealed class TableResolver : ITableResolver
             _ => throw new ArgumentOutOfRangeException(nameof(domain)),
         };
 
-        var (ledger, hasLedger) = await _ledgerCache.GetSnapshotAsync(ArchiveService.DomainName(domain), cancellationToken);
-        foreach (var table in _connectionManager.GetManagedTables(prefix).Where(TimeTables.IsArchive))
+        var ledger = await _ledgerCache.GetSnapshotAsync(ArchiveService.DomainName(domain), cancellationToken);
+        if (ledger is not null)
         {
-            if (ledger.Any(entry => entry.ObjectKey.Replace("\\", "/").Contains("/" + TimeTables.ArchiveId(table) + "/", StringComparison.Ordinal)))
+            foreach (var table in _connectionManager.GetManagedTables(prefix).Where(TimeTables.IsArchive))
             {
-                _connectionManager.HidePublishedSnapshot(table);
+                if (_ledgerCache.HasVisibleArchive(ledger, TimeTables.ArchiveId(table)))
+                {
+                    _connectionManager.HidePublishedSnapshot(table);
+                }
             }
         }
 
         var local = _connectionManager.GetDayTables(prefix, from, to);
         var s3Route = _connectionManager.AppliedS3Route;
-        var coldFiles = await ResolveColdFilesAsync(ledger, s3Route, domain, from, to, searchKeyword, cancellationToken);
-        var coldGlobs = !hasLedger ? await ResolveFallbackGlobsAsync(domain, s3Route, cancellationToken) : new List<string>();
+        var candidates = ledger is null ? default : _ledgerCache.ReadWindow(ledger, from, to);
+        var coldFiles = await ResolveColdFilesAsync(candidates, s3Route, domain, from, to, searchKeyword, cancellationToken);
+        var coldGlobs = ledger is null ? await ResolveFallbackGlobsAsync(domain, s3Route, cancellationToken) : new List<string>();
         return new ResolvedTables(local, coldGlobs) { ColdFiles = coldFiles };
     }
 
     /// <summary>
-    /// 台账镜像驱动的窗内逐分片冷层路径（天表同口径：day &gt;= from.Date 且 day &lt; to.Date）.
+    /// 台账镜像驱动的逐分片冷层路径，先定位相交的 UTC 天，再过滤窗内分片.
     /// 双写分片保留本地优先；同批次同日期且行数相符的有效 S3 副本可补缺盘。
     /// 完成分片裁剪后查询获选的 S3 缓存，未命中时直读并预热.
     /// </summary>
-    private async Task<List<string>> ResolveColdFilesAsync(IReadOnlyList<ColdLedgerCache.ShardEntry> ledger, DuckDbConnectionManager.S3Route? s3Route, DataDomain domain, DateTimeOffset from, DateTimeOffset to, string? searchKeyword, CancellationToken cancellationToken)
+    private async Task<List<string>> ResolveColdFilesAsync(ArraySegment<ColdLedgerCache.ShardEntry> ledger, DuckDbConnectionManager.S3Route? s3Route, DataDomain domain, DateTimeOffset from, DateTimeOffset to, string? searchKeyword, CancellationToken cancellationToken)
     {
         if (ledger.Count == 0)
         {
@@ -169,9 +173,9 @@ public sealed class TableResolver : ITableResolver
     }
 
     private static bool InQueryWindow(ColdLedgerCache.ShardEntry entry, DateTimeOffset from, DateTimeOffset to)
-        => entry.RowCount > 0 && entry.Day.AddDays(1) > from && entry.Day < to;
+        => entry.RowCount > 0 && from - entry.Day < TimeSpan.FromDays(1) && entry.Day < to;
 
-    private static void SelectS3Replicas(List<(ColdLedgerCache.ShardEntry Shard, string Path)> entries, IReadOnlyList<ColdLedgerCache.ShardEntry> ledger, DuckDbConnectionManager.S3Route s3Route, string contentRoot, DateTimeOffset from, DateTimeOffset to)
+    private static void SelectS3Replicas(List<(ColdLedgerCache.ShardEntry Shard, string Path)> entries, ArraySegment<ColdLedgerCache.ShardEntry> ledger, DuckDbConnectionManager.S3Route s3Route, string contentRoot, DateTimeOffset from, DateTimeOffset to)
     {
         Dictionary<string, int?>? selected = null;
         foreach (var entry in ledger)

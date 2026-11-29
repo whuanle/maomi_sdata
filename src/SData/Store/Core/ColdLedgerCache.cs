@@ -10,7 +10,7 @@ namespace SData.Store.Core;
 /// 冷存档台账内存镜像（统一查询管线的表解析真相源）：
 /// 启动全量加载 ColdArchives，Archive/Retention 写台账后 Refresh，TTL 兜底重载（防外部改库）；
 /// 查询路径只读内存，消除每次搜索的 SQLite 往返（表解析固定开销 &lt; 1ms）.
-/// 条目按域分组、按天升序；shardName 取对象键文件名（去 .parquet 后缀）：day 粒度 = yyyyMMdd，hour 粒度 = yyyyMMddHH.
+/// 条目按域分组、按 UTC 天升序，查询以二分定位候选区间；冻结批次的可见性使用同一域快照.
 /// </summary>
 public sealed class ColdLedgerCache
 {
@@ -24,8 +24,11 @@ public sealed class ColdLedgerCache
     private readonly ILogger<ColdLedgerCache> _logger;
     private readonly SemaphoreSlim _loadLock = new(1, 1);
     private readonly ConcurrentDictionary<string, byte> _suppressedObjectKeys = new(StringComparer.Ordinal);
-    private volatile Dictionary<string, List<ShardEntry>> _snapshot = new(StringComparer.Ordinal);
-    private DateTimeOffset _loadedAt;
+    private volatile Snapshot? _snapshot;
+
+    internal sealed record DomainLedger(ShardEntry[] Entries, Dictionary<string, List<string>> ArchiveKeys);
+
+    private sealed record Snapshot(Dictionary<string, DomainLedger> Domains, DateTimeOffset LoadedAt);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ColdLedgerCache"/> class.
@@ -45,19 +48,48 @@ public sealed class ColdLedgerCache
     /// <param name="cancellationToken">取消.</param>
     /// <returns>条目列表（可能为空）.</returns>
     public async Task<IReadOnlyList<ShardEntry>> GetAsync(string domainName, CancellationToken cancellationToken = default)
-        => (await GetSnapshotAsync(domainName, cancellationToken)).Entries;
-
-    /// <summary>同一快照返回可见条目，以及是否有包含暂时隐藏记录的域台账.</summary>
-    internal async Task<(IReadOnlyList<ShardEntry> Entries, bool HasEntries)> GetSnapshotAsync(string domainName, CancellationToken cancellationToken)
     {
-        if (IsStale)
+        var ledger = await GetSnapshotAsync(domainName, cancellationToken);
+        return ledger is null ? Array.Empty<ShardEntry>() : FilterSuppressed(new ArraySegment<ShardEntry>(ledger.Entries));
+    }
+
+    /// <summary>域台账存在性包含暂时隐藏和查询区间外的条目.</summary>
+    internal async ValueTask<DomainLedger?> GetSnapshotAsync(string domainName, CancellationToken cancellationToken)
+    {
+        var snapshot = _snapshot;
+        if (IsStale(snapshot))
         {
             await ReloadAsync(cancellationToken);
+            snapshot = _snapshot;
         }
 
-        return _snapshot.TryGetValue(domainName, out var list)
-            ? (FilterSuppressed(list), list.Count > 0)
-            : (Array.Empty<ShardEntry>(), false);
+        return snapshot?.Domains.GetValueOrDefault(domainName);
+    }
+
+    internal ArraySegment<ShardEntry> ReadWindow(DomainLedger ledger, DateTimeOffset from, DateTimeOffset to)
+    {
+        var first = LowerBound(ledger.Entries, new DateTimeOffset(from.UtcDateTime.Date), 0);
+        var end = LowerBound(ledger.Entries, to, first);
+        return FilterSuppressed(new ArraySegment<ShardEntry>(ledger.Entries, first, end - first));
+    }
+
+    internal bool HasVisibleArchive(DomainLedger ledger, string archiveId)
+    {
+        if (ledger.ArchiveKeys.TryGetValue(archiveId, out var keys))
+        {
+            return _suppressedObjectKeys.IsEmpty || keys.Exists(key => !_suppressedObjectKeys.ContainsKey(key));
+        }
+
+        if (Guid.TryParseExact(archiveId, "N", out _))
+        {
+            return false;
+        }
+
+        // 兼容早期或手工恢复的非标准冻结表名。
+        var marker = "/" + archiveId + "/";
+        return Array.Exists(ledger.Entries, entry =>
+            !_suppressedObjectKeys.ContainsKey(entry.ObjectKey) &&
+            entry.ObjectKey.Replace('\\', '/').Contains(marker, StringComparison.Ordinal));
     }
 
     /// <summary>保留删除开始前隐藏对象，防止锁外删除时新查询解析到即将过期的对象.</summary>
@@ -75,7 +107,7 @@ public sealed class ColdLedgerCache
     internal void Restore(string objectKey) => _suppressedObjectKeys.TryRemove(objectKey, out _);
 
     /// <summary>
-    /// 强制重载快照（Archive/Retention 写台账后调用；并发调用合并为一次加载）.
+    /// 强制重载快照（Archive/Retention 写台账后调用）.
     /// </summary>
     /// <param name="cancellationToken">取消.</param>
     /// <returns>Task.</returns>
@@ -84,7 +116,7 @@ public sealed class ColdLedgerCache
         await ReloadAsync(cancellationToken, force: true);
     }
 
-    private bool IsStale => _loadedAt == default || DateTimeOffset.UtcNow - _loadedAt >= Ttl;
+    private static bool IsStale(Snapshot? snapshot) => snapshot is null || DateTimeOffset.UtcNow - snapshot.LoadedAt >= Ttl;
 
     private async Task ReloadAsync(CancellationToken cancellationToken, bool force = false)
     {
@@ -92,7 +124,7 @@ public sealed class ColdLedgerCache
         try
         {
             // 双检：等锁期间可能已被并发线程刷新
-            if (!force && !IsStale)
+            if (!force && !IsStale(_snapshot))
             {
                 return;
             }
@@ -103,10 +135,16 @@ public sealed class ColdLedgerCache
                 .Select(x => new { x.Domain, x.Day, x.ObjectKey, x.RowCount, x.S3EndpointKey })
                 .ToListAsync(cancellationToken);
 
-            var snapshot = new Dictionary<string, List<ShardEntry>>(StringComparer.Ordinal);
+            var domains = new Dictionary<string, (List<ShardEntry> Entries, Dictionary<string, List<string>> Archives)>(StringComparer.Ordinal);
             foreach (var row in rows)
             {
-                var shardName = ShardNameFromKey(row.ObjectKey);
+                if (string.IsNullOrWhiteSpace(row.ObjectKey))
+                {
+                    continue;
+                }
+
+                var parts = row.ObjectKey.Replace('\\', '/').Split('/');
+                var shardName = ShardNameFromParts(parts);
                 if (shardName == null)
                 {
                     continue;
@@ -117,35 +155,40 @@ public sealed class ColdLedgerCache
                     continue;
                 }
 
-                if (!snapshot.TryGetValue(row.Domain, out var list))
+                if (!domains.TryGetValue(row.Domain, out var domain))
                 {
-                    list = new List<ShardEntry>();
-                    snapshot[row.Domain] = list;
+                    domain = ([], new Dictionary<string, List<string>>(StringComparer.Ordinal));
+                    domains[row.Domain] = domain;
                 }
 
-                list.Add(new ShardEntry(day, shardName, row.ObjectKey, row.RowCount, row.S3EndpointKey));
+                domain.Entries.Add(new ShardEntry(day, shardName, row.ObjectKey, row.RowCount, row.S3EndpointKey));
+                IndexArchiveKeys(domain.Archives, parts, row.ObjectKey);
             }
 
-            foreach (var list in snapshot.Values)
+            var published = new Dictionary<string, DomainLedger>(domains.Count, StringComparer.Ordinal);
+            foreach (var (name, domain) in domains)
             {
-                list.Sort((a, b) => a.Day.CompareTo(b.Day));
+                domain.Entries.Sort(static (a, b) => a.Day.CompareTo(b.Day));
+                published.Add(name, new DomainLedger(domain.Entries.ToArray(), domain.Archives));
             }
 
-            var retainedKeys = snapshot.Values
-                .SelectMany(entries => entries)
-                .Select(entry => entry.ObjectKey)
-                .ToHashSet(StringComparer.Ordinal);
-            foreach (var objectKey in _suppressedObjectKeys.Keys)
+            if (!_suppressedObjectKeys.IsEmpty)
             {
-                if (!retainedKeys.Contains(objectKey))
+                var retainedKeys = published.Values
+                    .SelectMany(domain => domain.Entries)
+                    .Select(entry => entry.ObjectKey)
+                    .ToHashSet(StringComparer.Ordinal);
+                foreach (var objectKey in _suppressedObjectKeys.Keys)
                 {
-                    _suppressedObjectKeys.TryRemove(objectKey, out _);
+                    if (!retainedKeys.Contains(objectKey))
+                    {
+                        _suppressedObjectKeys.TryRemove(objectKey, out _);
+                    }
                 }
             }
 
-            _snapshot = snapshot;
-            _loadedAt = DateTimeOffset.UtcNow;
-            _logger.LogDebug("Cold ledger cache reloaded ({Domains} domains, {Rows} rows)", snapshot.Count, rows.Count);
+            _snapshot = new Snapshot(published, DateTimeOffset.UtcNow);
+            _logger.LogDebug("Cold ledger cache reloaded ({Domains} domains, {Rows} rows)", published.Count, rows.Count);
         }
         finally
         {
@@ -153,24 +196,57 @@ public sealed class ColdLedgerCache
         }
     }
 
-    private IReadOnlyList<ShardEntry> FilterSuppressed(List<ShardEntry> entries)
+    private ArraySegment<ShardEntry> FilterSuppressed(ArraySegment<ShardEntry> entries)
     {
-        if (_suppressedObjectKeys.IsEmpty)
+        if (entries.Count == 0 || _suppressedObjectKeys.IsEmpty)
         {
             return entries;
         }
 
-        return entries.Where(entry => !_suppressedObjectKeys.ContainsKey(entry.ObjectKey)).ToList();
+        return new ArraySegment<ShardEntry>(entries.Where(entry => !_suppressedObjectKeys.ContainsKey(entry.ObjectKey)).ToArray());
     }
 
-    private static string? ShardNameFromKey(string objectKey)
+    private static int LowerBound(ShardEntry[] entries, DateTimeOffset bound, int first)
     {
-        if (string.IsNullOrWhiteSpace(objectKey))
+        var end = entries.Length;
+        while (first < end)
         {
-            return null;
+            var middle = first + ((end - first) / 2);
+            if (entries[middle].Day < bound)
+            {
+                first = middle + 1;
+            }
+            else
+            {
+                end = middle;
+            }
         }
 
-        var parts = objectKey.Replace('\\', '/').Split('/');
+        return first;
+    }
+
+    private static void IndexArchiveKeys(Dictionary<string, List<string>> archives, string[] parts, string objectKey)
+    {
+        for (var index = 1; index < parts.Length - 1; index++)
+        {
+            var part = parts[index];
+            if (!Guid.TryParseExact(part, "N", out _))
+            {
+                continue;
+            }
+
+            if (!archives.TryGetValue(part, out var keys))
+            {
+                keys = [];
+                archives.Add(part, keys);
+            }
+
+            keys.Add(objectKey);
+        }
+    }
+
+    private static string? ShardNameFromParts(string[] parts)
+    {
         var name = parts[^1];
         if (parts.Length > 1 && Guid.TryParseExact(parts[^2], "N", out _))
         {
