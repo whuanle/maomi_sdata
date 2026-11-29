@@ -67,6 +67,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         var updates = new Queue<DeferredStateUpdate>();
         long batchStarted = 0;
         var capacity = new StateCapacity();
+        AsyncServiceScope? runScope = null;
         Exception? firstFailure = null;
         try
         {
@@ -148,14 +149,48 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
                 }
             }
 
-            Volatile.Write(ref _running, 0);
+            try
+            {
+                await DiscardRunScopeAsync();
+            }
+            finally
+            {
+                Volatile.Write(ref _running, 0);
+            }
+        }
+
+        IServiceProvider GetRunServices() => (runScope ??= scopes.CreateAsyncScope()).ServiceProvider;
+
+        async ValueTask DiscardRunScopeAsync()
+        {
+            if (runScope is { } scope)
+            {
+                runScope = null;
+                await scope.DisposeAsync();
+            }
+        }
+
+        async Task CommitUpdatesAsync(IEnumerable<DeferredStateUpdate> batch)
+        {
+            var db = GetRunServices().GetRequiredService<DatabaseContext>();
+            await CommitStateUpdatesAsync(db, batch, token);
+            db.ChangeTracker.Clear();
         }
 
         async Task<bool> TryDeliverAsync(MqInstanceOptions instance, PendingDelivery delivery, Queue<DeferredStateUpdate>? batch)
         {
             try
             {
-                await DeliverAsync(instance, delivery, batch, capacity, token);
+                var services = GetRunServices();
+                var db = services.GetRequiredService<DatabaseContext>();
+                if (await DeliverAsync(instance, delivery, batch, capacity, db, services, token))
+                {
+                    db.ChangeTracker.Clear();
+                }
+                else
+                {
+                    await DiscardRunScopeAsync();
+                }
                 return true;
             }
             catch (Exception exception)
@@ -165,6 +200,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
                     _pending.Enqueue(delivery);
                 }
 
+                await DiscardRunScopeAsync();
                 if (exception is OperationCanceledException && token.IsCancellationRequested)
                 {
                     throw;
@@ -184,12 +220,13 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
 
             try
             {
-                await CommitStateUpdatesAsync(updates, token);
+                await CommitUpdatesAsync(updates);
                 updates.Clear();
                 return true;
             }
             catch (Exception exception) when (!token.IsCancellationRequested)
             {
+                await DiscardRunScopeAsync();
                 firstFailure ??= exception;
                 if (IsDatabaseBusy(exception))
                 {
@@ -221,7 +258,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         {
             try
             {
-                await CommitStateUpdatesAsync([item], token);
+                await CommitUpdatesAsync([item]);
                 return true;
             }
             catch (Exception exception)
@@ -231,6 +268,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
                     PublishUnknown(item.Delivery, item.State, item.PreviousSuppressedCount);
                 }
 
+                await DiscardRunScopeAsync();
                 if (exception is OperationCanceledException && token.IsCancellationRequested)
                 {
                     throw;
@@ -246,10 +284,9 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         => (exception is DbUpdateException ? exception.InnerException : exception) is SqliteException
             { SqliteErrorCode: 5 or 6 }; // SQLITE_BUSY / SQLITE_LOCKED
 
-    private async Task CommitStateUpdatesAsync(IEnumerable<DeferredStateUpdate> batch, CancellationToken token)
+    private static async Task CommitStateUpdatesAsync(DatabaseContext db, IEnumerable<DeferredStateUpdate> batch,
+        CancellationToken token)
     {
-        await using var scope = scopes.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
         foreach (var item in batch)
         {
             var entry = db.MqNotificationStates.Attach(item.State);
@@ -280,12 +317,11 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         }
     }
 
-    private async Task DeliverAsync(MqInstanceOptions instance, PendingDelivery delivery,
-        Queue<DeferredStateUpdate>? updates, StateCapacity capacity, CancellationToken token)
+    private async Task<bool> DeliverAsync(MqInstanceOptions instance, PendingDelivery delivery,
+        Queue<DeferredStateUpdate>? updates, StateCapacity capacity, DatabaseContext db, IServiceProvider services,
+        CancellationToken token)
     {
         var (failure, channel, channelId) = delivery;
-        await using var scope = scopes.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
         var target = await db.MqNotificationStates
             .Where(state => state.InstanceId == instance.Id && state.Topic == failure.Topic && state.ChannelId == channelId)
             .DefaultIfEmpty()
@@ -302,7 +338,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
             if (!await capacity.CanCreateAsync(db, token))
             {
                 MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, null, 0, "capacity");
-                return;
+                return true;
             }
             state = new MqNotificationStateEntity { Id = ids.GetLongId(), InstanceId = instance.Id, Topic = failure.Topic, ChannelId = channelId };
             db.MqNotificationStates.Add(state);
@@ -312,13 +348,13 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
             state.DeliveryStatus = "disabled";
             await SaveReservationAsync(db, delivery, capacity, creating, token);
             MqNotificationRuntime.Publish(instance.Id, failure.Topic, channel, state.SuppressedUntil, state.SuppressedCount, "disabled");
-            return;
+            return true;
         }
         var now = DateTimeOffset.UtcNow;
         if (updates != null && now < state.SuppressedUntil)
         {
             updates.Enqueue(new(instance, delivery, state));
-            return;
+            return true;
         }
 
         var suppressed = state.SuppressedCount;
@@ -328,15 +364,16 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         if (!send)
         {
             PublishState(delivery, state);
-            return;
+            return true;
         }
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(12));
         string outcome;
+        var reuseScope = true;
         try
         {
-            var sender = scope.ServiceProvider.GetRequiredService<INotificationSender>();
+            var sender = services.GetRequiredService<INotificationSender>();
             var result = await sender.SendAsync(channelId, new NotificationMessage
             {
                 Title = "SData 消费失败：" + instance.Name,
@@ -350,13 +387,21 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
             PublishUnknown(delivery, state, suppressed);
             throw;
         }
-        catch (OperationCanceledException) { outcome = "timeout"; }
-        catch (Exception) when (!token.IsCancellationRequested) { outcome = "failed"; }
+        catch (OperationCanceledException)
+        {
+            outcome = "timeout";
+            reuseScope = false;
+        }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            outcome = "failed";
+            reuseScope = false;
+        }
 
         if (updates != null)
         {
             updates.Enqueue(new(instance, delivery, state, outcome));
-            return;
+            return reuseScope;
         }
 
         SetOutcome(delivery, state, outcome);
@@ -371,6 +416,7 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         }
 
         PublishState(delivery, state);
+        return reuseScope;
     }
 
     private static async Task SaveReservationAsync(DatabaseContext db, PendingDelivery delivery, StateCapacity capacity,

@@ -334,6 +334,13 @@ Feature: 数据接入
     Then 入队样本保留采集时的状态、计数及历史诊断 JSON
     And 每个有待落库规则的实例只发布一次本次写入器故障
 
+  @INGEST-MQ-DELIVERY-SCOPE @auto:xunit
+  Scenario: 同轮复用 SQLite 工作范围并隔离渠道异常
+    Given 工作器顺序处理同轮的多个渠道
+    When 正常查读状态，或有渠道在预留、调用发送器时发生异常
+    Then 处理成功后清除跟踪状态，异常后重建 SQLite 上下文
+    And 后续渠道读取当前启用状态，已成功预留的结果可在后续批次写回
+
   @INGEST-MQ-DELIVERY-OUTCOME-BATCH @auto:xunit
   Scenario: 单独预留后合批写回投递结果
     Given 同轮有多个 MQ 告警渠道需要发送

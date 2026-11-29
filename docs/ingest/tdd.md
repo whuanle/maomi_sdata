@@ -47,6 +47,7 @@
 | @INGEST-MQ-RUNTIME-UPDATES | `MqRuntimeTests.UpdatesKeepRuleKeysAndConcurrentPersistenceWaitsIndependent` | 2026-11-30 基线及候选通过；覆盖同名不同匹配方式、区分大小写、并发累计、逆序结束和重复释放。154 真实写入器核对接收、提交回执和确认计数 |
 | @INGEST-MQ-SAMPLER-SESSION | `MqConsumptionSamplerTests` | 2026-11-30 基线复现重启后继承 2 个缺口。候选覆盖同会话累计、重启清零、重试和移除规则；154 真实缓冲及 DuckDB 回读核对两个会话 |
 | @INGEST-MQ-SAMPLER-DIAGNOSTICS | `MqConsumptionSamplerTests.PreservesDiagnosticAndCounterSnapshotWhenRuntimeChangesBeforeEnqueue` | 2026-11-30 基线及候选均通过。核对同名不同匹配模式、故障恢复时的快照隔离和实例通知去重；154 真实 DuckDB 回读核对故障以及重启后样本的历史 JSON |
+| @INGEST-MQ-DELIVERY-SCOPE | `MqRetryNotificationTests.ReusesDeliveryContextAndReopensItAfterChannelFailure` | 2026-11-30 真实 SQLite 核对同轮上下文复用，预留异常及发送器异常后重建，并覆盖同轮停用渠道 |
 | @INGEST-MQ-DELIVERY-OUTCOME-BATCH | `MqRetryNotificationTests.DeliveryOutcomesBatchAfterReservationsAndNeverResendOnWriteFailure` | 2026-11-30 真实 SQLite 验证发送前可读到已提交预留、结果合批、结果保存故障回退及发送器只调用一次 |
 | @INGEST-MQ-DELIVERY-SUPPRESSION-BATCH | `MqRetryNotificationTests.SuppressionBatchCommitsOnceOrFallsBackWithoutDoublingCounts` | 2026-11-30 真实 SQLite 核对正常合批、单渠道触发器失败回退和同一状态键再次出现时的计数 |
 | @INGEST-MQ-DELIVERY-CAPACITY | `MqRetryNotificationTests.CapacityCountsDurableReservationsEvenWhenOneChannelFails` | 2026-11-30 真实 SQLite 验证 4096 上限、预留与结果写入错误、失败后重读及下一轮恢复；基线每个渠道重复查询容量 |
