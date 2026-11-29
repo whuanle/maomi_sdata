@@ -65,4 +65,5 @@
 | @STORE-COLD19 | `DuckDbArchiveCatalogTests` | 实际 DuckDB 覆盖指标物理表、日志及链路视图的冻结排序、边界、发布隐藏、重启恢复及删除，验证取消重试和伴生表删除失败时回滚 |
 | @STORE-COLD20 | `BlockedLegacyTraceFreezePreservesIndexesAndAllowsRetryAfterRestart`、`LegacyTraceFreezeKeepsArchivedRowsAndReleasesHotIndexName` | 实际旧宽表复现额外 ART 索引阻塞，覆盖失败、取消、重启、重试和活动日表重建 |
 | @STORE-COLD21 | `ArchiveSweepIsolationTests` | 实际 DuckDB、SQLite 和 Parquet 验证单批失败、同日迟到数据延后、其他日期与域继续、合并报告多批错误、取消及重试无重复发布 |
+| @STORE-COLD22 | `ArchiveWarmsColdLedgerBeforeTakingSourceWriteLease`、`ArchivePublishesOnlyItsBatchAndPreservesPreviousSnapshotAndSuppression`、`ArchiveRecoversPersistedBatchAfterCancellationBeforePublication` | SQLite 拦截计数与并发源读取验证首次加载不占写锁、单批发布、隐藏对象、全量刷新和提交后取消恢复 |
 | 四类归档、迟到补报、失败重试与重启恢复 | `ArchiveLifecycleTests.cs` + Store 全量；设置页/API 测试 | 2026-11-19：Store 153/153、Metrics 46/46，前端相关 7/7，前端构建通过；未重启部署新后端，真实 S3 四类验收待部署 |
