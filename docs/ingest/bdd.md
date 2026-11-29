@@ -334,6 +334,13 @@ Feature: 数据接入
     Then 入队样本保留采集时的状态、计数及历史诊断 JSON
     And 每个有待落库规则的实例只发布一次本次写入器故障
 
+  @INGEST-MQ-DELIVERY-SUPPRESSION-BATCH @auto:xunit
+  Scenario: 冷却窗口内的抑制计数按批提交
+    Given 多个渠道均有有效的冷却窗口
+    When 同轮处理这些渠道的重复消费告警
+    Then 最多 32 条抑制更新一起持久化，发送器调用次数不增加
+    And 批次失败后逐渠道重试，已处理的计数不重复增加
+
   @INGEST-MQ-DELIVERY-STATE-READ @auto:xunit
   Scenario: 一次读取渠道可用性和已有冷却窗口
     Given 渠道启用、停用或已删除，可能已有消息的冷却记录

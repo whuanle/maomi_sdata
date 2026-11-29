@@ -277,6 +277,102 @@ public class MqRetryNotificationTests
         }
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task SuppressionBatchCommitsOnceOrFallsBackWithoutDoublingCounts(bool failBatch, bool channelAlias)
+    {
+        const long id = 8_700_000_000_000_000_200;
+        var directory = Directory.CreateTempSubdirectory("sdata-notification-batch-");
+        try
+        {
+            var counter = new SaveCounter();
+            var sender = new Sender();
+            var settings = new Settings(id);
+            settings.Instance.NotificationChannelIds = channelAlias ? ["1", "01", "2", "3"] : ["1", "2", "3"];
+            await using var services = new ServiceCollection()
+                .AddDbContext<DatabaseContext>(builder => builder.UseSqlite("Data Source=" + Path.Combine(directory.FullName, "test.db"))
+                    .AddInterceptors(counter))
+                .AddSingleton<INotificationSender>(sender).BuildServiceProvider();
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                await db.Database.EnsureCreatedAsync();
+                foreach (var channel in Enumerable.Range(1, 3))
+                {
+                    db.NotificationChannels.Add(new NotificationChannelEntity
+                    {
+                        Id = channel, Enabled = true, Name = $"fixture-{channel}", Type = "webhook", ProtectedConfig = "unused",
+                    });
+                    db.MqNotificationStates.Add(new MqNotificationStateEntity
+                    {
+                        Id = 10 + channel, InstanceId = id, Topic = "batch", ChannelId = channel, SuppressedCount = 4,
+                        SuppressedUntil = DateTimeOffset.UtcNow.AddHours(1), DeliveryStatus = "sent",
+                    });
+                }
+
+                await db.SaveChangesAsync();
+                if (failBatch)
+                {
+                    await db.Database.ExecuteSqlRawAsync("""
+                        CREATE TRIGGER fail_suppression BEFORE UPDATE OF suppressed_count ON mq_notification_state
+                        WHEN NEW.channel_id = 2
+                        BEGIN SELECT RAISE(ABORT, 'fixture suppression failure'); END
+                        """);
+                }
+            }
+
+            using var worker = new MqNotificationWorker(services.GetRequiredService<IServiceScopeFactory>(),
+                settings, new DefaultIdProvider(1), NullLogger<MqNotificationWorker>.Instance);
+            counter.Count = 0;
+            MqFailureEvents.Publish(new(id, "batch", "parse", "fixture", "fixture", DateTimeOffset.UtcNow, 3));
+            await worker.RunOnceAsync(default);
+            var calls = counter.Count;
+            var firstCount = channelAlias ? 10L : 7L;
+            Assert.Equal(new long[] { firstCount, failBatch ? 4 : 7, 7 }, await Counts());
+            Assert.Empty(sender.Messages);
+            if (failBatch)
+            {
+                await using (var scope = services.CreateAsyncScope())
+                {
+                    var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                    await db.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_suppression");
+                }
+
+                await worker.RunOnceAsync(default);
+                Assert.Equal(new long[] { 7, 7, 7 }, await Counts());
+                Assert.Empty(sender.Messages);
+            }
+
+            Assert.Equal(failBatch ? 4 : channelAlias ? 2 : 1, calls);
+
+            async Task<long[]> Counts()
+            {
+                await using var scope = services.CreateAsyncScope();
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                return await db.MqNotificationStates.Where(state => state.InstanceId == id)
+                    .OrderBy(state => state.ChannelId).Select(state => state.SuppressedCount).ToArrayAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory.FullName, recursive: true);
+        }
+    }
+
+    private sealed class SaveCounter : SaveChangesInterceptor
+    {
+        public int Count { get; set; }
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            Count++;
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
     private sealed class ReadCounter : DbCommandInterceptor
     {
         public int Count { get; set; }
