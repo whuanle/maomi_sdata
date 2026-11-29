@@ -279,60 +279,82 @@ public class RetentionService : BackgroundService
         return expired;
     }
 
+    private const int DeleteBatchSize = 32;
+    private const int LedgerWriteChunkSize = 512;
+
     private async Task ExpireColdObjectsAsync(IReadOnlyList<ArchivedObject> archived, HashSet<string> shared, HashSet<string> newlyHidden,
         HashSet<string> metadataOnly, CancellationToken cancellationToken)
     {
         try
         {
-            foreach (var group in archived.GroupBy(row => row.ObjectKey, StringComparer.Ordinal))
+            foreach (var batch in archived.GroupBy(row => row.ObjectKey, StringComparer.Ordinal).Chunk(DeleteBatchSize))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var key = group.Key;
-                var ids = group.Select(row => row.Id).ToArray();
-                var wasPending = group.Any(row => row.DeletePending);
-                var marked = false;
-                var removedPrimary = false;
+                var physical = batch.Where(group => !shared.Contains(group.Key)).ToArray();
+                var registered = physical.Length == 0 || await TryRegisterDeletesAsync(
+                    physical.SelectMany(group => group).Select(row => row.Id).ToArray(), cancellationToken);
+                if (registered)
+                {
+                    newlyHidden.ExceptWith(physical.Select(group => group.Key));
+                }
+
+                var completed = new List<long[]>(batch.Length);
                 try
                 {
-                    if (shared.Contains(key))
+                    foreach (var group in batch)
                     {
-                        if (wasPending)
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var key = group.Key;
+                        var ids = group.Select(row => row.Id).ToArray();
+                        if (shared.Contains(key))
                         {
-                            _logger.LogWarning("冷存对象 {ObjectKey} 已处于删除流程且另有台账引用，暂缓清理", key);
+                            if (group.Any(row => row.DeletePending))
+                            {
+                                _logger.LogWarning("冷存对象 {ObjectKey} 已处于删除流程且另有台账引用，暂缓清理", key);
+                                continue;
+                            }
+
+                            completed.Add(ids);
+                            metadataOnly.Add(key);
                             continue;
                         }
 
-                        await DeleteLedgerRowsAsync(ids, cancellationToken);
-                        metadataOnly.Add(key);
-                        continue;
-                    }
+                        if (!registered)
+                        {
+                            // 批量登记失败时按对象隔离错误。未成功登记的对象不发起删除。
+                            if (physical.Length == 1 || !await TryRegisterDeletesAsync(ids, cancellationToken))
+                            {
+                                continue;
+                            }
 
-                    var markedCount = await SetDeletePendingAsync(ids, true, cancellationToken);
-                    newlyHidden.Remove(key);
-                    if (markedCount != ids.Length)
-                    {
-                        continue;
-                    }
+                            newlyHidden.Remove(key);
+                        }
 
-                    marked = true;
-                    await DeleteColdObjectAsync(key, group.First().S3EndpointKey, group.Select(row => row.Domain).Distinct(), cancellationToken);
-                    removedPrimary = true;
-                    // 请求已完成，提交台账删除不再响应取消。失败时持久化标记留给下轮。
-                    await DeleteLedgerRowsAsync(ids, CancellationToken.None);
+                        try
+                        {
+                            await DeleteColdObjectAsync(key, group.First().S3EndpointKey, group.Select(row => row.Domain).Distinct(), cancellationToken);
+                            completed.Add(ids);
+                        }
+                        catch (Exception exception)
+                        {
+                            if (!key.StartsWith("s3://", StringComparison.Ordinal))
+                            {
+                                await TryRestoreLocalObjectAsync(key, ids);
+                            }
+
+                            if (exception is OperationCanceledException)
+                            {
+                                throw;
+                            }
+
+                            _logger.LogWarning(exception, "冷存归档 {ObjectKey} 清理未完成，将按台账状态重试", key);
+                        }
+                    }
                 }
-                catch (Exception exception)
+                finally
                 {
-                    if (marked && !removedPrimary && !key.StartsWith("s3://", StringComparison.Ordinal))
-                    {
-                        await TryRestoreLocalObjectAsync(key, ids);
-                    }
-
-                    if (exception is OperationCanceledException)
-                    {
-                        throw;
-                    }
-
-                    _logger.LogWarning(exception, "冷存归档 {ObjectKey} 清理未完成，将按台账状态重试", key);
+                    // 取消时也提交已确认的删除，其余已登记对象留给下轮。
+                    await CommitDeletedRowsAsync(completed);
                 }
             }
         }
@@ -341,6 +363,53 @@ public class RetentionService : BackgroundService
             foreach (var key in newlyHidden)
             {
                 _ledgerCache.Restore(key);
+            }
+        }
+    }
+
+    private async Task<bool> TryRegisterDeletesAsync(long[] ids, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await SetDeletePendingAsync(ids, true, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _logger.LogWarning(exception, "冷存归档待删除登记失败（{Count} 条台账）", ids.Length);
+            return false;
+        }
+    }
+
+    private async Task CommitDeletedRowsAsync(List<long[]> completed)
+    {
+        if (completed.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await DeleteLedgerRowsAsync(completed.SelectMany(ids => ids).ToArray());
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "冷存归档批量台账提交失败（{Count} 个对象），保留待删除状态", completed.Count);
+            if (completed.Count == 1)
+            {
+                return;
+            }
+
+            // 整批回滚后再按对象提交，避免单条错误挡住其他已删除对象。
+            foreach (var ids in completed)
+            {
+                try
+                {
+                    await DeleteLedgerRowsAsync(ids);
+                }
+                catch (Exception failure)
+                {
+                    _logger.LogWarning(failure, "冷存归档台账提交失败（{Count} 条），等待后续重试", ids.Length);
+                }
             }
         }
     }
@@ -377,19 +446,37 @@ public class RetentionService : BackgroundService
         await _objectStore.DeleteArchivedAsync(key, s3EndpointKey, cancellationToken);
     }
 
-    private async Task<int> SetDeletePendingAsync(long[] ids, bool pending, CancellationToken cancellationToken)
+    private async Task<bool> SetDeletePendingAsync(long[] ids, bool pending, CancellationToken cancellationToken)
     {
         await using var scope = _scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-        return await db.ColdArchives.Where(row => ids.Contains(row.Id))
-            .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.DeletePending, pending), cancellationToken);
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        foreach (var chunk in ids.Chunk(LedgerWriteChunkSize))
+        {
+            var updated = await db.ColdArchives.Where(row => chunk.Contains(row.Id))
+                .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.DeletePending, pending), cancellationToken);
+            if (updated != chunk.Length)
+            {
+                return false;
+            }
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return true;
     }
 
-    private async Task DeleteLedgerRowsAsync(long[] ids, CancellationToken cancellationToken)
+    private async Task DeleteLedgerRowsAsync(long[] ids)
     {
         await using var scope = _scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-        var deleted = await db.ColdArchives.Where(row => ids.Contains(row.Id)).ExecuteDeleteAsync(cancellationToken);
+        await using var transaction = await db.Database.BeginTransactionAsync(CancellationToken.None);
+        var deleted = 0;
+        foreach (var chunk in ids.Chunk(LedgerWriteChunkSize))
+        {
+            deleted += await db.ColdArchives.Where(row => chunk.Contains(row.Id)).ExecuteDeleteAsync(CancellationToken.None);
+        }
+
+        await transaction.CommitAsync(CancellationToken.None);
         _connectionManager.RecordRetentionArchiveRecordsExpired(deleted);
     }
 
@@ -398,9 +485,9 @@ public class RetentionService : BackgroundService
         try
         {
             // 本地文件删除是同步操作。再次确认文件存在后才能撤销标记；S3 请求结果可能不确定。
-            if (await _objectStore.ExistsAsync(key, CancellationToken.None))
+            if (await _objectStore.ExistsAsync(key, CancellationToken.None)
+                && await SetDeletePendingAsync(ids, false, CancellationToken.None))
             {
-                await SetDeletePendingAsync(ids, false, CancellationToken.None);
                 _ledgerCache.Restore(key);
             }
         }
