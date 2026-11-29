@@ -9,5 +9,7 @@
 | @METRICS-PROM11 | `PromqlExecutorTests.AggregateWithoutGrouping_CombinesSeriesAndKeepsEmptyWindows` | 2026-11-30：基线五种运算各复现两个同标签结果。候选本地及 154 Metrics 各 93/93，验证单值、空桶及空即时结果 |
 | @METRICS-PROM12 | `PromqlExecutorTests.AggregateRange_*` | 2026-11-30：冷热分组五项查询次数 5→1，两项聚合 rate 由 131→2。候选本地及 154 Metrics 各 93/93，覆盖分组别名、跨批次及部分末桶 |
 | @METRICS-PROM13 | `PromqlExecutorTests.AggregateProjection_PreservesLabelsWithPhysicalColumnNames` | 2026-11-30：sum 与 topk 的基线用例均复现标签错误。候选本地及 154 Metrics 各 95/95，覆盖即时、范围、普通字符串和 JSON 文本 |
+| @METRICS-PROM14 | `PromqlExecutorTests.WithoutAggregate_*` | 2026-11-30：基线七项失败，候选本地及 154 Metrics 各 104/104，覆盖五种聚合、实际 Parquet、空桶、部分末桶、属性顺序、历史标签及嵌套投影 |
+| @METRICS-PROM15 | `PromqlExecutorTests.RankedWithout_SelectsKPerGroupAndKeepsInputLabels` | 2026-11-30：基线两个排名用例只返回一个全局结果，候选验证即时和范围每组各选一个，保留原序列标签。纳入同一 104 项回归 |
 | @METRICS-S1 | `ui/src/design-system/__tests__/charts.test.tsx`、`Chart.test.tsx` | 2026-11-18：全量前端 209/209，构建通过；指标页缩放的浏览器交互验收待完成 |
 | @METRICS-GO1 | `go/cmd/sdata/prometheus_parity_test.go` | 2026-11-22：真实临时 DuckDB 定向通过，selector/aggregate=70、rate=0.5、bad_data 与面板毫秒精度；PromQL 仅对齐当前 C# 子集 |

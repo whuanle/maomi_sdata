@@ -95,6 +95,19 @@ Feature: 指标查询
     Then 即时和范围结果保留三个独立标签及其原始字符串值
     And 聚合值、时间和分组身份各自保留
 
+  @METRICS-PROM14 @auto:xunit
+  Scenario: PromQL without 按剩余标签归并序列
+    Given 输入序列的排除标签不同，剩余标签相同或不同，标签属性顺序也可能不同
+    When 执行带 without 的普通聚合
+    Then 每个时间桶按剩余标签归并，只返回组内聚合值和保留的标签
+    And 历史无效标签当作空对象，重复键沿用最后一个字符串值
+
+  @METRICS-PROM15 @auto:xunit
+  Scenario: PromQL without 在每组内独立排名
+    Given 输入包含多个保留标签组，每组有多个候选序列
+    When 对范围或即时查询执行带 without 的排名
+    Then 每组独立选出前 K 或后 K，入选序列保留原标签和指标名
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列
