@@ -142,6 +142,7 @@ public class IngestBuffer : IIngestBuffer
         if (failure != null && failure.RecoveredAt == null)
             Interlocked.CompareExchange(ref _writerFailure, failure with { RecoveredAt = DateTimeOffset.UtcNow }, failure);
     }
+    private readonly long _byteBudgetCeiling;
     private readonly long[] _processed = new long[KindNames.Length];
     private readonly long[] _dropped = new long[KindNames.Length];
 
@@ -159,6 +160,7 @@ public class IngestBuffer : IIngestBuffer
             FullMode = BoundedChannelFullMode.Wait,
         });
         Reader = new BufferedReader(_channel.Reader, _buffered);
+        _byteBudgetCeiling = Math.Max(1L, tuning.BufferByteBudgetCeilingBytes);
         Volatile.Write(ref _capacity, Math.Max(1, tuning.BufferCapacity));
         Volatile.Write(ref _byteBudgetBytes, Math.Max(1L, tuning.BufferByteBudgetBytes));
     }
@@ -283,6 +285,19 @@ public class IngestBuffer : IIngestBuffer
             return;
         }
 
+        // 超硬上限的记录永远无法入队。先检查整条 MQ 消息，避免前面的记录已提交而消息无法确认。
+        cancellationToken.ThrowIfCancellationRequested();
+        var firstEstimate = EstimatePersistedLog(records[0]);
+        var remainingEstimates = records.Count == 1 ? null : new long[records.Count - 1];
+        if (remainingEstimates is not null)
+        {
+            for (var i = 0; i < remainingEstimates.Length; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                remainingEstimates[i] = EstimatePersistedLog(records[i + 1]);
+            }
+        }
+
         Interlocked.Increment(ref _persistWaiters);
         try
         {
@@ -290,7 +305,7 @@ public class IngestBuffer : IIngestBuffer
             var receipt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             for (var i = 0; i < records.Count; i++)
             {
-                var estimated = EstimateRecord(records[i]);
+                var estimated = i == 0 ? firstEstimate : remainingEstimates![i - 1];
                 var reservation = WaitReserveBytesAsync(estimated, cancellationToken);
                 if (!reservation.IsCompleted)
                 {
@@ -318,6 +333,17 @@ public class IngestBuffer : IIngestBuffer
         {
             Interlocked.Decrement(ref _persistWaiters);
         }
+    }
+
+    private long EstimatePersistedLog(LogRecord record)
+    {
+        var estimated = EstimateRecord(record);
+        if (estimated > _byteBudgetCeiling)
+        {
+            throw new IngestRecordTooLargeException(estimated, _byteBudgetCeiling);
+        }
+
+        return estimated;
     }
 
     private bool TryWriteBuffered(IngestItem item)

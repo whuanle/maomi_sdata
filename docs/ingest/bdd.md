@@ -67,6 +67,12 @@ Feature: 数据接入
     When 第一批提交发生部分拒绝
     Then 已接受记录不重复入队，仅被拒记录退避重试后进入缓冲，原消息仍保持未确认直至持久化回执完成
 
+  @INGEST-MQ18 @auto:xunit
+  Scenario: 超过预算硬上限的 MQ 消息保持未确认
+    Given 已接收消息解码出超过接入预算硬上限的单条日志
+    When 持久化在准入前返回字节超限
+    Then 消费进入 persist 阻塞并记录 record_too_large，保持未确认，实例取消时退出等待
+
   @INGEST-PF08 @auto:xunit
   Scenario: 简单 JSON 批量按批入缓冲
     Given 接入请求包含日志、链路、指标或遥测记录

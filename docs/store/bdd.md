@@ -47,6 +47,12 @@ Feature: DuckDB 观测数据存储
     When DuckDB 成功提交且写入器等待下一批
     Then 批次载荷可被回收，队列预留已清账，两条数据均可查询
 
+  @STORE-PF28 @auto:xunit
+  Scenario: MQ 消息有单条记录超过字节硬上限
+    Given 一条 MQ 消息解码为多条日志
+    When 其中一条记录的估算值超过本进程的预算硬上限
+    Then 整条消息不入队；估算值仅超过当前可用额度的记录仍可等待释放或扩容
+
   @STORE-PF04 @auto:xunit
   Scenario: Rollup 仅重算前进水位附近固定迟到窗口内的桶
     Given 首轮回填已将水位写入 DuckDB，随后 DuckDB 连接管理器重启且水位前固定迟到窗口（10 分钟）内的桶又收到迟到指标
