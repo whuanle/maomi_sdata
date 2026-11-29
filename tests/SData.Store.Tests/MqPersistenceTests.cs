@@ -219,10 +219,11 @@ public class MqPersistenceTests
             new LogRecord { Body = "4" },
         ]);
 
-        Assert.Equal(3, result.Accepted);
-        Assert.Equal(1, result.Dropped);
-        Assert.Equal(3, buffer.Reader.Count);
-        Assert.Equal(1, buffer.GetStats().Dropped["log"]);
+        Assert.Equal(0, result.Accepted);
+        Assert.Equal(4, result.Dropped);
+        Assert.Equal(new[] { "1", "2", "3", "4" }, result.Rejected.Select(record => record.Body));
+        Assert.Equal(0, buffer.Reader.Count);
+        Assert.Equal(4, buffer.GetStats().Dropped["log"]);
     }
 
     [Fact]
