@@ -10,6 +10,12 @@ Feature: DuckDB 观测数据存储
     When 同时统计多个区分大小写的前缀并在删除日视图后重查
     Then 每项与该前缀独立枚举的数量一致，重复和重叠前缀各自计数
 
+  @STORE-PF22 @auto:xunit
+  Scenario: 按类型的队列深度跟踪实际入队与读出
+    Given 共享队列混合多种记录并可能已满
+    When 正常入队、整批拒绝、MQ 等待取消或写入器读出记录
+    Then 只有成功入队且尚未读出的记录计入对应类型，MQ 回执仍等待落库成功
+
   @STORE-PF04 @auto:xunit
   Scenario: Rollup 仅重算前进水位附近固定迟到窗口内的桶
     Given 首轮回填已将水位写入 DuckDB，随后 DuckDB 连接管理器重启且水位前固定迟到窗口（10 分钟）内的桶又收到迟到指标

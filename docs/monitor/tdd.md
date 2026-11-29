@@ -9,6 +9,7 @@
 | @MON-PF14 总览缓存过期、跨日与取消 | `QueryOverviewCommandHandlerTests.Overview_RefreshesAtExpiryAndUtcMidnight`、`Overview_CanceledRefreshLetsAnotherRequestPopulateTheCache` | 2026-11-30 验证五秒到期、UTC 午夜切表与取消后续查。本地与 154 均通过 |
 | @MON-PF15 指标抓取跳过历史表枚举 | `MonitorControllerTests.Metrics_ReadsTodayRowsWithoutListingHistoricalTables`、`Metrics_ReportsGcAndAvailableStorageSamples` | 2026-11-30 基线每次抓取枚举四次。候选只执行一轮当日统计，状态页仍枚举四域。本地 28/28，154 通过 27 项、跳过 macOS 原生用例 |
 | @MON-PF16 状态和总览批量目录计数 | `MonitorControllerTests.Metrics_ReadsTodayRowsWithoutListingHistoricalTables`、`QueryOverviewCommandHandlerTests.Handle_AggregatesChannelsTodayRowsAndStorage` | 2026-11-30 基线四域和七域分别枚举四次、七次，候选各取一次快照。本地 29/29，154 通过 28 项、跳过 macOS 原生用例 |
+| @MON-PF17 接入通道与共享深度 | `MonitorControllerTests.Metrics_ReadsTodayRowsWithoutListingHistoricalTables`、`QueryOverviewCommandHandlerTests.Handle_UsesEffectiveSettingsAndReturnsSafeConsumerSnapshots` | 2026-11-30 验证指标标签、分类型深度和共享总数。本地 32/32，154 通过 31 项、跳过 macOS 原生用例 |
 | @MON-PF01 GC、存储和 Store 耗时指标 | `MonitorControllerTests.Metrics_ReportsGcAndAvailableStorageSamples`、Store Rollup/归档/保留专项 | 2026-11-21：Monitor 22 通过、1 平台跳过；Store Rollup/归档/保留专项 14/14 通过；验证 GC/存储采样、锁和阶段/维护直方图及工作量计数。未启动宿主做 HTTP 抓取 |
 | GC 分代回收次数指标 | `/metrics` 的 `sdata_gc_collection_count_total{generation}`、`ResourceSnapshot.GcCollectionCount0/1/2` | 2026-11-20：随宿主 Release 编译通过；Monitor 21 通过 1 平台跳过；与 OTel Runtime 标准 GC 指标互补 |
 | 总览/状态今日行数批量统计 | `QueryOverviewCommandHandlerTests`（`StubStoreInfo.CountTablesAsync`）、Monitor 全量 | 2026-11-20：Monitor 21 通过 1 平台跳过；七域/四域 count 合并为单条查询，输出与逐表统计一致 |

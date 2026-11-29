@@ -29,7 +29,7 @@
 - 总览的七域今日行数由进程单例 `OverviewTodayRowsCache` 一次批量统计，共用基于 UTC 日期和单调时钟的 5 秒快照。并发未命中只执行一次统计，取消或失败释放等待并允许后续请求重试。缓冲、存储、MQ 摘要随每个请求读取。
 - 存储探测直接读数据库文件大小（Monitor.Core 经传递引用 AppConst），不给 IStoreInfo 增加契约面。
 - 前端 api client 统一 `/api` 前缀，与全局 ApiRouteConvention("api") 对齐；overview 端点用 action 级绝对路由 `/api/overview/status`。
-- Overview 仅轮询 Monitor 接口，每 10 秒刷新；移除日志/链路样本查询，今日总量采用七域 UTC 数据日期口径，落库/丢弃为进程累计。共享队列长度不按类型累加。
+- Overview 仅轮询 Monitor 接口，每 10 秒刷新；移除日志/链路样本查询，今日总量采用七域 UTC 数据日期口径，落库/丢弃为进程累计。共享队列长度直接读取 Store 的总深度。总览通道与 `sdata_buffer_count` 使用按类型的队列深度。
 - ResourceSampler 用 Process/Stopwatch 差分计算进程 CPU；Windows 用 GetSystemTimes/GlobalMemoryStatusEx，Linux 用 /proc/stat、/proc/meminfo，当前进程的 cgroup 挂载提供容器配额；macOS 用 Mach host_statistics/host_statistics64 与 sysctl hw.memsize，运行时读取页大小（兼容 4KB/16KB），可用内存按 free + inactive 估计，不等同于活动监视器口径。Mach host 端口引用每次采样后释放。系统可见资源不等于物理宿主，首次 CPU 差分前为空。
 - S3 配置标志与最近列举状态分开；只读列举统计通过 Store.Shared 快照获取，范围、失败与旧值口径见 [store 设计](../store/sdd.md)。不调用写对象测试。MQ 空闲/历史落库不推断实时连通性。
 
