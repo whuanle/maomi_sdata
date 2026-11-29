@@ -114,21 +114,24 @@ public class QueryDslExecutorTests
     }
 
     /// <summary>metrics 聚合端到端：bucket 分桶 + avg 别名列.</summary>
-    [Fact]
-    public async Task ExecuteAsync_MetricsBucket_ReturnsAggregateColumns()
+    /// <param name="crossesHour">是否在整点再次取样.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_MetricsBucket_ReturnsAggregateColumns(bool crossesHour)
     {
         using var harness = new ExecutorHarness();
-        var now = DateTimeOffset.UtcNow;
+        var boundary = new DateTimeOffset(2025, 1, 15, 13, 0, 0, TimeSpan.Zero);
         var batch = new List<IngestItem>
         {
-            new(IngestKind.Metric, new MetricPointRecord { Name = "cpu", Timestamp = now.AddMinutes(-1), Value = 4 }),
-            new(IngestKind.Metric, new MetricPointRecord { Name = "cpu", Timestamp = now.AddMinutes(-2), Value = 6 }),
+            new(IngestKind.Metric, new MetricPointRecord { Name = "cpu", Timestamp = boundary.AddMicroseconds(-1), Value = 6 }),
+            new(IngestKind.Metric, new MetricPointRecord { Name = "cpu", Timestamp = crossesHour ? boundary : boundary.AddMicroseconds(-2), Value = 4 }),
         };
         await harness.Writer.FlushAsync(batch, harness.Token);
 
         var model = new QueryDslModel
         {
-            Range = new QueryRange { From = now.AddMinutes(-5), To = now.AddMinutes(5) },
+            Range = new QueryRange { From = boundary.AddMinutes(-5), To = boundary.AddMinutes(5) },
             Bucket = new QueryBucket { Step = "1h", Func = "avg", Field = "value" },
             Limit = 10,
         };
@@ -138,9 +141,13 @@ public class QueryDslExecutorTests
         Assert.Equal(1, response.TablesScanned);
         Assert.Contains("bucket", response.Columns);
         Assert.Contains("avg", response.Columns);
-        var row = Assert.Single(response.Rows);
-        Assert.Equal(5.0, Convert.ToDouble(row["avg"], System.Globalization.CultureInfo.InvariantCulture), 6);
-        Assert.IsType<DateTimeOffset>(row["bucket"]);
+        var rows = response.Rows.Select(row => (
+            Bucket: Assert.IsType<DateTimeOffset>(row["bucket"]),
+            Average: Convert.ToDouble(row["avg"], System.Globalization.CultureInfo.InvariantCulture)));
+        (DateTimeOffset Bucket, double Average)[] expected = crossesHour
+            ? [(boundary.AddHours(-1), 6), (boundary, 4)]
+            : [(boundary.AddHours(-1), 5)];
+        Assert.Equal(expected, rows.OrderBy(row => row.Bucket));
     }
 
     /// <summary>执行测试夹具：临时库 + 缓冲 + 写入器 + DSL 执行器.</summary>

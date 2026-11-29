@@ -273,6 +273,12 @@ Feature: DuckDB 观测数据存储
     Then 数值/时间字段直接比较且参数绑定，JSON 字段经 TRY_CAST(… AS DOUBLE) 数值比较
     Then 字符串字段比较拒绝并抛 400（统一搜索页 HyperDX 式 field:>100 语法走此通道）
 
+  @STORE-DSL6 @auto:xunit
+  Scenario: 指标均值按固定的 UTC 整点分桶
+    Given 两个样本位于固定 UTC 整点前，或其中一个恰好位于整点
+    When 查询编译器或执行器按 1 小时计算平均值
+    Then 同桶样本合并为一个平均值，整点样本进入新桶
+
 Feature: 冷存档与三段保留（T512，契约 C4/C5）
 
   @STORE-ARCH7 @auto:xunit

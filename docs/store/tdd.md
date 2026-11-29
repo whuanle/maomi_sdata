@@ -29,6 +29,7 @@
 | @STORE-S6 | 手工验证（可写 e2e 脚本补充） | 未自动化 |
 | @STORE-DSL1–4 | `QueryDslTests`（26 例）+ `QueryDslExecutorTests`（4 例） | 通过（2026-11-15，T310/T311） |
 | @STORE-DSL5 | `QueryDslTests` 比较操作符 4 例（数值 gt/lte 绑定、JSON TRY_CAST、字符串拒绝、时间 lt）+ `Execute_MetricsValueGt` | 通过（2026-11-16，统一搜索页） |
+| @STORE-DSL6 | `QueryDslTests.Execute_MetricsBucketAvg` 和 `QueryDslExecutorTests.ExecuteAsync_MetricsBucket_ReturnsAggregateColumns` | 本地与 154 各 4/4。固定 UTC 时间，每条路径覆盖同桶、整点跨桶及期望桶时间 |
 | Store 回归工程 | `dotnet test tests/SData.Store.Tests/SData.Store.Tests.csproj -c Release` | 2026-11-29：312/312，通过真实 DuckDB、SQLite 与本地 HTTP 夹具；测试沿用自动调参接口和视图门面，包含链路冻结修复 |
 | @STORE-ARCH1–3 | `ArchiveTests`（3 例）+ `tests/SData.Database.Tests/ColdArchiveTests` | 通过（2026-11-15，T512） |
 | @STORE-COLD-E2E | MinIO 真实 S3 归档一致性 + S3 超期对象清理（清单见 sop 冷存储对接） | e2e 待集成窗（T513；本地冷目录路径已由 ArchiveTests 覆盖） |
