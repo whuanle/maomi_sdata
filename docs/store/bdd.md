@@ -250,6 +250,13 @@ Feature: DuckDB 观测数据存储
     Then 编译产物为 SELECT 且一切外部值经 DuckDBParameter 绑定、表名来自 TimeTables 天表集合
     Then 白名单外字段/操作符/聚合函数拒绝并抛 400 BusinessException
 
+  @STORE-DSL8 @auto:xunit
+  Scenario: 热层与历史分区混查时保留聚合计数
+    Given 查询时段含有活动天表、冻结快照、旧宽表和冷归档
+    And 活动天表含有重复资源字典编号以及缺少资源的数据行
+    When 查询日志或链路的分组聚合
+    Then 每组计数与原始天视图一致，资源筛选和资源字段聚合仍返回字典中的值
+
   @STORE-DSL2 @auto:xunit
   Scenario: JSON 标签过滤走 json_extract_string
     When 过滤 attributes.k8s.pod（logs/traces）或 labels.host（metrics）

@@ -75,7 +75,7 @@ public class QueryDslExecutorService : IQueryDslExecutor
         }
 
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-        var compiled = QueryDslCompiler.Compile(model, domain, resolved);
+        var compiled = QueryDslCompiler.Compile(model, domain, resolved, _connectionManager.FindHotResourceTables);
         var columnar = model.Columnar;
         var response = await _connectionManager.QueryAsync(compiled.Sql, compiled.Parameters, async reader =>
         {
