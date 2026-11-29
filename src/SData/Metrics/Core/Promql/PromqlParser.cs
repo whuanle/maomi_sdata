@@ -30,7 +30,9 @@ public sealed class PromqlParser
     public static PromqlNode Parse(string input)
     {
         var parser = new PromqlParser(input);
-        return parser.ParseExpr();
+        var expression = parser.ParseExpr();
+        parser.Expect(PromqlTokenKind.Eof, "表达式末尾包含多余内容");
+        return expression;
     }
 
     private PromqlNode ParseExpr()
@@ -59,8 +61,14 @@ public sealed class PromqlParser
 
         if (token.Kind == PromqlTokenKind.Number)
         {
+            if (!double.TryParse(token.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+                || !double.IsFinite(value))
+            {
+                throw new PromqlParseException(token.Position, "数值无效或超出支持的范围");
+            }
+
             _pos++;
-            return new PromqlNumber(double.Parse(token.Text, System.Globalization.CultureInfo.InvariantCulture)) { Position = token.Position };
+            return new PromqlNumber(value) { Position = token.Position };
         }
 
         if (token.Kind == PromqlTokenKind.LParen)
@@ -93,21 +101,31 @@ public sealed class PromqlParser
 
         Expect(PromqlTokenKind.LParen, "聚合缺少参数括号");
         int? param = null;
-        if (_tokens[_pos].Kind == PromqlTokenKind.Number)
+        var numberToken = _tokens[_pos];
+        if (opToken.Text is "topk" or "bottomk")
         {
-            var numberToken = _tokens[_pos];
-            param = (int)double.Parse(numberToken.Text, System.Globalization.CultureInfo.InvariantCulture);
+            if (numberToken.Kind != PromqlTokenKind.Number)
+            {
+                throw new PromqlParseException(opToken.Position, "topk/bottomk 需要数量参数（如 topk(3, ...)）");
+            }
+
+            if (!decimal.TryParse(numberToken.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var count)
+                || count < 0 || count >= int.MaxValue + 1m)
+            {
+                throw new PromqlParseException(numberToken.Position, "排名数量参数无效或超出支持的范围");
+            }
+
+            param = (int)count;
             _pos++;
             Expect(PromqlTokenKind.Comma, "topk/bottomk 参数后缺少逗号");
+        }
+        else if (numberToken.Kind == PromqlTokenKind.Number)
+        {
+            throw new PromqlParseException(numberToken.Position, "仅 topk/bottomk 支持数量参数");
         }
 
         var argument = ParseExpr();
         Expect(PromqlTokenKind.RParen, "聚合缺少右括号");
-
-        if ((opToken.Text == "topk" || opToken.Text == "bottomk") && param == null)
-        {
-            throw new PromqlParseException(opToken.Position, "topk/bottomk 需要数量参数（如 topk(3, ...)）");
-        }
 
         return new PromqlAggregate(opToken.Text, argument, grouping, without, param) { Position = opToken.Position };
     }

@@ -208,6 +208,12 @@ Feature: 指标查询
     Then 范围内的值按十进制转换为 tick，非法或溢出输入返回 bad_data
     And 不合法的请求不执行 DuckDB 查询，合法步长大于整个区间时只计算一个以请求终点为上界的桶
 
+  @METRICS-PROM30 @auto:xunit
+  Scenario: PromQL 拒绝多余内容和非法聚合参数
+    Given 指标有可查询的采样值
+    When 即时或范围表达式在合法前缀后附带多余内容，或写入非法数值和不受支持的聚合数量
+    Then 返回带位置的 bad_data，并在访问指标存储前拒绝请求
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列
