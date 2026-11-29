@@ -27,6 +27,7 @@
 - `IStoreInfo.CountTablesByPrefix` 对管理器的键快照遍历一次，区分大小写并按请求顺序返回计数。表和视图沿用单前缀枚举口径，重叠或重复前缀独立统计。
 - `IngestBuffer.GetStats` 读取共享队列总深度和按类型的待取计数。发布前增加，失败时回滚，成功读出时扣减；等待可写的 MQ 记录进入队列后才计入。总深度和各类深度为独立观测。
 - 单条、批量和 MQ 准入分别计算载荷估算，每个队列条目保留当次预留值。写入器分组时汇总预留，事务成功后一次性归还，失败重试使用同一预算。直接构造的落库条目预留为零。
+- MQ 正在等待的单条记录超过当前总预算时，即使队列为空也记为调参压力。连续两次采样后，按最小的超当前预算需求仅增长字节额度，受进程内存加 DuckDB 限额及新预算的 85% 安全线和静态硬上限约束。取得预留或取消后移除需求。
 - 写入器在本轮处理结束时清空批次中的记录引用，保留列表容量供下一批复用。事务失败的原批次在重试期间仍保留。
 - RUM 事件、会话、回放和 MQ 消费统计采样按每条 192 B 固定开销与所有文本字段的 UTF-8 字节数预留共享预算。回放按队列保存的 Base64 字符串估算，消费采样计入诊断 JSON。
 - MQ 接入先按整条消息估算各记录。任一记录超过固定预算硬上限时，在申请额度前返回超限错误；通过检查后逐条以原估算申请当前动态额度。
@@ -51,7 +52,7 @@
 9. S3 SECRET 统一由 `S3SecretBuilder` 组装（启动 SECRET 与连接测试共用）：ENDPOINT 归一化为裸 host[:port]（DuckDB httpfs 不接受协议头，带 `http(s)://` 会拼出 `http://{bucket}.http//host...` → Could not resolve hostname）、`USE_SSL` 按协议头推导（无前缀按 http）、`URL_STYLE 'path'`（MinIO 等 IP 端点虚主机寻址永远无法解析，与 `S3ObjectStore` 的 `ForcePathStyle=true` 一致）。SECRET 是 DuckDB 连接实例内存态，重启即失：`StoreInitializer.StartAsync` 以 `GetS3()`（SQLite 覆盖 &gt; 文件回退）为真相源 `CREATE OR REPLACE` 重建，并同步合并值回 `SystemOptions.S3`（`S3ObjectStore`/`ColdCacheService` 同源生效）；缺此步骤时查询拼出 `s3://` URL 而无匹配 SECRET，httpfs 走默认 AWS 端点（`in region ''` + NoSuchBucket）。
 10. 冷备双写并存（本地磁盘冷备）：分片目的地恒含本地键 `data/cold/{domain}/{day[_HH]}.parquet`（与 S3 桶内 `{prefix}/{domain}/...` 结构同构），配置 S3 时每分片追加 `s3://` 键（`BuildShardPlan` 纯函数）；写入顺序本地先、S3 后，逐目的地 `COPY` + 行数校验，每个目的地各落一行台账（同 ShardName，行数一致）；任一目的地失败整轮失败不落台账（全有或全无，冻结表保留下轮覆盖半写重试）——本地磁盘因此成为归档的硬性目的地（磁盘满会阻塞归档批次）。查询侧按 ShardName 去重、本地优先收录，S3 副本跳过（防重复扫描出重复行），S3-only 历史分片仍走缓存/直读；清理经 `IObjectStore` 按对象键逐行路由介质，双写天然对称。
 11. logs/traces 视图门面 + resource 字典去重（2026-11-23，写入性能）：物理数据在 `log_data_/trace_data_` 窄表（resource_id BIGINT），resource 原文按物理分区在 `log_res_/trace_res_` 字典表中去重（`ResourceInterner` 按分区世代缓存已提交映射，OTLP 同块共享引用走批内引用相等快路径，事务回滚不发布临时映射，雪花 id 跨重启唯一）；天名 `logs_yyyymmdd` 本身是暴露旧宽列序的视图（`LEFT JOIN` 字典表），查询层（LogStore 投影/DSL json_extract/冷层 parquet union/UI facet SQL/MCP 目录）零改动。写入端以 `SELECT LIMIT 0` 列布局自适应双形态（旧宽表共存）。冻结=伴生表单事务原子改名 + 重建宽列快照视图；DROP 视图连带 DROP 伴生表；伴生表前缀刻意不以 `logs_/traces_` 开头避免前缀枚举碰撞，MCP 目录跳过伴生表。
-12. 性能参数收归自动调控（2026-11-23，`ITuningState` 唯一真相源）：启动按 cgroup CPU 配额与容器/主机内存上限算静态基线（DuckDB 内存=环境内存 50%、线程=有效核数、查询并发=核数一半、缓冲预算=环境内存 10% 等，默认值来自压测择优）；缓冲容量/字节预算/批量为动态值由 `AdaptiveTuningService` 扩缩——高水位（≥80% 连续 2 tick 或丢弃）且内存余量满足「进程占用 + DuckDB 限额 + 新预算 ≤ 环境内存 × 85%」时 ×1.25 增长（OOM 硬顶防容器被杀），空闲 5 分钟 ×0.75 回缩基线；`IngestBuffer` 通道容量退化为「硬顶 × 2」溢出安全网，实际闸门为自管 CAS 条数 + 字节预算双动态闸（`Resize` 热生效）。用户配置面彻底移除（system.json 残留键被 ConfigurationBinder 忽略）。
+12. 性能参数收归自动调控（2026-11-23，`ITuningState` 唯一真相源）：启动按 cgroup CPU 配额与容器/主机内存上限算静态基线（DuckDB 内存=环境内存 50%、线程=有效核数、查询并发=核数一半、缓冲预算=环境内存 10% 等，默认值来自压测择优）；缓冲容量/字节预算/批量为动态值由 `AdaptiveTuningService` 扩缩——常规水位扩容要求连续两次采样观察到水位 ≥80% 或出现丢弃，且内存余量满足「进程占用 + DuckDB 限额 + 新预算 ≤ 环境内存 × 85%」时 ×1.25 增长（OOM 硬顶防容器被杀），空闲 5 分钟 ×0.75 回缩基线；`IngestBuffer` 通道容量退化为「硬顶 × 2」溢出安全网，实际闸门为自管 CAS 条数 + 字节预算双动态闸（`Resize` 热生效）。用户配置面彻底移除（system.json 残留键被 ConfigurationBinder 忽略）。
 
 
 - 自动归档以 UTC 零点为日期基准，天表日期 ≤ 当天减 HotDays 即到期（HotDays>0 且 ColdDays>0）；一天策略归档昨天但不归档今天。S3 URI 不执行本地目录创建，仍按写对象→回读行数校验→索引→台账→DROP 顺序执行。

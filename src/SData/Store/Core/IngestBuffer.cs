@@ -96,6 +96,7 @@ public class IngestBuffer : IIngestBuffer
     private long _byteBudgetBytes;
     private long _estimatedBytes;
     private ByteBudgetSignal? _byteBudgetSignal;
+    private readonly Dictionary<long, int> _waitingByteCounts = new();
     private int _count;
     private IngestWriterFailure? _writerFailure;
     private int _persistWaiters;
@@ -561,26 +562,69 @@ public class IngestBuffer : IIngestBuffer
     private async Task WaitForByteBudgetAsync(long bytes, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        do
+        lock (_waitingByteCounts)
         {
-            var signal = Volatile.Read(ref _byteBudgetSignal);
-            if (signal is null)
-            {
-                var next = new ByteBudgetSignal();
-                signal = Interlocked.CompareExchange(ref _byteBudgetSignal, next, null) ?? next;
-            }
-
-            signal.Register(bytes);
-            // 注册后再检查，覆盖首次预留失败和登记等待之间发生的释放或扩容。
-            if (TryReserveBytes(bytes))
-            {
-                return;
-            }
-
-            await signal.Task.WaitAsync(cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
+            _waitingByteCounts.TryGetValue(bytes, out var count);
+            _waitingByteCounts[bytes] = count + 1;
         }
-        while (!TryReserveBytes(bytes));
+
+        try
+        {
+            do
+            {
+                var signal = Volatile.Read(ref _byteBudgetSignal);
+                if (signal is null)
+                {
+                    var next = new ByteBudgetSignal();
+                    signal = Interlocked.CompareExchange(ref _byteBudgetSignal, next, null) ?? next;
+                }
+
+                signal.Register(bytes);
+
+                // 注册后再检查，覆盖首次预留失败和登记等待之间发生的释放或扩容。
+                if (TryReserveBytes(bytes))
+                {
+                    return;
+                }
+
+                await signal.Task.WaitAsync(cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            while (!TryReserveBytes(bytes));
+        }
+        finally
+        {
+            lock (_waitingByteCounts)
+            {
+                var count = _waitingByteCounts[bytes];
+                if (count == 1)
+                {
+                    _waitingByteCounts.Remove(bytes);
+                }
+                else
+                {
+                    _waitingByteCounts[bytes] = count - 1;
+                }
+            }
+        }
+    }
+
+    /// <summary>取仍在等待且超过当前总预算的最小记录估算值；无符合项时为零.</summary>
+    internal long MinimumWaitingBytesAbove(long budget)
+    {
+        lock (_waitingByteCounts)
+        {
+            var minimum = long.MaxValue;
+            foreach (var (bytes, _) in _waitingByteCounts)
+            {
+                if (bytes > budget)
+                {
+                    minimum = Math.Min(bytes, minimum);
+                }
+            }
+
+            return minimum == long.MaxValue ? 0 : minimum;
+        }
     }
 
     /// <summary>释放未成功入队或已成功提交的条目预留.</summary>
