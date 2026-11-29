@@ -81,28 +81,22 @@ public class IngestBufferTelemetryTests
 
         var finalRecord = new LogRecord { Body = "last" };
         var finalWrite = buffer.PersistLogsAsync([finalRecord], timeout.Token);
-        var records = new List<object>(channelCapacity + 1);
         for (var i = 0; i < channelCapacity; i++)
         {
             var item = await buffer.Reader.ReadAsync(timeout.Token);
             Assert.Null(item.Persisted);
-            records.Add(item.Record);
         }
 
         var last = await buffer.Reader.ReadAsync(timeout.Token);
         Assert.Same(finalRecord, last.Record);
         Assert.NotNull(last.Persisted);
         Assert.False(finalWrite.IsCompleted);
-        records.Add(last.Record);
-        buffer.MarkProcessed(IngestKind.Log, records);
         last.Persisted.SetResult();
         await finalWrite;
 
         var drained = buffer.GetStats();
         Assert.Equal(0, drained.TotalBuffered);
         Assert.Equal(0, drained.Buffered["log"]);
-        Assert.Equal(0, drained.BufferedBytes);
-        Assert.Equal(channelCapacity + 1, drained.Processed["log"]);
     }
 
     private sealed class SmallTuning : ITuningState

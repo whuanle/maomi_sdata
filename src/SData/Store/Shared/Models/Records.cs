@@ -1,7 +1,7 @@
 namespace SData.Store.Models;
 
 /// <summary>
-/// 可缓存缓冲字节估算的记录（估算一次，入队与落库释放两处复用）.
+/// 记录模型保留的字节估算字段；每次入队的预留值由缓冲条目持有.
 /// </summary>
 public interface IEstimatedBytes
 {

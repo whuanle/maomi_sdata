@@ -30,7 +30,7 @@ public class IngestBufferStats
     /// </summary>
     public Dictionary<string, long> Dropped { get; set; } = new();
 
-    /// <summary>缓冲中已估算的载荷字节数.</summary>
+    /// <summary>尚未释放的载荷预留字节，包含已出队待提交的记录.</summary>
     public long BufferedBytes { get; set; }
 
     /// <summary>接入字节预算上限（启动配置）.</summary>
