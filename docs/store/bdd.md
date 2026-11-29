@@ -462,6 +462,12 @@ Feature: 冷存档与三段保留（T512，契约 C4/C5）
     Then 伴生物理表在单事务内原子改名并重建宽列快照视图（归档 COPY/词项索引零改动），
       DROP 视图连带 DROP 伴生窄表与字典表；冷层 parquet 保持宽列格式
 
+  @STORE-TRACE-FREEZE1 @auto:xunit
+  Scenario: 默认索引下冻结旧链路分区
+    Given 旧链路分区带关联标识索引和资源内容
+    When 冻结该分区后收到同一天的迟到链路
+    Then 旧链路和资源仍可从快照读取，迟到链路保存在有独立索引的新热分区
+
   @STORE-RES4 @auto:xunit
   Scenario: 资源内容在日志、链路及日期分区中完整可查
     Given 两天的日志和链路共享同一资源内容
