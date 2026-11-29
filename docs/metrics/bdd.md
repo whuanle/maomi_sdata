@@ -194,6 +194,13 @@ Feature: 指标查询
     Then 每个键使用最后一个字符串值，响应标签与筛选和分组一致
     And 有效字符串后的非字符串不覆盖它，重复键原始数据继续保留原序列身份
 
+  @METRICS-PROM28 @auto:xunit
+  Scenario: PromQL 无分组外层聚合读取真正的数值列
+    Given 内层聚合投影与 value 或 bucket 同名的标签，且部分序列缺少该标签
+    When 对内层结果做无分组或空 by 的即时及范围聚合
+    Then 各聚合使用内层数值列，count 包含数值存在且缺少该标签的序列
+    And 冷热 rate、空桶及部分末桶保持原有时间语义
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列

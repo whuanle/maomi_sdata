@@ -1127,6 +1127,71 @@ public class PromqlExecutorTests : IDisposable
         Assert.Empty(empty.Result);
     }
 
+    [Theory]
+    [InlineData("sum", "value", 18d, 24d)]
+    [InlineData("sum by ()", "VALUE", 18d, 24d)]
+    [InlineData("avg", "Value", 6d, 8d)]
+    [InlineData("min", "value", 2d, 4d)]
+    [InlineData("max", "Value", 10d, 12d)]
+    [InlineData("count", "value", 3d, 3d)]
+    public async Task UngroupedAggregate_UsesNumericColumnWhenInnerProjectsAValueLabel(
+        string operation, string labelName, double first, double last)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(129.5);
+        string[] labels =
+        [
+            $$"""{"host":"a","{{labelName}}":"300","bucket":"edge","tag0":"first"}""",
+            $$"""{"host":"b","{{labelName}}":"500","bucket":"api","tag0":"second"}""",
+            """{"host":"c","bucket":"edge","tag0":"third"}""",
+        ];
+        for (var i = 0; i < labels.Length; i++)
+        {
+            Insert("outer_numeric", from.AddMilliseconds(100), 2 + i * 4, labels[i]);
+            Insert("outer_numeric", from.AddSeconds(129.1), 4 + i * 4, labels[i]);
+        }
+
+        var expression = $"{operation}(max by (bucket,{labelName},host,tag0)(outer_numeric))";
+        var vector = await _executor.ExecuteAsync(expression, from, to, null);
+        var before = QueryCount();
+        var matrix = await _executor.ExecuteAsync(expression, from, to, TimeSpan.FromSeconds(1));
+
+        var instant = Assert.Single(vector.Result);
+        Assert.Empty(instant.Metric);
+        Assert.Equal((to.AddMilliseconds(-1), last), instant.Value);
+        var range = Assert.Single(matrix.Result);
+        Assert.Empty(range.Metric);
+        Assert.Equal([(from.AddMilliseconds(999), first), (to.AddMilliseconds(-1), last)], range.Values);
+        Assert.Equal(2, QueryCount() - before);
+    }
+
+    [Fact]
+    public async Task UngroupedAggregate_UsesNumericRateValuesAcrossColdAndHotSamples()
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var from = midnight.AddSeconds(-1);
+        var to = midnight.AddMilliseconds(400);
+        Insert("outer_rate", midnight.AddMilliseconds(100), 4d, """{"host":"a","value":"label","bucket":"edge"}""");
+        Insert("outer_rate", midnight.AddMilliseconds(200), 8d, """{"host":"b","value":"label","bucket":"edge"}""");
+        var parquet = Path.Combine(_tempDirectory, "outer-rate.parquet");
+        var escapedPath = parquet.Replace("'", "''", StringComparison.Ordinal);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            COPY (SELECT 'outer_rate' AS name, CAST($ts AS TIMESTAMP) AS ts, value, labels
+                  FROM (VALUES (1::DOUBLE, '{"host":"a","value":"label","bucket":"edge"}'),
+                               (2::DOUBLE, '{"host":"b","value":"label","bucket":"edge"}')) AS fixture(value, labels))
+            TO '{{escapedPath}}' (FORMAT PARQUET)
+            """, [new DuckDBParameter("ts", from.AddMilliseconds(500).UtcDateTime)]);
+        var executor = new PromqlExecutor(_connectionManager, new LocalOnlyResolver(_connectionManager, parquet),
+            SystemSettingsProvider.FileOnly(new SystemOptions()));
+
+        var result = await executor.ExecuteAsync(
+            "sum(max by (value,host,bucket)(rate(outer_rate[3s])))", from, to, TimeSpan.FromSeconds(1));
+
+        var series = Assert.Single(result.Result);
+        Assert.Empty(series.Metric);
+        Assert.Equal([(midnight.AddMilliseconds(-1), 0d), (to.AddMilliseconds(-1), 3d)], series.Values);
+    }
+
     [Fact]
     public async Task NestedAggregate_ReturnsWideIntegerValuesAsPromqlSamples()
     {
