@@ -30,11 +30,10 @@ public static class OtlpProtoParser
     public static List<LogRecord> ParseLogs(ExportLogsServiceRequest request)
     {
         var records = new List<LogRecord>();
-        // 单请求内复用同一 JSON 写出缓冲，避免每条记录分配 MemoryStream + 中间数组
-        var jsonBuffer = new ArrayBufferWriter<byte>();
+        using var jsonOutput = new JsonOutput();
         foreach (var resourceLogs in request.ResourceLogs)
         {
-            var resourceJson = ResourceToJson(resourceLogs.Resource, jsonBuffer);
+            var resourceJson = ResourceToJson(resourceLogs.Resource, jsonOutput);
             var service = OtlpJson.ExtractServiceName(resourceJson);
 
             foreach (var scopeLogs in resourceLogs.ScopeLogs)
@@ -56,7 +55,7 @@ public static class OtlpProtoParser
                         Body = AnyValueToString(logRecord.Body),
                         TraceId = BytesToHex(logRecord.TraceId),
                         SpanId = BytesToHex(logRecord.SpanId),
-                        AttributesJson = AttributesToJson(logRecord.Attributes, jsonBuffer),
+                        AttributesJson = AttributesToJson(logRecord.Attributes, jsonOutput),
                         ResourceJson = resourceJson,
                     });
                 }
@@ -74,11 +73,10 @@ public static class OtlpProtoParser
     public static List<SpanRecord> ParseTraces(ExportTraceServiceRequest request)
     {
         var records = new List<SpanRecord>();
-        // 单请求内复用同一 JSON 写出缓冲，避免每条 span 分配 MemoryStream + 中间数组
-        var jsonBuffer = new ArrayBufferWriter<byte>();
+        using var jsonOutput = new JsonOutput();
         foreach (var resourceSpans in request.ResourceSpans)
         {
-            var resourceJson = ResourceToJson(resourceSpans.Resource, jsonBuffer);
+            var resourceJson = ResourceToJson(resourceSpans.Resource, jsonOutput);
             var service = OtlpJson.ExtractServiceName(resourceJson);
 
             foreach (var scopeSpans in resourceSpans.ScopeSpans)
@@ -106,8 +104,8 @@ public static class OtlpProtoParser
                         Name = span.Name,
                         Kind = SpanKinds[Math.Clamp((int)span.Kind, 0, SpanKinds.Length - 1)],
                         Status = span.Status?.Code switch { Status.Types.StatusCode.Ok => "ok", Status.Types.StatusCode.Error => "error", _ => "unset" },
-                        AttributesJson = AttributesToJson(span.Attributes, jsonBuffer),
-                        EventsJson = EventsToJson(span.Events, jsonBuffer),
+                        AttributesJson = AttributesToJson(span.Attributes, jsonOutput),
+                        EventsJson = EventsToJson(span.Events, jsonOutput),
                         ResourceJson = resourceJson,
                     });
                 }
@@ -125,10 +123,10 @@ public static class OtlpProtoParser
     public static List<MetricPointRecord> ParseMetrics(ExportMetricsServiceRequest request)
     {
         var records = new List<MetricPointRecord>();
-        var jsonBuffer = new ArrayBufferWriter<byte>();
+        using var jsonOutput = new JsonOutput();
         foreach (var resourceMetrics in request.ResourceMetrics)
         {
-            var resourceJson = ResourceToJson(resourceMetrics.Resource, jsonBuffer);
+            var resourceJson = ResourceToJson(resourceMetrics.Resource, jsonOutput);
             var service = OtlpJson.ExtractServiceName(resourceJson);
 
             foreach (var scopeMetrics in resourceMetrics.ScopeMetrics)
@@ -142,17 +140,17 @@ public static class OtlpProtoParser
 
                     if (metric.Gauge != null)
                     {
-                        ParsePoints(metric.Gauge.DataPoints, metric.Name, "gauge", resourceJson, service, jsonBuffer, records);
+                        ParsePoints(metric.Gauge.DataPoints, metric.Name, "gauge", resourceJson, service, jsonOutput, records);
                     }
 
                     if (metric.Sum != null)
                     {
-                        ParsePoints(metric.Sum.DataPoints, metric.Name, "sum", resourceJson, service, jsonBuffer, records);
+                        ParsePoints(metric.Sum.DataPoints, metric.Name, "sum", resourceJson, service, jsonOutput, records);
                     }
 
                     if (metric.Histogram != null)
                     {
-                        ParseHistogram(metric.Histogram.DataPoints, metric.Name, jsonBuffer, records);
+                        ParseHistogram(metric.Histogram.DataPoints, metric.Name, jsonOutput, records);
                     }
                 }
             }
@@ -167,7 +165,7 @@ public static class OtlpProtoParser
         string kind,
         string? resourceJson,
         string service,
-        ArrayBufferWriter<byte> jsonBuffer,
+        JsonOutput jsonOutput,
         List<MetricPointRecord> records)
     {
         foreach (var point in points)
@@ -180,7 +178,7 @@ public static class OtlpProtoParser
             var timestamp = point.TimeUnixNano > 0
                 ? DateTimeOffset.FromUnixTimeMilliseconds((long)point.TimeUnixNano / 1_000_000)
                 : DateTimeOffset.UtcNow;
-            var labelsJson = AttributesToJson(point.Attributes, jsonBuffer);
+            var labelsJson = AttributesToJson(point.Attributes, jsonOutput);
             if (labelsJson != null && resourceJson != null)
             {
                 labelsJson = $"{{\"service\":{JsonSerializer.Serialize(service)},\"labels\":{labelsJson}}}";
@@ -201,14 +199,14 @@ public static class OtlpProtoParser
         }
     }
 
-    private static void ParseHistogram(RepeatedField<HistogramDataPoint> points, string metricName, ArrayBufferWriter<byte> jsonBuffer, List<MetricPointRecord> records)
+    private static void ParseHistogram(RepeatedField<HistogramDataPoint> points, string metricName, JsonOutput jsonOutput, List<MetricPointRecord> records)
     {
         foreach (var point in points)
         {
             var timestamp = point.TimeUnixNano > 0
                 ? DateTimeOffset.FromUnixTimeMilliseconds((long)point.TimeUnixNano / 1_000_000)
                 : DateTimeOffset.UtcNow;
-            var labelsJson = AttributesToJson(point.Attributes, jsonBuffer) ?? "{}";
+            var labelsJson = AttributesToJson(point.Attributes, jsonOutput) ?? "{}";
             if (point.Count > 0)
             {
                 records.Add(new MetricPointRecord
@@ -265,29 +263,24 @@ public static class OtlpProtoParser
     /// <summary>
     /// resource → JSON 对象字符串（属性转 JSON，形状与 OtlpJson.AttributesToJson 一致）；无属性返回 null.
     /// </summary>
-    private static string? ResourceToJson(Resource? resource, ArrayBufferWriter<byte> buffer)
+    private static string? ResourceToJson(Resource? resource, JsonOutput output)
     {
-        return resource == null ? null : AttributesToJson(resource.Attributes, buffer);
+        return resource == null ? null : AttributesToJson(resource.Attributes, output);
     }
 
     /// <summary>
     /// proto KeyValue 属性列表 → JSON 对象字符串（{"key": value}）；空返回 null.
-    /// 写出复用调用方传入的缓冲（跨记录 Clear 复用），避免每条记录分配 MemoryStream 与中间数组.
     /// </summary>
-    private static string? AttributesToJson(RepeatedField<KeyValue> attributes, ArrayBufferWriter<byte> buffer)
+    private static string? AttributesToJson(RepeatedField<KeyValue> attributes, JsonOutput output)
     {
         if (attributes.Count == 0)
         {
             return null;
         }
 
-        buffer.Clear();
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            WriteAttributes(writer, attributes);
-        }
-
-        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+        var writer = output.BeginDocument();
+        WriteAttributes(writer, attributes);
+        return output.FinishDocument();
     }
 
     private static void WriteAttributes(Utf8JsonWriter writer, RepeatedField<KeyValue> attributes)
@@ -390,37 +383,32 @@ public static class OtlpProtoParser
 
     /// <summary>
     /// span 事件列表 → JSON 数组字符串；空返回 null（与 JSON parser 的 GetRawText 形状一致）.
-    /// 写出复用调用方传入的缓冲，避免每条 span 分配 MemoryStream 与中间数组.
     /// </summary>
-    private static string? EventsToJson(RepeatedField<Span.Types.Event> events, ArrayBufferWriter<byte> buffer)
+    private static string? EventsToJson(RepeatedField<Span.Types.Event> events, JsonOutput output)
     {
         if (events.Count == 0)
         {
             return null;
         }
 
-        buffer.Clear();
-        using (var writer = new Utf8JsonWriter(buffer))
+        var writer = output.BeginDocument();
+        writer.WriteStartArray();
+        foreach (var spanEvent in events)
         {
-            writer.WriteStartArray();
-            foreach (var spanEvent in events)
+            writer.WriteStartObject();
+            writer.WriteString("timeUnixNano", spanEvent.TimeUnixNano.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            writer.WriteString("name", spanEvent.Name);
+            if (spanEvent.Attributes.Count > 0)
             {
-                writer.WriteStartObject();
-                writer.WriteString("timeUnixNano", spanEvent.TimeUnixNano.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                writer.WriteString("name", spanEvent.Name);
-                if (spanEvent.Attributes.Count > 0)
-                {
-                    writer.WritePropertyName("attributes");
-                    WriteAttributes(writer, spanEvent.Attributes);
-                }
-
-                writer.WriteEndObject();
+                writer.WritePropertyName("attributes");
+                WriteAttributes(writer, spanEvent.Attributes);
             }
 
-            writer.WriteEndArray();
+            writer.WriteEndObject();
         }
 
-        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+        writer.WriteEndArray();
+        return output.FinishDocument();
     }
 
     private static readonly string HexDigits = "0123456789abcdef";
@@ -480,5 +468,35 @@ public static class OtlpProtoParser
             <= 20 => "ERROR",
             _ => "FATAL",
         };
+    }
+
+    /// <summary>在一个请求内复用写出器和缓冲，每份文档在重置前复制为独立字符串.</summary>
+    private sealed class JsonOutput : IDisposable
+    {
+        private readonly ArrayBufferWriter<byte> _buffer = new();
+        private Utf8JsonWriter? _writer;
+
+        public Utf8JsonWriter BeginDocument()
+        {
+            if (_writer == null)
+            {
+                _writer = new Utf8JsonWriter(_buffer);
+            }
+            else
+            {
+                _buffer.ResetWrittenCount();
+                _writer.Reset();
+            }
+
+            return _writer;
+        }
+
+        public string FinishDocument()
+        {
+            _writer!.Flush();
+            return Encoding.UTF8.GetString(_buffer.WrittenSpan);
+        }
+
+        public void Dispose() => _writer?.Dispose();
     }
 }

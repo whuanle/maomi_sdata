@@ -13,6 +13,7 @@
 - `OtlpV1Controller`（`/v1/logs|traces|metrics`，T111）：标准 OTLP/HTTP 接收器，`application/x-protobuf` 与 JSON 双格式、gzip 请求体自动解压；普通和 gzip 请求体分块核对累计解码字节，超出当前预算时停止读取并返回 429，读完后在解析前复查额度。JSON 从解析缓冲解码，protobuf 在缓冲区原位解析；旧路径 `/ingest/otlp/v1/*` 转发同一处理链（保留一个版本周期后废弃）。
 - `OtlpGrpcLogs/Traces/MetricsService`（`Ingest/Core/Grpc/`，T112）：OTLP gRPC 三服务直接使用已解码的请求对象，调用与 OTLP/HTTP protobuf 共用的 `OtlpProtoParser` 记录映射，再逐条入缓冲；缓冲满经 `partialSuccess` 上报对应信号的拒绝数（Collector 可识别）。
 - `OtlpLogParser / OtlpTraceParser / OtlpMetricParser`（JSON）+ `OtlpProtoParser`（proto，static，经 `OtlpProtoParserService` 包装注入）：resource 属性提取 `service.name`、severityNumber→文本、nanos 时间戳、kvlist→JSON 字符串、histogram 派生 `.count/.sum`。
+- `OtlpProtoParser` 在单批请求内复用同一个 UTF-8 JSON 写出器和字节缓冲。每份资源属性、记录属性和 span 事件先转换为独立字符串，再重置写出状态。HTTP protobuf、gRPC 和 MQ 复用这条映射路径。
 - `EsBulkController` + `EsBulkParser`（`/_bulk`，T120）：NDJSON 按原请求的字符切片定位动作和文档，直接解析行切片。日志保留原始 JSON 正文，`_index` 和 `_id` 按固定字段输出元数据，update/delete 返回单项 400。部分接收返回 HTTP 200，按动作原顺序给出 201、400 和单项 429。背压且无记录入队时返回整批 429。
 - `IngestApiKeyFilter`（T113 收口）：接入 key 三态提取——`X-Api-Key` 头 > `Authorization: Bearer` > `Basic`（username 任意，password=Key，Filebeat/Collector 惯例）；服务器写入强制鉴权，旧 `Ingest.RequireAuth=false` 忽略并警告；key 哈希存 SQLite `ingest_key`，有界缓存通过撤销版本立即失效。gRPC 使用 `IngestAuthenticationInterceptor`，标准 `/v1/*` 与 `/api/v1/*` 别名并存。默认开发 Key 被禁用，显式初始化 Key 不在删除后重播种。
 - 宿主 `ConfigureGrpcModule`（T112）：AddGrpc + gRPC 服务注册；标准采集端口内置固化不可配置——4317=OTLP gRPC（纯 HTTP/2）、4318=OTLP HTTP、9200=ES `_bulk`（Kestrel 多端口共享同一应用路由），主端口一并显式 Listen（Kestrel 显式 Listen 时 UseUrls 失效；附加端口与主端口重叠时跳过避免重复绑定）。
