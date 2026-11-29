@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Numerics;
 using DuckDB.NET.Data;
 using SData.Infra.Exceptions;
 using SData.Metrics.Promql;
@@ -11,7 +12,7 @@ namespace SData.Metrics.Promql;
 
 /// <summary>
 /// PromQL 查询执行（T711）：解析 → 表解析（区间一次 ResolveAsync）→ 翻译 → 参数化执行 → Prometheus 形状序列.
-/// 即时查询取区间末端；范围选择器、rate 及其直接聚合支持批量分桶.
+    /// 即时查询取区间末端；范围选择器、rate 及其聚合支持批量分桶.
 /// 跨度校验与 QueryDsl 同规则（MaxQueryDays；含冷层放宽至 ColdMaxQueryDays，均为运行参数）.
 /// </summary>
 public class PromqlExecutor : IPromqlExecutor
@@ -89,20 +90,15 @@ public class PromqlExecutor : IPromqlExecutor
         }
 
         var safeStep = step.Value <= TimeSpan.Zero ? TimeSpan.FromSeconds(1) : step.Value;
-        var rangeInput = (node as PromqlAggregate)?.Argument ?? node;
-        var alignedRate = rangeInput is PromqlCall { Function: "rate", Argument: PromqlVectorSelector { Range: { } window } }
-            && window > TimeSpan.Zero && window.Ticks % TimeSpan.TicksPerMicrosecond == 0
-            && sourceTo.Ticks % TimeSpan.TicksPerMicrosecond == 0;
-        var supportsBatch = (alignedRate || rangeInput is PromqlVectorSelector)
-            && node is not PromqlAggregate { Operator: "topk" or "bottomk", Param: null or < 0 };
-        if (supportsBatch && to - from > safeStep
-            && sourceFrom.Ticks % TimeSpan.TicksPerMicrosecond == 0 && safeStep.Ticks % TimeSpan.TicksPerMicrosecond == 0)
+        if (to - from > safeStep
+            && sourceFrom.Ticks % TimeSpan.TicksPerMicrosecond == 0 && safeStep.Ticks % TimeSpan.TicksPerMicrosecond == 0
+            && SupportsBatchedRange(node, sourceTo))
         {
             await ReadBatchRangeAsync(node, from, to, sourceFrom, safeStep, resolved, result, cancellationToken);
             return result;
         }
 
-        // 多层聚合及无法按存储精度分批的窗口沿用逐桶求值。
+        // 无法按存储精度分批的窗口沿用逐桶求值。
         var rateLookback = RateLookback(node);
         var seriesByMetric = new Dictionary<Dictionary<string, string>, PromqlSeries>(MetricLabelSetComparer.Instance);
         for (var bucket = from; bucket < to; bucket = bucket.Add(safeStep))
@@ -131,6 +127,24 @@ public class PromqlExecutor : IPromqlExecutor
         }
 
         return result;
+    }
+
+    private static bool SupportsBatchedRange(PromqlNode node, DateTimeOffset sourceTo)
+    {
+        while (node is PromqlAggregate aggregate)
+        {
+            if (aggregate is { Operator: "topk" or "bottomk", Param: null or < 0 })
+            {
+                return false;
+            }
+
+            node = aggregate.Argument;
+        }
+
+        return node is PromqlVectorSelector
+            || (node is PromqlCall { Function: "rate", Argument: PromqlVectorSelector { Range: { } window } }
+                && window > TimeSpan.Zero && window.Ticks % TimeSpan.TicksPerMicrosecond == 0
+                && sourceTo.Ticks % TimeSpan.TicksPerMicrosecond == 0);
     }
 
     private async Task ReadBatchRangeAsync(PromqlNode node, DateTimeOffset from, DateTimeOffset to, DateTimeOffset sourceFrom, TimeSpan step, ResolvedTables tables, PromqlResult result, CancellationToken cancellationToken)
@@ -173,7 +187,7 @@ public class PromqlExecutor : IPromqlExecutor
                     }
 
                     var rawKey = ReadRawSeriesKey(reader, plan.HasMetricName, firstLabelColumn: 1);
-                    var sample = Convert.ToDouble(reader.GetValue(reader.FieldCount - 1));
+                    var sample = ReadValue(reader);
                     if (seriesByRawLabels.TryGetValue(rawKey, out var series))
                     {
                         series.Values.Add((stamp, sample));
@@ -254,11 +268,10 @@ public class PromqlExecutor : IPromqlExecutor
 
     private static (Dictionary<string, string> Metric, double Value) ReadSample(DbDataReader reader, PromqlSqlPlan plan, int firstLabelColumn = 0)
     {
-        var valueColumn = reader.FieldCount - 1;
+        var value = ReadValue(reader);
         if (plan.ProjectedLabelNames is not { } projectedLabels)
         {
-            return (DecodeRawMetric(ReadRawSeriesKey(reader, plan.HasMetricName, firstLabelColumn)),
-                Convert.ToDouble(reader.GetValue(valueColumn)));
+            return (DecodeRawMetric(ReadRawSeriesKey(reader, plan.HasMetricName, firstLabelColumn)), value);
         }
 
         // 读取计划中的标签名，保留大小写和与物理列同名的标签。
@@ -271,7 +284,14 @@ public class PromqlExecutor : IPromqlExecutor
             }
         }
 
-        return (metric, Convert.ToDouble(reader.GetValue(valueColumn)));
+        return (metric, value);
+    }
+
+    private static double ReadValue(DbDataReader reader)
+    {
+        // DuckDB 的整数 SUM 可以返回 HUGEINT，驱动将它映射为 BigInteger。
+        var value = reader.GetValue(reader.FieldCount - 1);
+        return value is BigInteger integer ? (double)integer : Convert.ToDouble(value);
     }
 
     private static (string? Name, string? Labels) ReadRawSeriesKey(DbDataReader reader, bool hasMetricName, int firstLabelColumn)

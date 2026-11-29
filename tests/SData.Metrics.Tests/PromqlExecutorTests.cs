@@ -225,7 +225,7 @@ public class PromqlExecutorTests : IDisposable
     [Theory]
     [InlineData("offset_fixture offset 1d", 2)]
     [InlineData("sum by (host) (rate(offset_fixture[1s] offset 1d))", 2)]
-    [InlineData("sum(sum by (host) (rate(offset_fixture[1s] offset 1d)))", 130)]
+    [InlineData("sum(sum by (host) (rate(offset_fixture[1s] offset 1d)))", 2)]
     public async Task OffsetRange_PreservesBatchBoundariesAndThePartialTail(string expression, int expectedQueries)
     {
         var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
@@ -1031,6 +1031,95 @@ public class PromqlExecutorTests : IDisposable
         }
 
         Assert.Empty(empty.Result);
+    }
+
+    [Fact]
+    public async Task NestedAggregate_ReturnsWideIntegerValuesAsPromqlSamples()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(2);
+        Insert("integer_fixture", from, 3, """{"region":"east","host":"a"}""");
+        Insert("integer_fixture", from, 1, """{"region":"east","host":"b"}""");
+        Insert("integer_fixture", from.AddSeconds(1), 4, """{"region":"east","host":"a"}""");
+        const string expression = "sum by (region)(count by (region,host)(integer_fixture))";
+
+        var vector = await _executor.ExecuteAsync(expression, from, to, null);
+        var matrix = await _executor.ExecuteAsync(expression, from, to, TimeSpan.FromSeconds(1));
+
+        var point = Assert.Single(vector.Result);
+        Assert.Equal("east", point.Metric["region"]);
+        Assert.Equal((to.AddMilliseconds(-1), 2d), point.Value);
+        var series = Assert.Single(matrix.Result);
+        Assert.Equal("east", series.Metric["region"]);
+        Assert.Equal([(from.AddMilliseconds(999), 2d), (to.AddMilliseconds(-1), 1d)], series.Values);
+    }
+
+    [Fact]
+    public async Task NestedRange_LeavesRateWithoutAnExplicitWindowOnThePerBucketPath()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("nested_fallback", from, 1, """{"host":"a"}""");
+        Insert("nested_fallback", from.AddMilliseconds(500), 5, """{"host":"a"}""");
+        Insert("nested_fallback", from.AddSeconds(1), 6, """{"host":"a"}""");
+        Insert("nested_fallback", from.AddMilliseconds(1500), 9, """{"host":"a"}""");
+        var before = QueryCount();
+
+        var result = await _executor.ExecuteAsync(
+            "sum(sum by (host)(rate(nested_fallback)))", from, from.AddSeconds(2), TimeSpan.FromSeconds(1));
+
+        Assert.Equal([(from.AddMilliseconds(999), 4d), (from.AddMilliseconds(1999), 3d)], Assert.Single(result.Result).Values);
+        Assert.Equal(2, QueryCount() - before);
+    }
+
+    [Theory]
+    [InlineData("sum by (bucket)(topk by (bucket)(1, max by (bucket, host, value)(nested_batch offset 1d)))")]
+    [InlineData("bottomk without (host, value)(1, max by (bucket, host, value)(nested_batch offset 1d))")]
+    [InlineData("max by (bucket)(sum without (host, value)(sum by (bucket, host, value)(rate(nested_batch[3s] offset 1d))))")]
+    [InlineData("sum(count by (bucket)(max by (bucket, host, value)(nested_batch offset 1d)))")]
+    [InlineData("topk(1, max by (bucket, host)(nested_batch offset 1d))")]
+    public async Task NestedRange_BatchesAllLevelsAcrossColdDataAndPreservesPerBucketResults(string expression)
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var dataFrom = midnight.AddSeconds(-128);
+        var from = dataFrom.AddDays(1);
+        var to = from.AddSeconds(130.5);
+        var step = TimeSpan.FromSeconds(1);
+        foreach (var second in new[] { 0, 126, 127, 128, 130 })
+        {
+            Insert("nested_batch", dataFrom.AddSeconds(second).AddMilliseconds(150), 3d * second, """{"bucket":"edge","host":"a","value":"tag"}""");
+            Insert("nested_batch", dataFrom.AddSeconds(second).AddMilliseconds(200), 3d * second + 3, """{"bucket":"edge","host":"b","value":"tag"}""");
+            Insert("nested_batch", dataFrom.AddSeconds(second).AddMilliseconds(100), 3d * second + 9, """{"bucket":"cloud","host":"c","value":"tag"}""");
+        }
+
+        Insert("nested_batch", dataFrom.AddSeconds(130.6), 999d, """{"bucket":"outside","host":"x","value":"tag"}""");
+        var parquet = Path.Combine(_tempDirectory, "nested-batch.parquet");
+        var escapedPath = parquet.Replace("'", "''", StringComparison.Ordinal);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            COPY (SELECT 'nested_batch' AS name, CAST($ts AS TIMESTAMP) AS ts,
+                         399::DOUBLE AS value, '{"bucket":"edge","host":"a","value":"tag"}' AS labels)
+            TO '{{escapedPath}}' (FORMAT PARQUET)
+            """, [new DuckDBParameter("ts", dataFrom.AddSeconds(127.6).UtcDateTime)]);
+        var executor = new PromqlExecutor(_connectionManager, new LocalOnlyResolver(_connectionManager, parquet),
+            SystemSettingsProvider.FileOnly(new SystemOptions()));
+
+        var before = QueryCount();
+        var actual = await executor.ExecuteAsync(expression, from, to, step);
+        var actualQueries = QueryCount() - before;
+        before = QueryCount();
+        // 亚微秒请求走逐桶路径，样本均离边界足够远。
+        var expected = await executor.ExecuteAsync(expression, from.AddTicks(1), to.AddTicks(1), step);
+
+        Assert.NotEmpty(expected.Result);
+        Assert.Equal(expected.Result.Count, actual.Result.Count);
+        foreach (var series in expected.Result)
+        {
+            var match = Assert.Single(actual.Result, candidate => candidate.Metric.Count == series.Metric.Count
+                && series.Metric.All(label => candidate.Metric.GetValueOrDefault(label.Key) == label.Value));
+            Assert.Equal(series.Values.Select(point => (point.Time.AddTicks(-1), point.Value)), match.Values);
+        }
+
+        Assert.Equal(131, QueryCount() - before);
+        Assert.Equal(2, actualQueries);
     }
 
     [Fact]

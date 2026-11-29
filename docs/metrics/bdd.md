@@ -156,6 +156,14 @@ Feature: 指标查询
     Then 外层使用内层输出的标签和值，已丢弃和缺失的标签不再出现在响应
     And 即时和范围查询保留标签原名，空窗不返回虚构的序列
 
+  @METRICS-PROM23 @auto:xunit
+  Scenario: 嵌套 PromQL 范围查询逐层保留分桶
+    Given 指标样本包含跨 UTC 日的冷热来源、偏移、空桶和部分末桶
+    When 对可分批的选择器或 rate 叠加分组、归约或排名
+    Then 各层按同一桶号独立计算，131 个桶只执行两次 DuckDB 查询，结果逐点与逐桶路径一致
+    And 不符合精度要求或未指定 rate 回看窗口的请求沿用逐桶路径
+    And 对 count 等整数结果继续求和时，即时和范围接口都返回可用数值
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列
