@@ -117,6 +117,55 @@ public class QueryOverviewCommandHandlerTests
         Assert.DoesNotContain("user:secret", json);
     }
 
+    [Fact]
+    public async Task Handle_PreservesMqStatePriorityAndTopicTotals()
+    {
+        const long first = 8_400_000_000_000_001_000;
+        var states = new[] { "starting", "retrying", "error", "persisting", "consuming", "idle" };
+        var configured = states.Select((state, index) => new MqInstanceOptions { Id = first + index, Name = state, Enabled = true }).ToList();
+        var topics = new[] { ("receive", "exact"), ("write", "exact"), ("connect", "exact") };
+        var settings = new StubSettings { Instances = configured.AsEnumerable().Reverse().ToList() };
+        try
+        {
+            foreach (var instance in configured)
+            {
+                MqRuntime.Start(instance.Id, topics);
+                MqRuntime.Connected(instance.Id);
+                MqRuntime.Persisted(instance.Id, 3);
+                MqRuntime.Persisted(instance.Id, "write", "exact", 7);
+            }
+
+            MqRuntime.Received(first, "receive", "exact", "receive", 10);
+            MqRuntime.BeginPersistence(first, "write", "exact");
+            MqRuntime.TopicState(first, "connect", "exact", "connect", "starting");
+            MqRuntime.PersistenceFailed(first + 1, "write", "exact");
+            MqRuntime.RetryScheduled(first + 1, 2, DateTimeOffset.UtcNow.AddMinutes(10));
+            MqRuntime.TopicState(first + 2, "connect", "exact", "connect", "starting");
+            MqRuntime.PersistenceFailed(first + 2, "write", "exact");
+            MqRuntime.Received(first + 3, "receive", "exact", "receive", 10);
+            MqRuntime.BeginPersistence(first + 3, "write", "exact");
+            MqRuntime.Received(first + 4, "receive", "exact", "receive", 10);
+            var full = MqRuntime.Snapshot().Single(item => item.InstanceId == first + 2);
+            await using var services = CreateServices(new StubStoreInfo(new()), settings: settings);
+
+            var response = await QueryOverviewAsync(services);
+
+            Assert.Equal(states.Reverse(), response.MqConsumers.Select(item => item.State));
+            Assert.All(response.MqConsumers, item => Assert.Equal(10, item.PersistedRecords));
+            var failed = Assert.Single(response.MqConsumers, item => item.InstanceId == first + 2);
+            Assert.Equal(full.LastPersistedAt, failed.LastPersistedAt);
+            Assert.Equal("消费出现异常，请联系管理员查看服务日志", failed.LastError);
+            Assert.Equal(3, full.Topics.Count);
+        }
+        finally
+        {
+            foreach (var instance in configured)
+            {
+                MqRuntime.Remove(instance.Id);
+            }
+        }
+    }
+
     [Theory]
     [InlineData("", "archive")]
     [InlineData("s3.example", "")]

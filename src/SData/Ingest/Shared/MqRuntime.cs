@@ -85,7 +85,7 @@ public static class MqRuntime
         var items = new List<MqRuntimeItem>(entries.Length);
         foreach (var pair in entries)
         {
-            items.Add(CopyInstance(pair.Key, pair.Value, now));
+            items.Add(CopyInstance(pair.Key, pair.Value, now, includeTopics: true));
         }
 
         return items;
@@ -290,7 +290,7 @@ public static class MqRuntime
             if (topic.PendingConfirmation == 0) topic.ConfirmationSince = null;
         });
 
-    internal static Dictionary<long, MqRuntimeItem> SnapshotFor(IReadOnlySet<long> instanceIds)
+    internal static Dictionary<long, MqRuntimeItem> SnapshotFor(IReadOnlySet<long> instanceIds, bool includeTopics = true)
     {
         if (instanceIds.Count == 0)
         {
@@ -302,7 +302,7 @@ public static class MqRuntime
         {
             var id = instanceIds.First();
             return Items.TryGetValue(id, out var entry)
-                ? new Dictionary<long, MqRuntimeItem> { [id] = CopyInstance(id, entry, now) }
+                ? new Dictionary<long, MqRuntimeItem> { [id] = CopyInstance(id, entry, now, includeTopics) }
                 : [];
         }
 
@@ -312,32 +312,63 @@ public static class MqRuntime
         {
             if (instanceIds.Contains(pair.Key))
             {
-                result.Add(pair.Key, CopyInstance(pair.Key, pair.Value, now));
+                result.Add(pair.Key, CopyInstance(pair.Key, pair.Value, now, includeTopics));
             }
         }
 
         return result;
     }
 
-    private static MqRuntimeItem CopyInstance(long id, Entry entry, DateTimeOffset now)
+    private static MqRuntimeItem CopyInstance(long id, Entry entry, DateTimeOffset now, bool includeTopics)
     {
         lock (entry)
         {
-            var topics = entry.Topics.Values.Select(topic => Copy(topic, entry.State, now)).ToList();
+            var topics = includeTopics ? new List<MqTopicRuntimeItem>(entry.Topics.Count) : null;
+            var second = now.ToUnixTimeSeconds();
+            var priority = 0;
+            long persistedRecords = 0;
+            DateTimeOffset? lastPersistedAt = null;
+            var lastError = entry.Error;
+            foreach (var topic in entry.Topics.Values)
+            {
+                var window = ReadWindow(topic, second);
+                var connection = entry.State;
+                if (connection == "connected" && topic.States.Count > 0)
+                {
+                    connection = topic.States.Values.Any(x => x == "error") ? "error"
+                        : topic.States.Values.Any(x => x == "starting") ? "starting" : "connected";
+                }
+
+                var state = topic.Blocked.Count > 0 || topic.Failures.Values.Any(f => f.RecoveredAt == null) || topic.PersistenceError
+                    ? "error" : connection == "connected" ? topic.InFlight > 0 ? "persisting" : window.Messages > 0 ? "consuming" : "idle" : connection;
+                priority = Math.Max(priority, state switch { "error" => 4, "starting" => 3, "persisting" => 2, "consuming" => 1, _ => 0 });
+                persistedRecords = checked(persistedRecords + topic.Persisted);
+                if (lastPersistedAt is null || topic.LastPersistedAt > lastPersistedAt)
+                {
+                    lastPersistedAt = topic.LastPersistedAt;
+                }
+
+                var topicError = topic.PersistenceError ? "日志持久化失败，请检查存储日志" : topic.Error;
+                lastError ??= topicError;
+                topics?.Add(CopyTopic(topic, connection, state, window, topicError));
+            }
+
+            if (lastPersistedAt is null || entry.LastPersistedAt > lastPersistedAt)
+            {
+                lastPersistedAt = entry.LastPersistedAt;
+            }
+
             return new MqRuntimeItem
             {
                 InstanceId = id, SessionId = entry.SessionId,
                 RetryAttempt = entry.RetryAttempt, NextRetryAt = entry.NextRetryAt,
                 State = entry.NextRetryAt > now ? "retrying" : entry.State == "connected"
-                    ? topics.Any(t => t.State == "error") ? "error"
-                        : topics.Any(t => t.State == "starting") ? "starting"
-                        : topics.Any(t => t.State == "persisting") ? "persisting"
-                        : topics.Any(t => t.State == "consuming") ? "consuming" : "idle"
+                    ? priority switch { 4 => "error", 3 => "starting", 2 => "persisting", 1 => "consuming", _ => "idle" }
                     : entry.State,
-                PersistedRecords = entry.LegacyPersisted + topics.Sum(t => t.PersistedRecords),
-                LastPersistedAt = topics.Select(t => t.LastPersistedAt).Append(entry.LastPersistedAt).Max(),
-                LastError = entry.Error ?? topics.Select(t => t.LastError).FirstOrDefault(e => e != null),
-                Topics = topics,
+                PersistedRecords = entry.LegacyPersisted + persistedRecords,
+                LastPersistedAt = lastPersistedAt,
+                LastError = lastError,
+                Topics = topics is null ? Array.Empty<MqTopicRuntimeItem>() : topics,
             };
         }
     }
@@ -382,9 +413,8 @@ public static class MqRuntime
         return bucket;
     }
 
-    private static MqTopicRuntimeItem Copy(TopicEntry topic, string state, DateTimeOffset now)
+    private static (long Messages, long Records, long Bytes) ReadWindow(TopicEntry topic, long second)
     {
-        var second = now.ToUnixTimeSeconds();
         var cutoff = second - 60;
         long messages = 0;
         long records = 0;
@@ -402,28 +432,31 @@ public static class MqRuntime
             }
         }
 
-        if (state == "connected" && topic.States.Count > 0)
-            state = topic.States.Values.Any(x => x == "error") ? "error"
-                : topic.States.Values.Any(x => x == "starting") ? "starting" : "connected";
+        return (messages, records, bytes);
+    }
+
+    private static MqTopicRuntimeItem CopyTopic(TopicEntry topic, string connection, string state,
+        (long Messages, long Records, long Bytes) window, string? error)
+    {
         return new MqTopicRuntimeItem
         {
-            Stage = topic.InFlight > 0 || topic.PersistenceError ? "persist" : topic.PendingConfirmation > 0 || topic.Error != null ? "confirm" : topic.Blocked.Count > 0 ? "parse" : state is "starting" or "error" ? "connecting" : "receive",
+            Stage = topic.InFlight > 0 || topic.PersistenceError ? "persist" : topic.PendingConfirmation > 0 || topic.Error != null ? "confirm" : topic.Blocked.Count > 0 ? "parse" : connection is "starting" or "error" ? "connecting" : "receive",
             StageSince = topic.InFlight > 0 ? topic.PersistenceSince : topic.PendingConfirmation > 0 ? topic.ConfirmationSince : topic.Blocked.Values.Cast<DateTimeOffset?>().Min(),
             PendingPersistence = topic.InFlight, PendingConfirmation = topic.PendingConfirmation,
             LastProgressAt = topic.LastProgressAt,
             Failures = topic.Failures.Values.Select(f => new MqFailureItem { Id = f.Id, ActualTopic = f.ActualTopic, Stage = f.Stage, Code = f.Code, Reason = f.Reason, At = f.At, RecoveredAt = f.RecoveredAt, Occurrences = f.Occurrences }).OrderByDescending(f => f.At).ToList(),
             Name = topic.Name, MatchMode = topic.Mode,
-            State = topic.Blocked.Count > 0 || topic.Failures.Values.Any(f => f.RecoveredAt == null) || topic.PersistenceError ? "error" : state == "connected" ? topic.InFlight > 0 ? "persisting" : messages > 0 ? "consuming" : "idle" : state,
+            State = state,
             MatchedTopics = topic.Matched.Count,
             ReceivedMessages = topic.Received, ReceivedBytes = topic.Bytes,
             PersistedRecords = topic.Persisted, ParseFailures = topic.ParseFailures,
             BlockedMessages = topic.Blocked.Count, BlockedSince = topic.Blocked.Values.Cast<DateTimeOffset?>().Min(),
             ConfirmedMessages = topic.Confirmed,
             ConfirmationFailures = topic.ConfirmationFailures,
-            MessagesPerSecond = messages / 60d,
-            RecordsPerSecond = records / 60d,
-            BytesPerSecond = bytes / 60d,
-            LastPersistedAt = topic.LastPersistedAt, LastError = topic.PersistenceError ? "日志持久化失败，请检查存储日志" : topic.Error,
+            MessagesPerSecond = window.Messages / 60d,
+            RecordsPerSecond = window.Records / 60d,
+            BytesPerSecond = window.Bytes / 60d,
+            LastPersistedAt = topic.LastPersistedAt, LastError = error,
         };
     }
 

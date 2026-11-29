@@ -77,6 +77,13 @@ Feature: 服务状态与总览聚合
     When 页面刷新失败
     Then 展示安全错误类别、可用的状态码和发生时间且允许重试，不暴露原始响应或凭据
 
+  @MON-MQ-OVERVIEW @auto:xunit
+  Scenario: 总览按配置组装 MQ 实例摘要
+    Given 运行态含多主题实例、待落库记录和近期消费失败
+    When 请求总览
+    Then 按配置顺序显示实例状态优先级、会话落库总数和最后落库时间，错误仍为安全提示
+    And 消费详情和采样读取的完整快照保留主题及诊断
+
   @MON-MQ-SCOPED @auto:xunit
   Scenario: 消费状态按已配置实例范围读取
     Given 运行态同时包含已配置、禁用或已移除配置的实例

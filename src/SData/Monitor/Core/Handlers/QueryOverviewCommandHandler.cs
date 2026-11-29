@@ -53,8 +53,9 @@ public class QueryOverviewCommandHandler : IRequestHandler<QueryOverviewCommand,
             S3Resources = _metrics.S3,
         };
 
-        var runtime = MqRuntime.Snapshot().ToDictionary(x => x.InstanceId);
-        response.MqConsumers = _settings.GetMqInstances().Select(instance =>
+        var configured = _settings.GetMqInstances();
+        var runtime = MqRuntime.SnapshotFor(configured.Select(instance => instance.Id).ToHashSet(), includeTopics: false);
+        response.MqConsumers = configured.Select(instance =>
         {
             runtime.TryGetValue(instance.Id, out var item);
             return new OverviewMqConsumer

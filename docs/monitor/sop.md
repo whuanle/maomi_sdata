@@ -7,6 +7,7 @@
 - Go 定向验收：`go test -tags duckdb_use_lib ./cmd/sdata -run TestMonitorCountsRealDomainsAndDays`。域处理量是进程累计，表行数为持久化今日量，重启后二者不同是正常现象。Go 尚未实现的资源/MQ 采样不代表健康或零负载，见 [Go 迁移状态](../go-migration-status.md)。
 
 - 无独立配置；聚合读取 `SData:DuckDb:{Path,MemoryLimit}` 展示。
+- 总览 MQ 区域显示配置实例的安全摘要。排查主题或失败阶段时打开消费详情；总览状态、落库总数和最后落库时间可与完整快照核对。
 - 消费查询可传 `InstanceId`。响应按当前配置限定实时状态、通知和历史，已移除配置的实例返回空列表。跨日历史按采样时间排序，当前会话标识取自运行态。
 - `/api/monitor/mq-consumption` 为管理员消费总览：实例/主题规则的启动、空闲、消费、等待持久化、禁用及异常分开显示；计数属于当前消费会话，配置重建或重启归零。历史查询同时指定 From/To（最多七天），不以历史落库量推断当前连接。
 - /health 与 /metrics 为匿名端点，容器探针/Prometheus 抓取直接使用。
