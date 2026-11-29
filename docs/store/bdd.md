@@ -53,11 +53,10 @@ Feature: DuckDB 观测数据存储
     Then 空判定按 60 秒窗口缓存，窗口内不再做目录 syscall；目录出现首个归档对象后最多延迟一个窗口可见
 
   @STORE-CACHE1 @auto:xunit
-  Scenario: 查询结果短 TTL 缓存命中与桶边界失效
-    Given DSL 统一查询开启结果缓存（QueryCacheTtlSeconds > 0）
-    When 同一签名查询在 TTL 时间桶内重复提交，随后跨过桶边界再次提交
-    Then 桶内命中缓存直接返回相同响应，跨桶后重新执行并刷新缓存
-    Then 响应行数超过缓存上限（1000 行）不缓存；TTL 为 0 时全部请求直通内层执行器
+  Scenario: 查询结果短 TTL 缓存遵循原始时间边界
+    Given DSL 查询固定历史范围且返回不超过 1000 行
+    When 五秒内重复查询相同范围和条件，随后改变其中一个时间边界
+    Then 相同查询可直接复用结果，改变边界的查询按新的完整范围执行
 
   @STORE-S39 @auto:xunit
   Scenario: DSL 查询可选列式响应

@@ -45,3 +45,5 @@
 - 热力图回归：`npm --prefix ui run test -- src/pages/charts/__tests__/heatmap.test.ts src/pages/charts/__tests__/HeatmapExplorer.test.tsx`；真实 SQL 测试 `ExecuteSearchAsync_Heatmap_CountsFullDistribution`。夹具 `tests/SData.Store.Tests/Fixtures/heatmap.json` 来自前端同一构建器，修改 SQL 后同步生成。
 
 - Table 默认体验：打开后应自动查询最近24小时服务排行；切换指标应变为 name/avg(value)，不能残留旧服务计数。点击常用预设可直接运行；普通筛选用字段/操作符/真实值建议，高级 SQL 条件仍需遵守只读查询规则。无结果先检查来源与时间，再显式扩大至7天，不填充演示数据。
+
+- 排查统一搜索结果时用同一组 SQL 参数和起止时间复测。完全相同的查询可能复用五秒内的结果；滚动查询每次使用自己提交的边界。
