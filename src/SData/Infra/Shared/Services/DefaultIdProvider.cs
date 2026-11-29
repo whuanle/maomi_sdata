@@ -7,7 +7,8 @@ namespace SData.Infra.Services;
 /// </summary>
 public class DefaultIdProvider : IIdProvider
 {
-    private readonly object _lock = new();
+    private static readonly Dictionary<ushort, DefaultIdGenerator> Generators = new();
+    private readonly DefaultIdGenerator _generator;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DefaultIdProvider"/> class.
@@ -15,15 +16,24 @@ public class DefaultIdProvider : IIdProvider
     /// <param name="workId">机器 id.</param>
     public DefaultIdProvider(ushort workId)
     {
-        YitIdHelper.SetIdGenerator(new IdGeneratorOptions(workId));
+        lock (Generators)
+        {
+            if (!Generators.TryGetValue(workId, out var generator))
+            {
+                generator = new DefaultIdGenerator(new IdGeneratorOptions(workId));
+                Generators.Add(workId, generator);
+            }
+
+            _generator = generator;
+        }
     }
 
     /// <inheritdoc/>
     public long GetLongId()
     {
-        lock (_lock)
+        lock (_generator)
         {
-            return YitIdHelper.NextId();
+            return _generator.NewLong();
         }
     }
 }
