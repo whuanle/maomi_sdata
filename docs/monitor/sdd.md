@@ -18,6 +18,7 @@
 
 ## 数据布局
 
+- 总览的 MQ 区域按配置读取实例摘要，复用完整快照的状态优先级和计数逻辑。实例锁内一次聚合状态、落库数、时间和错误，略过不展示的主题对象及失败列表。
 - `QueryMqConsumptionCommandHandler` 先确定配置实例范围，再复制相应运行态。单实例按 ID 查找，多实例从稳定成员清单筛出后复制，并以配置顺序组装；通知和历史复用同一实例 ID 集合。全量状态和后台采样仍可读取完整快照。
 
 消费历史由 Store.Shared 的 `IMqConsumptionStore` 查询 DuckDB 日表，`/api/monitor/mq-consumption` 仅管理员可访问，历史范围最多七天、返回最多一万条并标记截断；实时与历史分开返回。其余数据量由 IIngestBuffer/IStoreInfo 聚合，资源由后台快照提供：ResourceSampler 每 5 秒采样系统与进程，Store.Shared 的 IStorageMetrics 提供本地存储与 S3 快照。GET 不触发远端列举。
