@@ -22,7 +22,7 @@
 | @INGEST-S4 | `IngestBufferTests.Buffer_EnqueueDrain_CountsDropped` | 通过（2026-11-15） |
 | @INGEST-S5 | 手工 curl（401 验证） | 通过（2026-11-15） |
 | @INGEST-ES1 | `EsBulkParserTests.Parse_IndexAndCreate_MapsLogRecords` 等 6 例（解析/映射/坏行/配对） | 通过（2026-11-15，Ingest.Tests 17/17） |
-| @INGEST-ES4 | `EsBulkParserTests.EnqueueAll_BufferFull_ReturnsRejectSignal`（429 背压语义 + 响应形状） | 通过（2026-11-15） |
+| @INGEST-ES4 | `EsBulkBackpressureTests` | 2026-11-30 基线两项复现，本地 63/63、154 Linux 通过 62 项并跳过 macOS 专属测试。覆盖逐项顺序、背压后续项、整批 429 和单项重试 |
 | @INGEST-ES6 | Filebeat 直推 e2e | e2e 待集成窗（需外部 Filebeat，见 configs/filebeat-example.yml） |
 | @INGEST-G1 | `OtlpGrpcIntegrationTests.Export_ThreeServices_EnqueueRecords`（进程内 Kestrel h2c + GrpcChannel 三通道） | 通过（2026-11-15，Ingest.Tests 25/25） |
 | @INGEST-G2 | `OtlpGrpcIntegrationTests.Export_BufferFull_ReportsPartialSuccess` | 通过（2026-11-15） |

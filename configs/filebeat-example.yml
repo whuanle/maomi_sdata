@@ -6,7 +6,7 @@
 #   2. SData 接入鉴权：SData:Ingest:InitialApiKey（或已创建的接入 Key）作为 Basic password
 #      Filebeat ES 输出固定发 Basic auth；SData 兼容 X-Api-Key / Bearer / Basic(password=Key)
 #   3. ES Bulk 端点仅支持写入兼容（index/create → 日志缓冲；update/delete 返回单项错误；
-#      缓冲满整批 429，Filebeat 自动重试）；不做 _search
+#      零接收的背压返回 HTTP 429；部分接收时 Filebeat 按响应项重试 429）；不做 _search
 # ============================================
 
 filebeat.inputs:
@@ -34,7 +34,7 @@ output.elasticsearch:
   indices:
     - index: "logs-%{[agent][name]}-%{+yyyy.MM.dd}"
 
-  # SData 缓冲满返回 429 背压，Filebeat 注册表保证不丢事件
+  # SData 返回整批或单项 429 时由 Filebeat 退避重试
   backoff.init: 1s
   backoff.max: 60s
   bulk_max_size: 50

@@ -159,10 +159,11 @@ Feature: 数据接入
     Then 该项失败 parse_exception、errors:true，其余项正常入库
 
   @INGEST-ES4 @auto:xunit
-  Scenario: 缓冲满整批 429 背压
-    Given 接入缓冲已满
-    When 提交 ES Bulk 批次
-    Then 返回 HTTP 429 且错误类型 es_rejected_execution_exception（Filebeat 自动重试）
+  Scenario: ES Bulk 根据实际入队结果返回背压
+    Given ES Bulk 批次中的有效记录有部分能入队或者全部被缓冲拒绝
+    When 接入接口响应，客户端按返回的状态重试
+    Then 部分接收返回 HTTP 200，并按原顺序标记已接收 201、解析错误 400、缓冲拒绝 429
+    And 零接收且存在背压时返回整批 HTTP 429 与 Retry-After: 1
 
   @INGEST-ES5 @manual
   Scenario: Filebeat 直推鉴权
@@ -173,7 +174,7 @@ Feature: 数据接入
   Scenario: Filebeat 直推端到端
     Given SData 内置 9200 标准端口与接入 Key
     When Filebeat 按 configs/filebeat-example.yml 直推 /_bulk
-    Then 日志按 _index 落 logs.source 并可查询；缓冲满 429 时 Filebeat 自动重试不丢事件（集成窗补验）
+    Then 日志按 _index 落 logs.source 并可查询；Filebeat 根据整批或逐项 429 重试相应事件（集成窗补验）
 
   @INGEST-OT1 @auto:xunit
   Scenario: OTLP/HTTP(proto) logs 报文解析入库

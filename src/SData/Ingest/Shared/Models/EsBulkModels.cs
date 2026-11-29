@@ -76,6 +76,9 @@ public class EsBulkItem
 /// </summary>
 public class EsBulkResponse
 {
+    private const string RejectionType = "es_rejected_execution_exception";
+    private const string RejectionReason = "sdata 接入缓冲已满，请稍后重试";
+
     /// <summary>
     /// 耗时（毫秒）.
     /// </summary>
@@ -126,12 +129,23 @@ public class EsBulkResponse
     /// <param name="reason">错误原因.</param>
     /// <returns>ES 形状单项.</returns>
     public static Dictionary<string, object?> ErrorItem(string action, string index, string? documentId, string errorType, string reason)
+        => ErrorItem(action, index, documentId, errorType, reason, 400);
+
+    /// <summary>构造可重试的缓冲拒绝项.</summary>
+    /// <param name="action">动作名.</param>
+    /// <param name="index">索引名.</param>
+    /// <param name="documentId">文档 id.</param>
+    /// <returns>ES 形状单项.</returns>
+    public static Dictionary<string, object?> RejectedItem(string action, string index, string? documentId)
+        => ErrorItem(action, index, documentId, RejectionType, RejectionReason, 429);
+
+    private static Dictionary<string, object?> ErrorItem(string action, string index, string? documentId, string errorType, string reason, int status)
     {
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             [action] = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
-                ["status"] = 400,
+                ["status"] = status,
                 ["_index"] = index,
                 ["_id"] = documentId ?? string.Empty,
                 ["error"] = new Dictionary<string, object?>(StringComparer.Ordinal)
@@ -154,8 +168,8 @@ public class EsBulkResponse
             error = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["root_cause"] = Array.Empty<object>(),
-                ["type"] = "es_rejected_execution_exception",
-                ["reason"] = "sdata 接入缓冲已满，请稍后重试",
+                ["type"] = RejectionType,
+                ["reason"] = RejectionReason,
             },
             status = 429,
         };
