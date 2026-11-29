@@ -36,6 +36,7 @@ public static class OtlpMetricParser
                 continue;
             }
 
+            OtlpMetricLabelFormatter? labels = null;
             foreach (var scopeMetric in scopeMetrics.EnumerateArray())
             {
                 if (!scopeMetric.TryGetProperty("metrics", out var metrics))
@@ -53,12 +54,12 @@ public static class OtlpMetricParser
 
                     if (metric.TryGetProperty("gauge", out var gauge) && gauge.TryGetProperty("dataPoints", out var gaugePoints))
                     {
-                        ParsePoints(gaugePoints, metricName, "gauge", resourceJson, records);
+                        ParsePoints(gaugePoints, metricName, "gauge", labels ??= new OtlpMetricLabelFormatter(resourceJson), records);
                     }
 
                     if (metric.TryGetProperty("sum", out var sum) && sum.TryGetProperty("dataPoints", out var sumPoints))
                     {
-                        ParsePoints(sumPoints, metricName, "sum", resourceJson, records);
+                        ParsePoints(sumPoints, metricName, "sum", labels ??= new OtlpMetricLabelFormatter(resourceJson), records);
                     }
 
                     if (metric.TryGetProperty("histogram", out var histogram) && histogram.TryGetProperty("dataPoints", out var histogramPoints))
@@ -72,7 +73,7 @@ public static class OtlpMetricParser
         return records;
     }
 
-    private static void ParsePoints(JsonElement points, string metricName, string kind, string? resourceJson, List<MetricPointRecord> records)
+    private static void ParsePoints(JsonElement points, string metricName, string kind, OtlpMetricLabelFormatter labels, List<MetricPointRecord> records)
     {
         foreach (var point in points.EnumerateArray())
         {
@@ -83,22 +84,14 @@ public static class OtlpMetricParser
             }
 
             var timestampMs = OtlpJson.UnixNanoToMs(Get(point, "timeUnixNano")) ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var labelsJson = point.TryGetProperty("attributes", out var attributes) ? OtlpJson.AttributesToJson(attributes) : null;
-            if (labelsJson != null && resourceJson != null)
-            {
-                labelsJson = MergeService(labelsJson, resourceJson);
-            }
-            else if (labelsJson == null)
-            {
-                labelsJson = resourceJson == null ? "{}" : $"{{\"service\":{JsonSerializer.Serialize(OtlpJson.ExtractServiceName(resourceJson))}}}";
-            }
+            var pointLabels = point.TryGetProperty("attributes", out var attributes) ? OtlpJson.AttributesToJson(attributes) : null;
 
             records.Add(new MetricPointRecord
             {
                 Name = metricName,
                 Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(timestampMs),
                 Value = value.Value,
-                LabelsJson = labelsJson,
+                LabelsJson = labels.Format(pointLabels, keepPointLabelsWithoutResource: true),
                 Kind = kind,
             });
         }
@@ -157,12 +150,6 @@ public static class OtlpMetricParser
         }
 
         return null;
-    }
-
-    private static string MergeService(string labelsJson, string resourceJson)
-    {
-        var service = OtlpJson.ExtractServiceName(resourceJson);
-        return $"{{\"service\":{JsonSerializer.Serialize(service)},\"labels\":{labelsJson}}}";
     }
 
     private static JsonElement Get(JsonElement element, string name)
