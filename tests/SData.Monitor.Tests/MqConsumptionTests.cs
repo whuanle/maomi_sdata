@@ -35,6 +35,46 @@ public class MqConsumptionTests
     }
 
     [Fact]
+    public async Task ScopedConsumptionUsesOnlyConfiguredRuntimeAndHistory()
+    {
+        const long id = 8_500_000_000_000_001_000;
+        var disabledId = id + 1;
+        var removedId = id + 100;
+        MqRuntime.Start(id, [("logs", "exact")]);
+        MqRuntime.Start(disabledId, [("disabled-runtime", "exact")]);
+        MqRuntime.Start(removedId, [("removed-runtime", "exact")]);
+        MqRuntime.Connected(id);
+        MqRuntime.Connected(disabledId);
+        MqRuntime.Persisted(id, "logs", "exact", 7);
+        try
+        {
+            var handler = new QueryMqConsumptionCommandHandler(new Settings(id), new History(id));
+            var now = DateTimeOffset.UtcNow;
+            var live = await handler.Handle(new QueryMqConsumptionCommand { InstanceId = id, From = now.AddHours(-1), To = now }, CancellationToken.None);
+            var active = Assert.Single(live.Instances);
+            Assert.Equal(id, active.InstanceId);
+            Assert.Equal(7, active.PersistedRecords);
+            Assert.Equal("logs", Assert.Single(active.Topics).Name);
+            Assert.Equal("old-session", Assert.Single(live.History).SessionId);
+            Assert.NotEqual("old-session", active.SessionId);
+
+            var disabled = await handler.Handle(new QueryMqConsumptionCommand { InstanceId = disabledId }, CancellationToken.None);
+            Assert.Equal("disabled", Assert.Single(disabled.Instances).State);
+            Assert.Equal("idle", Assert.Single(MqRuntime.Snapshot(), item => item.InstanceId == disabledId).State);
+
+            var removed = await handler.Handle(new QueryMqConsumptionCommand { InstanceId = removedId, From = now.AddHours(-1), To = now }, CancellationToken.None);
+            Assert.Empty(removed.Instances);
+            Assert.Empty(removed.History);
+        }
+        finally
+        {
+            MqRuntime.Remove(id);
+            MqRuntime.Remove(disabledId);
+            MqRuntime.Remove(removedId);
+        }
+    }
+
+    [Fact]
     public async Task SnapshotsAndConsumptionQueriesSurviveConcurrentInstanceChanges()
     {
         const long stableId = 8_500_000_000_000_000_001;

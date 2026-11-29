@@ -48,6 +48,7 @@
 
 | 场景 | 验证物 | 结果（日期） |
 |---|---|---|
+| @MON-MQ-SCOPED | `MqConsumptionTests.ScopedConsumptionUsesOnlyConfiguredRuntimeAndHistory` | 2026-11-30 基线与候选均通过，核对单实例、禁用、已移除、当前会话及历史过滤。本地 Monitor 103/103；154 Linux 102 项通过并跳过 1 项 macOS 专属用例 |
 | @MON-MQ2 | `MqConsumptionTests`：配置过滤、历史会话隔离、范围校验 | Monitor 21 通过、1 平台跳过（2026-11-19） |
 | @MON-MQ3 / @MON-MQ4 | `LogConsumptionPage.test.tsx`：Status、速率、解析警告、失败提示和协议详情回归 | 12/12 通过（2026-11-19） |
 

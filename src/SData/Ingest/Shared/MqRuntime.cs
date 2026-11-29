@@ -85,26 +85,7 @@ public static class MqRuntime
         var items = new List<MqRuntimeItem>(entries.Length);
         foreach (var pair in entries)
         {
-            var entry = pair.Value;
-            lock (entry)
-            {
-                var topics = entry.Topics.Values.Select(topic => Copy(topic, entry.State, now)).ToList();
-                items.Add(new MqRuntimeItem
-                {
-                    InstanceId = pair.Key, SessionId = entry.SessionId,
-                    RetryAttempt = entry.RetryAttempt, NextRetryAt = entry.NextRetryAt,
-                    State = entry.NextRetryAt > now ? "retrying" : entry.State == "connected"
-                        ? topics.Any(t => t.State == "error") ? "error"
-                            : topics.Any(t => t.State == "starting") ? "starting"
-                            : topics.Any(t => t.State == "persisting") ? "persisting"
-                            : topics.Any(t => t.State == "consuming") ? "consuming" : "idle"
-                        : entry.State,
-                    PersistedRecords = entry.LegacyPersisted + topics.Sum(t => t.PersistedRecords),
-                    LastPersistedAt = topics.Select(t => t.LastPersistedAt).Append(entry.LastPersistedAt).Max(),
-                    LastError = entry.Error ?? topics.Select(t => t.LastError).FirstOrDefault(e => e != null),
-                    Topics = topics,
-                });
-            }
+            items.Add(CopyInstance(pair.Key, pair.Value, now));
         }
 
         return items;
@@ -308,6 +289,58 @@ public static class MqRuntime
             topic.PendingConfirmation = Math.Max(0, topic.PendingConfirmation + delta);
             if (topic.PendingConfirmation == 0) topic.ConfirmationSince = null;
         });
+
+    internal static Dictionary<long, MqRuntimeItem> SnapshotFor(IReadOnlySet<long> instanceIds)
+    {
+        if (instanceIds.Count == 0)
+        {
+            return [];
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        if (instanceIds.Count == 1)
+        {
+            var id = instanceIds.First();
+            return Items.TryGetValue(id, out var entry)
+                ? new Dictionary<long, MqRuntimeItem> { [id] = CopyInstance(id, entry, now) }
+                : [];
+        }
+
+        var entries = Items.ToArray();
+        var result = new Dictionary<long, MqRuntimeItem>(Math.Min(instanceIds.Count, entries.Length));
+        foreach (var pair in entries)
+        {
+            if (instanceIds.Contains(pair.Key))
+            {
+                result.Add(pair.Key, CopyInstance(pair.Key, pair.Value, now));
+            }
+        }
+
+        return result;
+    }
+
+    private static MqRuntimeItem CopyInstance(long id, Entry entry, DateTimeOffset now)
+    {
+        lock (entry)
+        {
+            var topics = entry.Topics.Values.Select(topic => Copy(topic, entry.State, now)).ToList();
+            return new MqRuntimeItem
+            {
+                InstanceId = id, SessionId = entry.SessionId,
+                RetryAttempt = entry.RetryAttempt, NextRetryAt = entry.NextRetryAt,
+                State = entry.NextRetryAt > now ? "retrying" : entry.State == "connected"
+                    ? topics.Any(t => t.State == "error") ? "error"
+                        : topics.Any(t => t.State == "starting") ? "starting"
+                        : topics.Any(t => t.State == "persisting") ? "persisting"
+                        : topics.Any(t => t.State == "consuming") ? "consuming" : "idle"
+                    : entry.State,
+                PersistedRecords = entry.LegacyPersisted + topics.Sum(t => t.PersistedRecords),
+                LastPersistedAt = topics.Select(t => t.LastPersistedAt).Append(entry.LastPersistedAt).Max(),
+                LastError = entry.Error ?? topics.Select(t => t.LastError).FirstOrDefault(e => e != null),
+                Topics = topics,
+            };
+        }
+    }
 
     private static void Failure(TopicEntry topic, string stage, string code, string reason)
     {
