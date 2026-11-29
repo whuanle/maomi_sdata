@@ -7,7 +7,7 @@ namespace SData.Store;
 
 /// <summary>
 /// 自适应调参后台服务：每 10 秒观察资源快照与缓冲水位.
-/// 缓冲接近满载（或发生丢弃）且内存有余量时逐步扩容，受「进程占用 + DuckDB 限额 + 缓冲预算 ≤
+/// 缓冲接近满载、发生丢弃或 MQ 有记录超过当前总预算时评估扩容，受「进程占用 + DuckDB 限额 + 缓冲预算 ≤
 /// 环境内存 × 85%」的 OOM 硬顶约束（避免容器被杀死）；持续空闲时按步回缩到基线。
 /// 高水位连续 2 个 tick 才扩容、缩容需持续空闲 5 分钟，防止震荡。
 /// DuckDB 内存/线程/并发等静态基线已由 TuningState 启动算定，此处不做运行中调整。
@@ -85,21 +85,25 @@ public sealed class AdaptiveTuningService : BackgroundService
         var byteUtil = stats.ByteBudgetBytes > 0 ? (double)stats.BufferedBytes / stats.ByteBudgetBytes : 0;
         var utilization = Math.Max(countUtil, byteUtil);
 
-        // —— 扩容：丢弃发生或水位 ≥80% 且内存有余量 ——
-        var high = droppedDelta > 0 || utilization >= GrowUtilization;
+        // 未入队的 MQ 记录不占用队列预算，但单条超过总预算时需要扩容。
+        var waitingBytes = _buffer.MinimumWaitingBytesAbove(stats.ByteBudgetBytes);
+        var high = droppedDelta > 0 || utilization >= GrowUtilization || waitingBytes > 0;
         _highTicks = high ? _highTicks + 1 : 0;
-        if (high && _highTicks >= GrowHighTicksRequired)
+        if (high)
         {
-            if (TryGrow(stats, droppedDelta, now))
+            _idleSince = null;
+            if (_highTicks >= GrowHighTicksRequired)
             {
-                _highTicks = 0;
-                _idleSince = null;
-                _lastAdjustAt = now;
-            }
-            else
-            {
-                // 内存不足或已到硬顶：退一格，下个 tick 再探（避免每 tick 重复计算）
-                _highTicks = GrowHighTicksRequired - 1;
+                if (TryGrow(stats, droppedDelta, waitingBytes))
+                {
+                    _highTicks = 0;
+                    _lastAdjustAt = now;
+                }
+                else
+                {
+                    // 内存不足或已到硬顶，下个 tick 再评估。
+                    _highTicks = GrowHighTicksRequired - 1;
+                }
             }
 
             return;
@@ -121,10 +125,12 @@ public sealed class AdaptiveTuningService : BackgroundService
     }
 
     /// <returns>true = 已扩容.</returns>
-    private bool TryGrow(IngestBufferStats stats, long droppedDelta, DateTimeOffset now)
+    private bool TryGrow(IngestBufferStats stats, long droppedDelta, long waitingBytes)
     {
         var budget = Math.Max(stats.ByteBudgetBytes, 1);
-        var newBudget = Math.Min((long)(budget * GrowFactor), _tuning.BufferByteBudgetCeilingBytes);
+        var waitingForLargerBudget = waitingBytes > budget;
+        var requestedBudget = waitingForLargerBudget ? waitingBytes : (long)(budget * GrowFactor);
+        var newBudget = Math.Min(requestedBudget, _tuning.BufferByteBudgetCeilingBytes);
         if (newBudget <= budget)
         {
             return false; // 已在硬顶
@@ -142,11 +148,22 @@ public sealed class AdaptiveTuningService : BackgroundService
             return false;
         }
 
-        var newCapacity = (int)Math.Min((long)(_buffer.Capacity * GrowFactor), _tuning.BufferCapacityCeiling);
-        // 丢弃压力下提高批量上限（更大批次摊薄 commit 成本）；间隔保持不变
-        var currentBatch = _tuning.BatchSize;
-        var newBatch = droppedDelta > 0 ? Math.Min(currentBatch * 2, 50_000) : currentBatch;
-        var reason = droppedDelta > 0 ? $"dropped={droppedDelta}, util high" : "buffer utilization high";
+        var newCapacity = _buffer.Capacity;
+        var newBatch = _tuning.BatchSize;
+        string reason;
+        if (waitingForLargerBudget)
+        {
+            reason = $"MQ record waiting for {waitingBytes} bytes";
+        }
+        else
+        {
+            newCapacity = (int)Math.Min((long)(newCapacity * GrowFactor), _tuning.BufferCapacityCeiling);
+
+            // 丢弃压力下提高批量上限，摊薄提交成本。
+            newBatch = droppedDelta > 0 ? Math.Min(newBatch * 2, 50_000) : newBatch;
+            reason = droppedDelta > 0 ? $"dropped={droppedDelta}, util high" : "buffer utilization high";
+        }
+
         _tuning.ApplyBufferAdjustment(new BufferAdjustment(newCapacity, newBudget, newBatch, _tuning.FlushIntervalMs, reason));
         _buffer.Resize(newCapacity, newBudget);
         _logger.LogInformation("Buffer grown to {Capacity} rows / {BudgetMB}MB (batch={Batch}) — {Reason}",
