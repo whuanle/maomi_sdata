@@ -537,11 +537,89 @@ public class MqRetryNotificationTests
         }
     }
 
+    [Theory]
+    [InlineData("none")]
+    [InlineData("reservation")]
+    [InlineData("sender")]
+    public async Task ReusesDeliveryContextAndReopensItAfterChannelFailure(string failure)
+    {
+        var failReservation = failure == "reservation";
+        var failSender = failure == "sender";
+        const long id = 8_700_000_000_000_000_500;
+        var directory = Directory.CreateTempSubdirectory("sdata-notification-scope-");
+        try
+        {
+            var settings = new Settings(id);
+            settings.Instance.NotificationChannelIds = ["1", "2", "3", "4"];
+            var reads = new ReadCounter();
+            var sender = new Sender();
+            await using var services = new ServiceCollection()
+                .AddDbContext<DatabaseContext>(builder => builder.UseSqlite("Data Source=" + Path.Combine(directory.FullName, "test.db"))
+                    .AddInterceptors(reads))
+                .AddSingleton<INotificationSender>(sender).BuildServiceProvider();
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                await db.Database.EnsureCreatedAsync();
+                db.NotificationChannels.AddRange(Enumerable.Range(1, 4).Select(channel => new NotificationChannelEntity
+                {
+                    Id = channel, Enabled = true, Name = $"fixture-{channel}", Type = "webhook", ProtectedConfig = "unused",
+                }));
+                await db.SaveChangesAsync();
+                if (failReservation)
+                {
+                    await db.Database.ExecuteSqlRawAsync("""
+                        CREATE TRIGGER fail_reservation BEFORE INSERT ON mq_notification_state
+                        WHEN NEW.channel_id = 2
+                        BEGIN SELECT RAISE(ABORT, 'fixture reservation failure'); END
+                        """);
+                }
+            }
+
+            sender.BeforeSendAsync = async channel =>
+            {
+                if (channel == 2 && failSender) throw new InvalidOperationException("fixture sender failure");
+                if (channel != 1) return;
+                await using var scope = services.CreateAsyncScope();
+                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                await db.NotificationChannels.Where(item => item.Id == 3)
+                    .ExecuteUpdateAsync(update => update.SetProperty(item => item.Enabled, false));
+            };
+            reads.StateReadContexts.Clear();
+            using var worker = new MqNotificationWorker(services.GetRequiredService<IServiceScopeFactory>(),
+                settings, new DefaultIdProvider(1), NullLogger<MqNotificationWorker>.Instance);
+            MqFailureEvents.Publish(new(id, "context", "parse", "fixture", "fixture", DateTimeOffset.UtcNow));
+            await worker.RunOnceAsync(default);
+            var contexts = reads.StateReadContexts.ToArray();
+            Assert.Equal(4, contexts.Length);
+            Assert.Equal(failure == "none" ? 1 : 2, contexts.Distinct().Count());
+            if (failure != "none")
+            {
+                Assert.Equal(contexts[0], contexts[1]);
+                Assert.Equal(contexts[2], contexts[3]);
+                Assert.NotEqual(contexts[1], contexts[2]);
+            }
+
+            Assert.Equal(failure == "none" ? new long[] { 1, 2, 4 } : [1, 4], sender.Deliveries.Select(item => item.ChannelId).ToArray());
+            await using var readScope = services.CreateAsyncScope();
+            var store = readScope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            var states = await store.MqNotificationStates.Where(item => item.Topic == "context").OrderBy(item => item.ChannelId).ToArrayAsync();
+            Assert.Equal(failReservation ? new long[] { 1, 3, 4 } : [1, 2, 3, 4], states.Select(item => item.ChannelId).ToArray());
+            Assert.All(states, state => Assert.Equal(state.ChannelId == 3 ? "disabled" : "failed", state.DeliveryStatus));
+        }
+        finally
+        {
+            Directory.Delete(directory.FullName, recursive: true);
+        }
+    }
+
     private sealed class ReadCounter : DbCommandInterceptor
     {
         public int Count { get; set; }
 
         public int CapacityChecks { get; set; }
+
+        public List<Guid> StateReadContexts { get; } = [];
 
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
             CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
@@ -553,6 +631,10 @@ public class MqRetryNotificationTests
                     && command.CommandText.Contains("mq_notification_state", StringComparison.Ordinal))
                 {
                     CapacityChecks++;
+                }
+                else if (command.CommandText.Contains("mq_notification_state", StringComparison.Ordinal) && eventData.Context != null)
+                {
+                    StateReadContexts.Add(eventData.Context.ContextId.InstanceId);
                 }
             }
 
