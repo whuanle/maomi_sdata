@@ -16,4 +16,7 @@ public static class MqNotificationRuntime
     }
 
     public static IReadOnlyList<MqNotificationItem> Snapshot() => Items.Values.ToList();
+
+    internal static IReadOnlyList<MqNotificationItem> SnapshotFor(IReadOnlySet<long> instanceIds) =>
+        instanceIds.Count == 0 ? [] : Items.Values.Where(item => instanceIds.Contains(item.InstanceId)).ToList();
 }

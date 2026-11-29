@@ -11,8 +11,9 @@ public class QueryMqConsumptionCommandHandler(ISystemSettingsProvider settings, 
 {
     public async ValueTask<QueryMqConsumptionResponse> Handle(QueryMqConsumptionCommand request, CancellationToken cancellationToken)
     {
-        var runtime = MqRuntime.Snapshot().ToDictionary(x => x.InstanceId);
         var configured = settings.GetMqInstances().Where(x => !request.InstanceId.HasValue || x.Id == request.InstanceId).ToList();
+        var instanceIds = configured.Select(x => x.Id).ToHashSet();
+        var runtime = MqRuntime.SnapshotFor(instanceIds);
         var instances = configured.Select(instance =>
         {
             runtime.TryGetValue(instance.Id, out var item);
@@ -31,15 +32,14 @@ public class QueryMqConsumptionCommandHandler(ISystemSettingsProvider settings, 
         if (request.From.HasValue && request.To.HasValue)
         {
             history = await store.QueryAsync(request.From.Value, request.To.Value, request.InstanceId, cancellationToken);
-            var ids = configured.Select(x => x.Id).ToHashSet();
-            history = history.Where(x => ids.Contains(x.InstanceId)).ToList();
+            history = history.Where(x => instanceIds.Contains(x.InstanceId)).ToList();
         }
 
         return new QueryMqConsumptionResponse
         {
             Instances = instances, History = history, HistoryTruncated = history.Count >= 10000,
             WriterFailure = buffer?.GetStats().WriterFailure,
-            Notifications = MqNotificationRuntime.Snapshot().Where(x => configured.Any(i => i.Id == x.InstanceId)).ToList(),
+            Notifications = MqNotificationRuntime.SnapshotFor(instanceIds),
         };
     }
 }

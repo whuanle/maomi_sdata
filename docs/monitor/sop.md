@@ -7,6 +7,7 @@
 - Go 定向验收：`go test -tags duckdb_use_lib ./cmd/sdata -run TestMonitorCountsRealDomainsAndDays`。域处理量是进程累计，表行数为持久化今日量，重启后二者不同是正常现象。Go 尚未实现的资源/MQ 采样不代表健康或零负载，见 [Go 迁移状态](../go-migration-status.md)。
 
 - 无独立配置；聚合读取 `SData:DuckDb:{Path,MemoryLimit}` 展示。
+- 消费查询可传 `InstanceId`。响应按当前配置限定实时状态、通知和历史，已移除配置的实例返回空列表。跨日历史按采样时间排序，当前会话标识取自运行态。
 - `/api/monitor/mq-consumption` 为管理员消费总览：实例/主题规则的启动、空闲、消费、等待持久化、禁用及异常分开显示；计数属于当前消费会话，配置重建或重启归零。历史查询同时指定 From/To（最多七天），不以历史落库量推断当前连接。
 - /health 与 /metrics 为匿名端点，容器探针/Prometheus 抓取直接使用。
 - `/metrics` 的 `sdata_gc_pause_seconds_total`、`sdata_gc_committed_bytes`、`sdata_duckdb_tracked_memory_bytes` 和 `sdata_duckdb_wal_bytes` 可用于区分 GC、DuckDB 跟踪内存与 WAL 增长；存储采样值来自 15 秒本地快照，对应采样失败或尚未完成时缺省，不代表零。`sdata_store_*_wait_seconds`、`sdata_store_source_switch_lock_hold_seconds`、`sdata_ingest_*_seconds` 和 `sdata_{rollup,archive,retention}_duration_seconds` 是自进程启动以来的直方图；源切换持锁直方图只计独占租约持有时长，不含等待时间；在 PF07 安全收窄前，它仍包含锁内 S3 对象删除时间，不能单独据此推断删除已移出锁。`sdata_rollup_rows_total` / `sdata_archive_rows_total` 是成功处理的记录行数，保留计数器分别统计删除的表、过期冷档台账行与 rollup 汇总行。
