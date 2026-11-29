@@ -34,6 +34,12 @@ Feature: 服务状态与总览聚合
     When 分别抓取 Prometheus 指标与查看服务状态
     Then 指标包含四域当前日行数，服务状态同时提供历史天对象数量
 
+  @MON-PF16 @auto:xunit
+  Scenario: 服务状态和总览批量统计各域天对象
+    Given DuckDB 管理多个数据域的天表和视图
+    When 用户查看服务状态或总览
+    Then 一次读取目录即可返回各域数量，并保留已有行数与通道字段
+
   @MON-S8 @auto:e2e
   Scenario: 共享持久化故障恢复后不再显示提示
     Given 共享写入器曾发生失败且后续批次已提交

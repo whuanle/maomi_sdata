@@ -12,6 +12,8 @@ namespace SData.Monitor.Handlers;
 /// </summary>
 public class QueryOverviewCommandHandler : IRequestHandler<QueryOverviewCommand, OverviewResponse>
 {
+    private static readonly string[] DomainPrefixes = OverviewTodayRowsCache.Domains.Select(domain => domain.Prefix).ToArray();
+
     private readonly IIngestBuffer _buffer;
     private readonly IStoreInfo _storeInfo;
     private readonly SystemOptions _systemOptions;
@@ -71,10 +73,12 @@ public class QueryOverviewCommandHandler : IRequestHandler<QueryOverviewCommand,
 
         var stats = _buffer.GetStats();
         response.BufferedRecords = stats.Buffered.Values.DefaultIfEmpty(0).Max();
-        foreach (var (prefix, name, statsKey) in OverviewTodayRowsCache.Domains)
+        var tableCounts = _storeInfo.CountTablesByPrefix(DomainPrefixes);
+        var domains = OverviewTodayRowsCache.Domains;
+        for (var i = 0; i < domains.Count; i++)
         {
-            var tables = _storeInfo.GetTableNames(prefix);
-            response.TableCounts[name] = tables.Count;
+            var (_, name, statsKey) = domains[i];
+            response.TableCounts[name] = tableCounts[i];
 
             // 缓冲统计键为 IngestKind 枚举小写（log/trace/metric/telemetry/rumevent/rumsession/rumreplay）
             response.Channels.Add(new OverviewChannel

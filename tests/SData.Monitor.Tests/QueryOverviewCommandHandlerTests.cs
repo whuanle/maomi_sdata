@@ -48,6 +48,8 @@ public class QueryOverviewCommandHandlerTests
         Assert.Equal(42, response.TodayRows["logs"]);
         Assert.Equal(0, response.TodayRows["traces"]);
         Assert.Equal(1, response.TableCounts["logs"]);
+        Assert.Equal(0, storeInfo.TableNameCalls);
+        Assert.Equal(1, storeInfo.BatchCalls);
 
         // 通道健康：7 通道，缓冲统计按 kind 小写键聚合，rum 前缀映射无下划线键
         Assert.Equal(7, response.Channels.Count);
@@ -315,6 +317,8 @@ public class QueryOverviewCommandHandlerTests
 
         public Dictionary<string, long> Counts { get; } = new();
         public int CountTablesCalls => Volatile.Read(ref _countTablesCalls);
+        public int TableNameCalls { get; private set; }
+        public int BatchCalls { get; private set; }
         public Func<CancellationToken, Task>? BeforeCount { get; set; }
 
         public Task<long> CountTableAsync(string tableName, CancellationToken cancellationToken = default)
@@ -340,7 +344,14 @@ public class QueryOverviewCommandHandlerTests
 
         public IReadOnlyList<string> GetTableNames(string prefix)
         {
+            TableNameCalls++;
             return tables.GetValueOrDefault(prefix, []);
+        }
+
+        public IReadOnlyList<int> CountTablesByPrefix(IReadOnlyList<string> prefixes)
+        {
+            BatchCalls++;
+            return prefixes.Select(prefix => tables.GetValueOrDefault(prefix, []).Count).ToArray();
         }
     }
 }
