@@ -202,6 +202,106 @@ public class PromqlExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task SelectorRange_KeepsHotAndParquetBucketBoundaries()
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var from = midnight.AddMilliseconds(-3500).AddTicks(1230);
+        var to = from.AddMilliseconds(4500);
+        const string labels = """{"host":"prod"}""";
+        Insert("range_fixture", from.AddMicroseconds(-1), 99, labels);
+        Insert("range_fixture", from, 1, labels);
+        Insert("range_fixture", from.AddSeconds(1).AddMicroseconds(-1), 2, labels);
+        Insert("range_fixture", from.AddSeconds(1), 3, labels);
+        Insert("range_fixture", from.AddMilliseconds(3400), 4, labels);
+        Insert("range_fixture", midnight, 5, labels);
+        Insert("range_fixture", from.AddSeconds(4), 7, labels);
+        Insert("range_fixture", to.AddMicroseconds(-1), 8, labels);
+        Insert("range_fixture", to, 99, labels);
+        Insert("range_fixture", from.AddSeconds(2), 99, """{"host":"dev"}""");
+        var parquet = Path.Combine(_tempDirectory, "range.parquet");
+        var escapedPath = parquet.Replace("'", "''", StringComparison.Ordinal);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            COPY (SELECT 'range_fixture' AS name, CAST($ts AS TIMESTAMP) AS ts,
+                         6::DOUBLE AS value, '{"host":"prod"}' AS labels)
+            TO '{{escapedPath}}' (FORMAT PARQUET)
+            """, [new DuckDB.NET.Data.DuckDBParameter("ts", midnight.AddMilliseconds(100).UtcDateTime)]);
+        var executor = new PromqlExecutor(_connectionManager, new LocalOnlyResolver(_connectionManager, parquet),
+            SystemSettingsProvider.FileOnly(new SystemOptions()));
+
+        var result = await executor.ExecuteAsync("""range_fixture{host="prod"}""", from, to, TimeSpan.FromSeconds(1));
+
+        var series = Assert.Single(result.Result);
+        Assert.Equal("range_fixture", series.Metric["__name__"]);
+        Assert.Equal("prod", series.Metric["host"]);
+        Assert.Equal(
+            [(from.AddSeconds(1).AddMilliseconds(-1), 2d), (from.AddSeconds(2).AddMilliseconds(-1), 3d),
+             (from.AddSeconds(4).AddMilliseconds(-1), 6d), (to.AddMilliseconds(-1), 8d)],
+            series.Values);
+    }
+
+    [Fact]
+    public async Task SelectorRange_PreservesPointsAcrossQueryBatches()
+    {
+        var from = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var to = from.AddMilliseconds(130500);
+        Insert("batch_fixture", from, 1, "{}");
+        Insert("batch_fixture", from.AddSeconds(128).AddMicroseconds(-1), 2, "{}");
+        Insert("batch_fixture", from.AddSeconds(128), 3, "{}");
+        Insert("batch_fixture", to.AddMicroseconds(-1), 4, "{}");
+        var before = QueryCount();
+
+        var result = await _executor.ExecuteAsync("batch_fixture", from, to, TimeSpan.FromSeconds(1));
+
+        Assert.Equal(
+            [(from.AddSeconds(1).AddMilliseconds(-1), 1d), (from.AddSeconds(128).AddMilliseconds(-1), 2d),
+             (from.AddSeconds(129).AddMilliseconds(-1), 3d), (to.AddMilliseconds(-1), 4d)],
+            Assert.Single(result.Result).Values);
+        Assert.Equal(2, QueryCount() - before);
+    }
+
+    [Fact]
+    public async Task SelectorRange_PreservesSubMicrosecondBounds()
+    {
+        var from = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).AddTicks(1);
+        var step = TimeSpan.FromSeconds(1).Add(TimeSpan.FromTicks(1));
+        Insert("precision_fixture", from.AddMilliseconds(500), 1, "{}");
+        Insert("precision_fixture", from.AddMilliseconds(1500), 2, "{}");
+        var before = QueryCount();
+
+        var result = await _executor.ExecuteAsync("precision_fixture", from, from.Add(step).Add(step), step);
+
+        Assert.Equal([(from.Add(step).AddMilliseconds(-1), 1d), (from.Add(step).Add(step).AddMilliseconds(-1), 2d)],
+            Assert.Single(result.Result).Values);
+        Assert.Equal(2, QueryCount() - before);
+    }
+
+    [Fact]
+    public async Task RangeRateAndTopk_PreserveLookbackAndPerBucketTopResults()
+    {
+        var from = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var to = from.AddSeconds(2);
+        const string a = """{"host":"a"}""";
+        const string b = """{"host":"b"}""";
+        Insert("range_fixture", from.AddMilliseconds(250), 10, a);
+        Insert("range_fixture", from.AddMilliseconds(750), 14, a);
+        Insert("range_fixture", from.AddMilliseconds(1250), 22, a);
+        Insert("range_fixture", from.AddMilliseconds(1750), 26, a);
+        Insert("range_fixture", from.AddMilliseconds(500), 100, b);
+        Insert("range_fixture", from.AddMilliseconds(1500), 5, b);
+        var step = TimeSpan.FromSeconds(1);
+
+        var rate = await _executor.ExecuteAsync("""rate(range_fixture{host="a"}[2s])""", from, to, step);
+        var topk = await _executor.ExecuteAsync("topk(1, range_fixture)", from, to, step);
+
+        Assert.Equal([2d, 8d], Assert.Single(rate.Result).Values.Select(point => point.Value));
+        Assert.Equal(["b", "a"], topk.Result.Select(series => series.Metric["host"]));
+        Assert.Equal([100d, 26d], topk.Result.Select(series => Assert.Single(series.Values).Value));
+    }
+
+    private long QueryCount() => _connectionManager.Snapshot.Histograms
+        .Single(histogram => histogram.Name == "sdata_store_query_lock_wait_seconds").Count;
+
+    [Fact]
     public async Task LabelMatchers_TreatHistoricalNonObjectsAndInvalidJsonAsAbsent()
     {
         var now = DateTimeOffset.UtcNow;
@@ -248,12 +348,12 @@ public class PromqlExecutorTests : IDisposable
     }
 
     /// <summary>仅本地天表的桩解析器（PromQL 语义测试不依赖存储基础设施；无冷层、无台账）.</summary>
-    private sealed class LocalOnlyResolver(DuckDbConnectionManager manager) : ITableResolver
+    private sealed class LocalOnlyResolver(DuckDbConnectionManager manager, string? coldFile = null) : ITableResolver
     {
         public Task<ResolvedTables> ResolveAsync(DataDomain domain, DateTimeOffset from, DateTimeOffset to, string? searchKeyword = null, CancellationToken cancellationToken = default)
         {
             var tables = manager.GetDayTables(TimeTables.MetricsPrefix, from, to);
-            return Task.FromResult(new ResolvedTables(tables, Array.Empty<string>()));
+            return Task.FromResult(new ResolvedTables(tables, []) { ColdFiles = coldFile == null ? [] : [coldFile] });
         }
     }
 }

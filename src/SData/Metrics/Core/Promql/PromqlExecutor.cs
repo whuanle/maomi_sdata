@@ -1,3 +1,4 @@
+using System.Data.Common;
 using DuckDB.NET.Data;
 using SData.Infra.Exceptions;
 using SData.Metrics.Promql;
@@ -10,11 +11,13 @@ namespace SData.Metrics.Promql;
 
 /// <summary>
 /// PromQL 查询执行（T711）：解析 → 表解析（区间一次 ResolveAsync）→ 翻译 → 参数化执行 → Prometheus 形状序列.
-/// 即时查询取区间末端；区间查询按 step 分桶对每桶执行聚合语义（共享同一份表解析结果）.
+/// 即时查询取区间末端；普通范围选择器批量分桶，其他范围计算逐桶求值.
 /// 跨度校验与 QueryDsl 同规则（MaxQueryDays；含冷层放宽至 ColdMaxQueryDays，均为运行参数）.
 /// </summary>
 public class PromqlExecutor : IPromqlExecutor
 {
+    private const int SelectorBucketsPerBatch = 128;
+
     private readonly DuckDbConnectionManager _connectionManager;
     private readonly ITableResolver _tableResolver;
     private readonly ISystemSettingsProvider _settings;
@@ -72,9 +75,15 @@ public class PromqlExecutor : IPromqlExecutor
             return result;
         }
 
-        // 区间查询：按步长分桶，共享区间级表解析；rate 类表达式按声明窗口向前回看
-        // （Prometheus 语义：评估点 t 取 (t-range, t] 的样本，窗口可跨越 step 桶），其余表达式按桶窗口
         var safeStep = step.Value <= TimeSpan.Zero ? TimeSpan.FromSeconds(1) : step.Value;
+        if (node is PromqlVectorSelector selector && to - from > safeStep
+            && from.Ticks % TimeSpan.TicksPerMicrosecond == 0 && safeStep.Ticks % TimeSpan.TicksPerMicrosecond == 0)
+        {
+            await ReadSelectorRangeAsync(selector, from, to, safeStep, resolved, result, cancellationToken);
+            return result;
+        }
+
+        // rate 的回看窗口可以跨桶，聚合和排序也需要各桶独立求值。
         var rateLookback = RateLookback(node);
         var seriesByMetric = new Dictionary<Dictionary<string, string>, PromqlSeries>(MetricLabelSetComparer.Instance);
         for (var bucket = from; bucket < to; bucket = bucket.Add(safeStep))
@@ -101,18 +110,62 @@ public class PromqlExecutor : IPromqlExecutor
             var stamp = bucketEnd.AddMilliseconds(-1);
             foreach (var (metric, value) in bucketSeries)
             {
-                if (!seriesByMetric.TryGetValue(metric, out var existing))
-                {
-                    existing = new PromqlSeries { Metric = metric };
-                    seriesByMetric.Add(metric, existing);
-                    result.Result.Add(existing);
-                }
-
-                existing.Values.Add((stamp, value));
+                AppendRangePoint(result, seriesByMetric, metric, stamp, value);
             }
         }
 
         return result;
+    }
+
+    private async Task ReadSelectorRangeAsync(PromqlVectorSelector selector, DateTimeOffset from, DateTimeOffset to, TimeSpan step, ResolvedTables tables, PromqlResult result, CancellationToken cancellationToken)
+    {
+        var seriesByMetric = new Dictionary<Dictionary<string, string>, PromqlSeries>(MetricLabelSetComparer.Instance);
+        // 限制一次 DuckDB 聚合覆盖的桶数，长区间仍按原步长取完所有点。
+        var batchTicks = Math.Min(step.Ticks, long.MaxValue / SelectorBucketsPerBatch) * SelectorBucketsPerBatch;
+        for (var batchFrom = from; batchFrom < to;)
+        {
+            var batchTo = (to - batchFrom).Ticks <= batchTicks ? to : batchFrom.AddTicks(batchTicks);
+            var plan = PromqlSqlTranslator.BuildRangeSelector(selector, batchFrom, batchTo, tables, step);
+            if (plan == null)
+            {
+                return;
+            }
+
+            await _connectionManager.QueryAsync(plan.Sql, plan.Parameters, async reader =>
+            {
+                var lastBucket = -1L;
+                var stamp = default(DateTimeOffset);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    var bucket = reader.GetInt64(0);
+                    if (bucket != lastBucket)
+                    {
+                        var bucketFrom = batchFrom.AddTicks(bucket * step.Ticks);
+                        var bucketTo = batchTo - bucketFrom < step ? batchTo : bucketFrom.Add(step);
+                        stamp = bucketTo.AddMilliseconds(-1);
+                        lastBucket = bucket;
+                    }
+
+                    var (metric, value) = ReadSample(reader, firstLabelColumn: 1);
+                    AppendRangePoint(result, seriesByMetric, metric, stamp, value);
+                }
+
+                return 0;
+            }, cancellationToken);
+            batchFrom = batchTo;
+        }
+    }
+
+    private static void AppendRangePoint(PromqlResult result, Dictionary<Dictionary<string, string>, PromqlSeries> seriesByMetric, Dictionary<string, string> metric, DateTimeOffset stamp, double value)
+    {
+        if (!seriesByMetric.TryGetValue(metric, out var existing))
+        {
+            existing = new PromqlSeries { Metric = metric };
+            seriesByMetric.Add(metric, existing);
+            result.Result.Add(existing);
+        }
+
+        existing.Values.Add((stamp, value));
     }
 
     private static PromqlSqlPlan? BuildPlan(PromqlNode node, DateTimeOffset from, DateTimeOffset to, ResolvedTables tables)
@@ -141,35 +194,39 @@ public class PromqlExecutor : IPromqlExecutor
         {
             while (await reader.ReadAsync(cancellationToken))
             {
-                var metric = new Dictionary<string, string>();
-
-                // 通用列映射：末列为 value，其余按列名处理（name→__name__，labels→JSON 展开，其余列名即标签名）
-                for (var i = 0; i < reader.FieldCount - 1; i++)
-                {
-                    if (reader.IsDBNull(i))
-                    {
-                        continue;
-                    }
-
-                    var key = reader.GetName(i);
-                    var raw = reader.GetValue(i);
-                    if (key == "labels" && raw is string labelsJson)
-                    {
-                        MergeLabels(metric, labelsJson);
-                    }
-                    else if (raw is string labelValue)
-                    {
-                        metric[key == "name" ? "__name__" : key] = labelValue;
-                    }
-                }
-
-                var value = Convert.ToDouble(reader.GetValue(reader.FieldCount - 1));
-                series.Add((metric, value));
+                series.Add(ReadSample(reader));
             }
 
             return 0;
         }, cancellationToken);
         return series;
+    }
+
+    private static (Dictionary<string, string> Metric, double Value) ReadSample(DbDataReader reader, int firstLabelColumn = 0)
+    {
+        var metric = new Dictionary<string, string>();
+        var valueColumn = reader.FieldCount - 1;
+        // name 映射到 __name__，labels 展开为键值对，聚合列以自身列名作为标签名。
+        for (var column = firstLabelColumn; column < valueColumn; column++)
+        {
+            if (reader.IsDBNull(column))
+            {
+                continue;
+            }
+
+            var key = reader.GetName(column);
+            var raw = reader.GetValue(column);
+            if (key == "labels" && raw is string labelsJson)
+            {
+                MergeLabels(metric, labelsJson);
+            }
+            else if (raw is string labelValue)
+            {
+                metric[key == "name" ? "__name__" : key] = labelValue;
+            }
+        }
+
+        return (metric, Convert.ToDouble(reader.GetValue(valueColumn)));
     }
 
     private static void MergeLabels(Dictionary<string, string> metric, string labelsJson)

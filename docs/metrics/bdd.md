@@ -52,6 +52,13 @@ Feature: 指标查询
     Then 标签集合相同的点进入同一条序列，各点保留原时间桶
     And 序列按第一次出现的顺序返回
 
+  @METRICS-PROM6 @auto:xunit
+  Scenario: PromQL 普通范围选择器按批次读取时间桶
+    Given 查询跨 UTC 午夜，包含热表、Parquet 冷数据、空桶和最后一个部分桶
+    When 执行普通范围选择器，或请求超过一个批次的桶数
+    Then 每桶使用半开区间并取最后一个样本，空桶保持缺失
+    And 批次交界的桶值和时间戳保持连续，最后一个点使用实际结束时间
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列
