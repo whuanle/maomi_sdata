@@ -24,11 +24,12 @@ public sealed class ColdCacheAccountingTests
         AppConst.ContentRoot = temporary.FullName;
         try
         {
-            var diskCache = temporary.CreateSubdirectory(Path.Combine("data", "cache", "cold", "logs"));
             var keys = Enumerable.Range(0, fileCount).Select(index => $"s3://fixture/logs/{index}.parquet").ToArray();
-            for (var index = 0; index < fileCount; index++)
+            var paths = keys.Select(ColdCacheService.GetCachePath).ToArray();
+            Directory.CreateDirectory(Path.GetDirectoryName(paths[0])!);
+            foreach (var path in paths)
             {
-                File.WriteAllBytes(Path.Combine(diskCache.FullName, $"{index}.parquet"), new byte[fileSize]);
+                File.WriteAllBytes(path, new byte[fileSize]);
             }
 
             var options = new SystemOptions();
@@ -62,7 +63,7 @@ public sealed class ColdCacheAccountingTests
                 cache.Invalidate(key);
             }
 
-            Assert.Empty(diskCache.EnumerateFiles());
+            Assert.All(paths, path => Assert.False(File.Exists(path)));
             Assert.Equal(0L, (long)totalBytes.GetValue(cache)!);
         }
         finally

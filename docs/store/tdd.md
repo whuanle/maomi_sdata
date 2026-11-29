@@ -53,4 +53,5 @@
 | @STORE-S9 | `dotnet watch --project src/SData/SData.csproj --list` + MSBuild Content/None 元数据核对 | 通过（2026-11-19）：数据目录不在监听列表，12 个数据文件均为 Watch=false，Program.cs 仍被监听，appsettings 默认元数据不变；未启动服务实测 |
 | 回归基线 | `dotnet test tests/SData.Store.Tests` 120/120 + `SData.Database.Tests` 17/17 | 通过（2026-11-17） |
 | @STORE-COLD11 | `ColdCacheAccountingTests.ConcurrentDiskCacheHitsChargeEachObjectOnce` | 通过（2026-11-29）；并发重建后按磁盘字节计量，缓存失效后回到零 |
+| @STORE-COLD13 | `ColdCacheIdentityTests` | 实际 DuckDB Parquet 验证跨桶和前缀隔离、重启回读、单键失效，以及旧布局忽略后重新预热 |
 | 四类归档、迟到补报、失败重试与重启恢复 | `ArchiveLifecycleTests.cs` + Store 全量；设置页/API 测试 | 2026-11-19：Store 153/153、Metrics 46/46，前端相关 7/7，前端构建通过；未重启部署新后端，真实 S3 四类验收待部署 |

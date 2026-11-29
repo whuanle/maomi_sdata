@@ -11,7 +11,7 @@ namespace SData.Store.Core;
 /// 查询路径零阻塞——TryGetLocalPath 只查内存 LRU + 一次文件存在性检查；
 /// 未命中的 S3 对象由查询侧 fire-and-forget Warm 入队，后台单线程串行下载（临时文件 → 原子落位）；
 /// 每 10 分钟巡检一次容量，超 MaxBytes 按最久未访问淘汰；归档对象在归档时已做行数校验，缓存层信任对象内容.
-/// 目录布局：{ContentRoot}/data/cache/cold/{domain}/{day}.parquet.
+/// 目录布局：{ContentRoot}/data/cache/cold/by-key/{完整对象键的 SHA-256}.parquet.
 /// </summary>
 public sealed class ColdCacheService : BackgroundService
 {
@@ -19,6 +19,8 @@ public sealed class ColdCacheService : BackgroundService
     public const int QueueCapacity = 64;
 
     private const string TempSuffix = ".tmp";
+
+    private static readonly string CacheDirectory = Path.Combine("data", "cache", "cold", "by-key");
 
     private readonly ISystemSettingsProvider _settings;
     private readonly ITuningState _tuning;
@@ -78,7 +80,7 @@ public sealed class ColdCacheService : BackgroundService
             }
 
             // 进程重启后按磁盘文件重建 LRU；检查与登记在同一锁内，避免重复计量。
-            var cachePath = CachePath(objectKey);
+            var cachePath = GetCachePath(objectKey);
             var file = new FileInfo(cachePath);
             if (!file.Exists || file.Length <= 0)
             {
@@ -112,7 +114,7 @@ public sealed class ColdCacheService : BackgroundService
     /// <param name="objectKey">归档对象键.</param>
     public void Invalidate(string objectKey)
     {
-        var cachePath = CachePath(objectKey);
+        var cachePath = GetCachePath(objectKey);
         lock (_lock)
         {
             if (_entries.Remove(objectKey, out var entry))
@@ -170,7 +172,7 @@ public sealed class ColdCacheService : BackgroundService
             return;
         }
 
-        var cachePath = CachePath(objectKey);
+        var cachePath = GetCachePath(objectKey);
         var tempPath = cachePath + TempSuffix;
         try
         {
@@ -239,13 +241,14 @@ public sealed class ColdCacheService : BackgroundService
         }
     }
 
-    private string CachePath(string objectKey)
+    internal static string GetCachePath(string objectKey)
     {
-        // 取对象键最后两段作为缓存相对路径（{domain}/{day}.parquet）
-        var segments = objectKey.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        var relative = segments.Length >= 2
-            ? $"{segments[^2]}/{segments[^1]}"
-            : segments[^1];
-        return Path.Combine(AppConst.GetPath(), "data", "cache", "cold", relative);
+        // 旧目录无法区分桶与前缀，完整对象键落到独立命名空间后再重新预热。
+        var byteCount = System.Text.Encoding.UTF8.GetByteCount(objectKey);
+        Span<byte> encodedKey = byteCount <= 512 ? stackalloc byte[byteCount] : new byte[byteCount];
+        System.Text.Encoding.UTF8.GetBytes(objectKey, encodedKey);
+        Span<byte> digest = stackalloc byte[System.Security.Cryptography.SHA256.HashSizeInBytes];
+        System.Security.Cryptography.SHA256.HashData(encodedKey, digest);
+        return Path.Combine(AppConst.ContentRoot, CacheDirectory, Convert.ToHexStringLower(digest) + ".parquet");
     }
 }

@@ -340,6 +340,12 @@ Feature: 冷存档与三段保留（T512，契约 C4/C5）
     When Resolve 查询区间
     Then 台账非空输出逐日精确路径（rowCount=0 排除，Glob 兜底互斥）；台账为空且无 S3 时输出本地目录通配
 
+  @STORE-COLD13 @auto:xunit
+  Scenario: 同名冷归档按完整对象键隔离本地缓存
+    Given 不同桶或前缀有同域同名 Parquet，磁盘可能还保留旧目录的文件
+    When 查询、预热并重启缓存服务，或单独失效其中一个对象
+    Then 各对象只读取自身内容，单键失效只影响自身，旧路径不会被选为命中
+
   @STORE-COLD2 @auto:xunit
   Scenario: 冷缓存命中与 LRU 淘汰
     Given 本地冷存对象 A/B 与 ColdCacheService（容量后压到 B 大小）
