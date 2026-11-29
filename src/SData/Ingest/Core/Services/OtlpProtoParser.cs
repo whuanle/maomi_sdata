@@ -127,7 +127,7 @@ public static class OtlpProtoParser
         foreach (var resourceMetrics in request.ResourceMetrics)
         {
             var resourceJson = ResourceToJson(resourceMetrics.Resource, jsonOutput);
-            var service = OtlpJson.ExtractServiceName(resourceJson);
+            OtlpMetricLabelFormatter? labels = null;
 
             foreach (var scopeMetrics in resourceMetrics.ScopeMetrics)
             {
@@ -140,12 +140,12 @@ public static class OtlpProtoParser
 
                     if (metric.Gauge != null)
                     {
-                        ParsePoints(metric.Gauge.DataPoints, metric.Name, "gauge", resourceJson, service, jsonOutput, records);
+                        ParsePoints(metric.Gauge.DataPoints, metric.Name, "gauge", labels ??= new OtlpMetricLabelFormatter(resourceJson), jsonOutput, records);
                     }
 
                     if (metric.Sum != null)
                     {
-                        ParsePoints(metric.Sum.DataPoints, metric.Name, "sum", resourceJson, service, jsonOutput, records);
+                        ParsePoints(metric.Sum.DataPoints, metric.Name, "sum", labels ??= new OtlpMetricLabelFormatter(resourceJson), jsonOutput, records);
                     }
 
                     if (metric.Histogram != null)
@@ -163,8 +163,7 @@ public static class OtlpProtoParser
         RepeatedField<NumberDataPoint> points,
         string metricName,
         string kind,
-        string? resourceJson,
-        string service,
+        OtlpMetricLabelFormatter labels,
         JsonOutput jsonOutput,
         List<MetricPointRecord> records)
     {
@@ -178,22 +177,14 @@ public static class OtlpProtoParser
             var timestamp = point.TimeUnixNano > 0
                 ? DateTimeOffset.FromUnixTimeMilliseconds((long)point.TimeUnixNano / 1_000_000)
                 : DateTimeOffset.UtcNow;
-            var labelsJson = AttributesToJson(point.Attributes, jsonOutput);
-            if (labelsJson != null && resourceJson != null)
-            {
-                labelsJson = $"{{\"service\":{JsonSerializer.Serialize(service)},\"labels\":{labelsJson}}}";
-            }
-            else
-            {
-                labelsJson = resourceJson == null ? "{}" : $"{{\"service\":{JsonSerializer.Serialize(service)}}}";
-            }
+            var pointLabels = AttributesToJson(point.Attributes, jsonOutput);
 
             records.Add(new MetricPointRecord
             {
                 Name = metricName,
                 Timestamp = timestamp,
                 Value = value,
-                LabelsJson = labelsJson,
+                LabelsJson = labels.Format(pointLabels, keepPointLabelsWithoutResource: false),
                 Kind = kind,
             });
         }

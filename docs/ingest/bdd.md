@@ -216,6 +216,13 @@ Feature: 数据接入
     When 依次映射日志、链路和指标的请求
     Then 每条资源、属性、事件或标签使用各自完整的 JSON 字符串，保留空值及 histogram 的 count 和 sum 标签
 
+  @INGEST-METRIC-LABELS @auto:xunit
+  Scenario: 同一资源的指标点保留各自标签
+    Given OTLP JSON 和 protobuf 批次包含多个资源组、带或不带点属性的 gauge 和 sum，以及 histogram
+    When 映射为接入指标记录
+    Then 每个数值点使用所在资源的服务名并保留转义，histogram 派生记录使用各自的点标签
+    And 无资源属性的 JSON 保留点标签，protobuf 数值点使用空标签对象
+
   @INGEST-OT4 @manual
   Scenario: 标准路径与旧路径并存
     When OTel Collector 推送 /v1/logs|traces|metrics 或旧 /ingest/otlp/v1/*（转发同一处理链）
