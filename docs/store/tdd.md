@@ -59,4 +59,5 @@
 | @STORE-COLD13 | `ColdCacheIdentityTests` | 实际 DuckDB Parquet 验证跨桶和前缀隔离、重启回读、单键失效，以及旧布局忽略后重新预热 |
 | @STORE-COLD14 | `S3ReadReloadTests` 的缓存用例 | 实际 SQLite 保存、AWS SDK 与双回环 HTTP 端点验证同键切换、在途下载隔离、旧队列跳过、停用、切回及磁盘回读 |
 | @STORE-COLD15 | `S3ReadReloadTests.ColdQueryKeepsAppliedRouteThroughExecutionAndExcludesPreviousLedger`、两个查询缓存的 `S3SourceChangeRefreshesCachedResult` 用例 | 实际 SQLite 台账、两个回环 S3 对端和 DuckDB Parquet 验证切换前后的查询、历史兼容、禁用与缓存换代 |
+| @STORE-COLD16 | `S3ReadReloadTests` 的三组并发探测及两个取消用例 | 真实 DuckDB 与回环 S3 验证八路并发命中、空桶和拒绝访问，覆盖等候取消、探测取消及双向切换 |
 | 四类归档、迟到补报、失败重试与重启恢复 | `ArchiveLifecycleTests.cs` + Store 全量；设置页/API 测试 | 2026-11-19：Store 153/153、Metrics 46/46，前端相关 7/7，前端构建通过；未重启部署新后端，真实 S3 四类验收待部署 |
