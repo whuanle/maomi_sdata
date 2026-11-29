@@ -74,6 +74,11 @@ public class MqNotificationWorker(IServiceScopeFactory scopes, ISystemSettingsPr
         Exception? firstFailure = null;
         try
         {
+            if (_pending.Count == 0 && !MqFailureEvents.HasPending)
+            {
+                return;
+            }
+
             var instances = settings.GetMqInstances().Where(instance => instance.AlertsEnabled && instance.Enabled)
                 .ToDictionary(instance => instance.Id);
             foreach (var failure in MqFailureEvents.Drain(Math.Max(0, BatchSize - _pending.Count)))
