@@ -237,6 +237,12 @@ Feature: 数据接入
     When Collector 配置 exporters.otlp endpoint 指向 SData:4317
     Then traces/logs/metrics 三信号经 4317 入库（配置清单见 T113 的 otel-collector-example.yaml）
 
+  @INGEST-G5 @auto:xunit
+  Scenario: OTLP gRPC 三信号保留字段与部分成功计数
+    Given 接入缓冲每次只容纳一条记录
+    When gRPC 客户端分别推送两条日志、两条 span 和两个 gauge 数据点，每次推送后释放已接收的条数额度
+    Then 每批仅接收一条记录并保留现有 OTLP 字段，partialSuccess 返回对应信号的一条拒绝记录
+
   @INGEST-AUTH1 @auto:xunit
   Scenario: 接入鉴权三态（T113 收口）
     When 请求分别携带 X-Api-Key、Authorization: Bearer <key>、Basic（username 任意，password=<key>）

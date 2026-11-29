@@ -36,6 +36,7 @@
 | ES Bulk 返回 200 且 `errors: true` | 按 `items` 原顺序核对状态。201 已入队，400 需修正请求，单项 429 稍后单独重试。顶层 429 携带 `Retry-After: 1`，可重试整条请求。 |
 | ES Bulk 解析开销 | 对照相同批大小、文档大小与换行格式的样本，分别记录解析分配和 HTTP 完整请求耗时。坏文档和单项背压可用固定动作顺序的回归核对。 |
 | OTLP 请求 400 | 检查 JSON/AnyValue 形状、数值枚举与 Content-Type；protobuf 用 application/x-protobuf，gzip 内容须完整；JSON histogram count 使用数字 |
+| C# OTLP gRPC 成功但存在拒绝计数 | 按信号读取 `partialSuccess` 的拒绝计数，核对缓冲条数和字节预算及 writer 写入。性能对照固定三信号批大小，分别记录处理器开销和进程内 h2c 往返；DuckDB 落库独立验收。 |
 | Go OTLP 请求 413 / gRPC ResourceExhausted | 请求超过体积上限，减小批次；压缩请求按解压后大小检查，不能依靠高压缩比绕过 |
 | 数据延迟可见 | 缓冲批量 ~200ms 落库属正常 |
 | 简单 JSON 或 OTLP/HTTP 整批 429 | 本批零入队，可按 Retry-After 重试。请求条数或估算字节数超过空缓冲可提供的额度时，按发送端的批量设置拆分。 |
