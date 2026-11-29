@@ -60,10 +60,9 @@ Feature: DuckDB 观测数据存储
 
   @STORE-S39 @auto:xunit
   Scenario: DSL 查询可选列式响应
-    Given 查询请求 columnar 为 true
-    When 执行统一查询
-    Then 响应 rows 为空、rowsArrays 与 columns 对齐且 columnar 标记为 true
-    Then 缺省请求仍返回键值行形式，行为与既有契约一致
+    Given 查询范围含有日志
+    When 分别请求对象行和列式行
+    Then 两次响应的列序和值一致，字段与列名对齐，列式响应的对象行集合为空
 
   @STORE-S36 @auto:xunit
   Scenario: 持续回填和重启不重复放大汇总存储

@@ -82,7 +82,7 @@ public class QueryDslExecutorTests
         Assert.Contains("source", response.Columns);
     }
 
-    /// <summary>logs 原始行端到端：落库 → DSL 查询 → 列式行返回.</summary>
+    /// <summary>logs 原始行端到端：对象行和列式行的列序与值一致.</summary>
     [Fact]
     public async Task ExecuteAsync_LogsRaw_ReturnsRows()
     {
@@ -111,6 +111,14 @@ public class QueryDslExecutorTests
         Assert.Equal("hello", row["body"]);
         Assert.Equal("logs-x", row["source"]);
         Assert.IsType<DateTimeOffset>(row["ts"]);
+        Assert.Equal(response.Columns, row.Keys);
+
+        model.Columnar = true;
+        var columnar = await harness.Executor.ExecuteAsync(model, DataDomain.Logs, harness.Token);
+        Assert.True(columnar.Columnar);
+        Assert.Empty(columnar.Rows);
+        Assert.Equal(response.Columns, columnar.Columns);
+        Assert.Equal(response.Columns.Select(column => row[column]), Assert.Single(columnar.RowsArrays!));
     }
 
     /// <summary>metrics 聚合端到端：bucket 分桶 + avg 别名列.</summary>
