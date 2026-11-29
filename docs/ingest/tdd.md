@@ -4,6 +4,7 @@
 
 | 场景 | 验证物 | 结果（日期） |
 |---|---|---|
+| @INGEST-PROTO-JSON | `OtlpProtoJsonWriterTests` | 2026-11-30 三项在基线和候选通过，核对长短和空属性、嵌套值、事件及指标标签。本地 Monitor 86/86，154 Linux 通过 85 项并跳过 1 项 macOS 专属测试 |
 | @INGEST-OTLP-STREAM | `OtlpStreamingBudgetTests`、`OtlpHttpBodyTests` | 2026-11-30 基线四项复现，本地 Monitor 79/79，154 Linux 通过 78 项并跳过 macOS 专属用例。验证普通/gzip 提前拒绝、恰好达预算、读毕额度变化、无效 gzip 及 JSON/protobuf 兼容 |
 | @INGEST-HTTP-BATCH | `HttpIngestBatchAdmissionTests` | 2026-11-30 基线逐项复现六例。候选本地与 154 均验证简单 JSON 和 OTLP/HTTP 拒绝时零接收，额度恢复后整批可重试 |
 | @INGEST-SPAN-RESOURCE | `IngestSpanResourceTests` | 2026-11-29：定向回归覆盖原始资源和缺省资源 |

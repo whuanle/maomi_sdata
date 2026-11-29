@@ -210,6 +210,12 @@ Feature: 数据接入
     When 提交非 proto 字节到 /v1/logs
     Then 返回 400 且错误消息中文（InvalidProtocolBufferException/JSON 异常/解压异常统一捕获）
 
+  @INGEST-PROTO-JSON @auto:xunit
+  Scenario: 在单批 protobuf 映射中连续写出独立 JSON 文档
+    Given 一批 OTLP protobuf 包含不同资源，以及长、短、空属性和 span 事件
+    When 依次映射日志、链路和指标的请求
+    Then 每条资源、属性、事件或标签使用各自完整的 JSON 字符串，保留空值及 histogram 的 count 和 sum 标签
+
   @INGEST-OT4 @manual
   Scenario: 标准路径与旧路径并存
     When OTel Collector 推送 /v1/logs|traces|metrics 或旧 /ingest/otlp/v1/*（转发同一处理链）
