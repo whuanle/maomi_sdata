@@ -348,6 +348,13 @@ Feature: 数据接入
     Then 原来等待的主题按首次入队次序处理
     And 同主题累计失败次数并保留最近一次提交的故障详情
 
+  @INGEST-MQ-DELIVERY-IDLE @auto:xunit
+  Scenario: 空闲轮次跳过配置读取，遇到故障后仍按最新配置投递
+    Given 告警事件和待重试渠道都为空
+    When 工作器处理空闲轮次，随后接收新事件并遇到配置读取失败或取消
+    Then 空闲轮次跳过读取配置，未处理的告警保留
+    And 下一轮使用重新读取的配置投递并写回状态
+
   @INGEST-MQ-DELIVERY-QUERY @auto:xunit
   Scenario: 两个 SQLite 模型分别执行渠道查询并恢复取消的任务
     Given 同一进程内有两种 SQLite 上下文模型

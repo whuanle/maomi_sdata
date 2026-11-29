@@ -10,6 +10,17 @@ public static class MqFailureEvents
     private static readonly Queue<(long, string)> Order = new();
     private static readonly object Gate = new();
 
+    internal static bool HasPending
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return Order.Count != 0;
+            }
+        }
+    }
+
     public static void Publish(MqFailureEvent item) => TryPublish(item);
 
     internal static bool TryPublish(MqFailureEvent item)

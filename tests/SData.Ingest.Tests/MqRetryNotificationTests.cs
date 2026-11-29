@@ -709,6 +709,59 @@ public class MqRetryNotificationTests
         }
     }
 
+    [Fact]
+    public async Task IdleTickSkipsSettingsAndPendingDeliveryReadsUpdatedConfiguration()
+    {
+        const long id = 8_700_000_000_000_000_530;
+        var directory = Directory.CreateTempSubdirectory("sdata-notification-idle-");
+        MqFailureEvents.Drain(2048);
+        try
+        {
+            var sender = new Sender();
+            var reads = 0;
+            var settings = new Settings(id) { BeforeReadMqInstances = () => reads++ };
+            await using var services = new ServiceCollection()
+                .AddDbContext<DatabaseContext>(builder => builder.UseSqlite("Data Source=" + Path.Combine(directory.FullName, "test.db")))
+                .AddSingleton<INotificationSender>(sender).BuildServiceProvider();
+            await using var scope = services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.NotificationChannels.Add(new NotificationChannelEntity
+            {
+                Id = 1, Enabled = true, Name = "fixture", Type = "webhook", ProtectedConfig = "unused",
+            });
+            await db.SaveChangesAsync();
+            using var worker = new MqNotificationWorker(services.GetRequiredService<IServiceScopeFactory>(),
+                settings, new DefaultIdProvider(1), NullLogger<MqNotificationWorker>.Instance);
+
+            await worker.RunOnceAsync(default);
+            Assert.Equal(0, reads);
+
+            MqFailureEvents.Publish(new(id, "idle", "parse", "fixture", "fixture", DateTimeOffset.UtcNow));
+            settings.BeforeReadMqInstances = () => throw new InvalidOperationException("fixture settings unavailable");
+            await Assert.ThrowsAsync<InvalidOperationException>(() => worker.RunOnceAsync(default));
+            Assert.Empty(sender.Deliveries);
+
+            using var stop = new CancellationTokenSource();
+            settings.BeforeReadMqInstances = stop.Cancel;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker.RunOnceAsync(stop.Token));
+            Assert.Empty(sender.Deliveries);
+
+            settings.Instance.Name = "updated name";
+            settings.BeforeReadMqInstances = () => reads++;
+            await worker.RunOnceAsync(default);
+            Assert.Equal("SData 消费失败：updated name", Assert.Single(sender.Messages).Title);
+            Assert.Equal("failed", (await db.MqNotificationStates.SingleAsync()).DeliveryStatus);
+            await worker.RunOnceAsync(default);
+            Assert.Equal(1, reads);
+        }
+        finally
+        {
+            MqFailureEvents.Drain(2048);
+            Directory.Delete(directory.FullName, recursive: true);
+        }
+    }
+
     private sealed class ReadCounter : DbCommandInterceptor
     {
         public int Count { get; set; }
@@ -810,7 +863,13 @@ public class MqRetryNotificationTests
     private sealed class Settings(long id) : ISystemSettingsProvider
     {
         public MqInstanceOptions Instance { get; } = new() { Id = id, Name = "fake consumer", Enabled = true, AlertsEnabled = true, NotificationChannelIds = ["1"] };
-        public List<MqInstanceOptions> GetMqInstances() => [Instance];
+        public Action? BeforeReadMqInstances { get; set; }
+
+        public List<MqInstanceOptions> GetMqInstances()
+        {
+            BeforeReadMqInstances?.Invoke();
+            return [Instance];
+        }
         public DuckDbSettings GetDuckDb() => new();
         public RuntimeSettings GetRuntime() => new();
         public S3Options GetS3() => new();
