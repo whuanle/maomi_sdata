@@ -296,18 +296,21 @@ public static class PromqlSqlTranslator
         var projectedLabels = aggregate.GroupingLabels is { Count: > 0 } ? aggregate.GroupingLabels : null;
         string source;
         string[] keys = [];
-        if (projectedLabels != null && inner.ProjectedLabelNames is { } innerLabels)
+        if (inner.ProjectedLabelNames is { } innerLabels)
         {
             source = AliasProjectedColumns(inner, "samples", byBucket);
-            var positions = new Dictionary<string, int>(innerLabels.Count, StringComparer.Ordinal);
-            for (var i = 0; i < innerLabels.Count; i++)
+            if (projectedLabels != null)
             {
-                positions.TryAdd(innerLabels[i], i);
-            }
+                var positions = new Dictionary<string, int>(innerLabels.Count, StringComparer.Ordinal);
+                for (var i = 0; i < innerLabels.Count; i++)
+                {
+                    positions.TryAdd(innerLabels[i], i);
+                }
 
-            keys = projectedLabels.Select(label => positions.TryGetValue(label, out var position)
-                ? $"samples.tag{position}"
-                : "CAST(NULL AS VARCHAR)").ToArray();
+                keys = projectedLabels.Select(label => positions.TryGetValue(label, out var position)
+                    ? $"samples.tag{position}"
+                    : "CAST(NULL AS VARCHAR)").ToArray();
+            }
         }
         else
         {
