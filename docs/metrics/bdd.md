@@ -201,6 +201,14 @@ Feature: 指标查询
     Then 各点按首次出现顺序归入对应序列，标签为空和缺失保持可区分
     And 多次请求分别持有各自的标签和点
 
+  @METRICS-PROM25 @auto:xunit
+  Scenario: PromQL by 聚合可读取带历史异常标签的指标
+    Given 热表或冷 Parquet 含损坏的标签 JSON、非对象或非字符串标签
+    When 执行即时、范围或嵌套 by 分组
+    Then 样本仍参与计算，缺失与不可读标签不产生虚构的分组键，合法字符串和空字符串保留
+    And 指定 __name__ 时优先使用有效字符串标签，其次使用样本源指标名
+    And 同一字符串的不同 JSON 转义方式归为同一组
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列

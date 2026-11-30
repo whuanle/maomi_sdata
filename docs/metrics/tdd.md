@@ -20,6 +20,7 @@
 | @METRICS-PROM22 | `PromqlExecutorTests.NestedBy_*` | 2026-11-30：基线 7 项失败、2 项兼容对照通过。候选本地及 154 各 134/134，覆盖五种聚合、三层嵌套、普通及原始标签计划组合、同名和大小写标签、空窗及尾桶 |
 | @METRICS-PROM23 | `PromqlExecutorTests.NestedRange_*`、`NestedAggregate_ReturnsWideIntegerValuesAsPromqlSamples`、`OffsetRange_PreservesBatchBoundariesAndThePartialTail` | 2026-11-30：候选本地与 154 各 141/141。覆盖 131 桶逐点等价与 2 次查询、冷热、偏移、部分末桶、排名、整数和逐桶回退 |
 | @METRICS-PROM24 | `PromqlExecutorTests.RangeSeries_ReusesProjectedLabelsWithoutChangingTheirIdentity` | 2026-11-30：两条输出契约在基线及候选均通过。本地与 154 各 143/143，覆盖单层和嵌套 by、批次交界、尾桶、大小写、缺失标签和空字符串及请求隔离 |
+| @METRICS-PROM25 | `PromqlExecutorTests.ByGrouping_*` | 2026-11-30：基线四项失败，一条 JSON 转义兼容对照通过。候选本地和 154 各 148/148，覆盖冷热损坏标签、非字符串、指标名回退、等价转义及嵌套 by |
 | @METRICS-S1 | `ui/src/design-system/__tests__/charts.test.tsx`、`Chart.test.tsx` | 2026-11-18：全量前端 209/209，构建通过；指标页缩放的浏览器交互验收待完成 |
 | @METRICS-GO1 | `go/cmd/sdata/prometheus_parity_test.go` | 2026-11-22：真实临时 DuckDB 定向通过，selector/aggregate=70、rate=0.5、bad_data 与面板毫秒精度；PromQL 仅对齐当前 C# 子集 |
 | @METRICS-SERIES1 | `MetricSeriesLabelsTests` | 2026-11-29 本地和 154 新增 9 项通过，连同已有回填和汇总回归各 22/22。实际 DI、SQLite、DuckDB 及 Parquet 验证冷热无标签合并、七种聚合、标签过滤、右边界和旧小时计数 |

@@ -1330,6 +1330,113 @@ public class PromqlExecutorTests : IDisposable
         Assert.Equal(result.Result[0].Values, repeated.Result[0].Values);
     }
 
+    [Theory]
+    [InlineData("sum by (role)(historical_group)")]
+    [InlineData("sum by (role)(max by (host, role)(historical_group))")]
+    public async Task ByGrouping_TreatsNonStringValuesAsMissing(string expression)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var inputs = new[]
+        {
+            ("""{"host":"a","role":17}""", 1d),
+            ("""{"host":"b","role":true}""", 2d),
+            ("""{"host":"c","role":{"site":"a"}}""", 4d),
+            ("""{"host":"d","role":[1]}""", 8d),
+            ("""{"host":"e","role":null}""", 16d),
+            ("""{"host":"f"}""", 32d),
+            ("""{"host":"g","role":"17"}""", 64d),
+            ("""{"host":"h","role":"true"}""", 128d),
+            ("""{"host":"i","role":"{\"site\":\"a\"}"}""", 256d),
+            ("""{"host":"j","role":"[1]"}""", 512d),
+            ("""{"host":"k","role":""}""", 1024d),
+        };
+        foreach (var (labels, value) in inputs)
+        {
+            Insert("historical_group", from, value, labels);
+            Insert("historical_group", from.AddSeconds(1), value * 2, labels);
+        }
+
+        var to = from.AddSeconds(2);
+        var vector = await _executor.ExecuteAsync(expression, from, to, null);
+        var matrix = await _executor.ExecuteAsync(expression, from, to, TimeSpan.FromSeconds(1));
+
+        Assert.Equal(6, vector.Result.Count);
+        Assert.Equal(6, matrix.Result.Count);
+        foreach (var (role, expected) in new[] { (null, 63d), ("17", 64d), ("true", 128d), ("""{"site":"a"}""", 256d), ("[1]", 512d), ("", 1024d) })
+        {
+            var instant = Assert.Single(vector.Result, series => series.Metric.GetValueOrDefault("role") == role);
+            var range = Assert.Single(matrix.Result, series => series.Metric.GetValueOrDefault("role") == role);
+            Assert.Equal((to.AddMilliseconds(-1), expected * 2), instant.Value);
+            Assert.Equal([(from.AddMilliseconds(999), expected), (to.AddMilliseconds(-1), expected * 2)], range.Values);
+        }
+    }
+
+    [Fact]
+    public async Task ByGrouping_KeepsColdMalformedAndHotNonObjectSamples()
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var from = midnight.AddSeconds(-1);
+        var to = midnight.AddMilliseconds(400);
+        Insert("historical_group", midnight.AddMilliseconds(100), 8d, """[1,"x"]""");
+        Insert("historical_group", midnight.AddMilliseconds(150), 16d, """{"service":"edge"}""");
+        Insert("historical_group", midnight.AddMilliseconds(200), 32d, """{"service":null}""");
+        var parquet = Path.Combine(_tempDirectory, "broken-group.parquet");
+        var escapedPath = parquet.Replace("'", "''", StringComparison.Ordinal);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            COPY (SELECT 'historical_group' AS name, CAST($ts AS TIMESTAMP) AS ts,
+                         4::DOUBLE AS value, '{broken' AS labels)
+            TO '{{escapedPath}}' (FORMAT PARQUET)
+            """, [new DuckDBParameter("ts", from.AddMilliseconds(500).UtcDateTime)]);
+        var executor = new PromqlExecutor(_connectionManager, new LocalOnlyResolver(_connectionManager, parquet),
+            SystemSettingsProvider.FileOnly(new SystemOptions()));
+
+        var vector = await executor.ExecuteAsync("sum by (service)(historical_group)", from, to, null);
+        var matrix = await executor.ExecuteAsync("sum by (service)(historical_group)", from, to, TimeSpan.FromSeconds(1));
+
+        Assert.Equal((to.AddMilliseconds(-1), 44d), Assert.Single(vector.Result, series => series.Metric.Count == 0).Value);
+        Assert.Equal(2, matrix.Result.Count);
+        var missing = Assert.Single(matrix.Result, series => series.Metric.Count == 0);
+        Assert.Equal([(midnight.AddMilliseconds(-1), 4d), (to.AddMilliseconds(-1), 40d)], missing.Values);
+        var edge = Assert.Single(matrix.Result, series => series.Metric.GetValueOrDefault("service") == "edge");
+        Assert.Equal((to.AddMilliseconds(-1), 16d), Assert.Single(edge.Values));
+    }
+
+    [Fact]
+    public async Task ByGrouping_UsesSourceMetricNameUnlessAStringLabelOverridesIt()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(1);
+        Insert("historical_group", from, 2d, "{}");
+        Insert("historical_group", from.AddMilliseconds(200), 3d, """{"__name__":17}""");
+        Insert("historical_group", from, 5d, """{"__name__":"stored"}""");
+        Insert("historical_group", from, 7d, """{"__name__":"\u0068istorical_group"}""");
+
+        var result = await _executor.ExecuteAsync("sum by (__name__)(historical_group)", from, to, null);
+
+        Assert.Equal(2, result.Result.Count);
+        var original = Assert.Single(result.Result, series => series.Metric.GetValueOrDefault("__name__") == "historical_group");
+        var stored = Assert.Single(result.Result, series => series.Metric.GetValueOrDefault("__name__") == "stored");
+        Assert.Equal((to.AddMilliseconds(-1), 12d), original.Value);
+        Assert.Equal((to.AddMilliseconds(-1), 5d), stored.Value);
+    }
+
+    [Fact]
+    public async Task ByGrouping_MergesEquivalentJsonStringEscapes()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(2);
+        Insert("historical_group", from, 2d, """{"host":"a","role":"\u0065dge\/api"}""");
+        Insert("historical_group", from, 3d, """{"host":"b","role":"edge/api"}""");
+        Insert("historical_group", from.AddSeconds(1), 8d, """{"host":"a","role":"\u0065dge\/api"}""");
+        Insert("historical_group", from.AddSeconds(1), 13d, """{"host":"b","role":"edge/api"}""");
+
+        var range = await _executor.ExecuteAsync("sum by (role)(historical_group)", from, to, TimeSpan.FromSeconds(1));
+
+        var group = Assert.Single(range.Result);
+        Assert.Equal("edge/api", group.Metric["role"]);
+        Assert.Equal([(from.AddMilliseconds(999), 5d), (to.AddMilliseconds(-1), 21d)], group.Values);
+    }
+
     [Fact]
     public async Task LabelMatchers_TreatHistoricalNonObjectsAndInvalidJsonAsAbsent()
     {

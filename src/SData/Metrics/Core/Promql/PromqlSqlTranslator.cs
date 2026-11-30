@@ -237,7 +237,7 @@ public static class PromqlSqlTranslator
         {
             var input = inner.ProjectedLabelNames == null ? inner.Sql : PackProjectedLabels(inner, parameters, byBucket);
             var groupKey = aggregate.GroupingLabels is { Count: > 0 } labels
-                ? RankingGroupKey(labels, inner.HasMetricName, parameters)
+                ? RawGroupingKey(labels, inner.HasMetricName, parameters)
                 : null;
             return BuildRanking(aggregate, inner, parameters, input, groupKey, byBucket, sortBuckets);
         }
@@ -263,12 +263,11 @@ public static class PromqlSqlTranslator
             source = $"({inner.Sql}) AS samples";
             if (projectedLabels != null)
             {
-                keys = projectedLabels.Select(label =>
-                {
-                    var path = $"group_path{parameters.Count}";
-                    parameters.Add(new DuckDBParameter(path, $"$.{label}"));
-                    return $"json_extract_string(samples.labels, ${path})";
-                }).ToArray();
+                var groupKey = RawGroupingKey(projectedLabels, inner.HasMetricName, parameters, keepJson: true);
+                // DuckDB 将相关子查询去相关，同一原标签集合的分组键只需计算一次。
+                source = $"(SELECT samples.*, (SELECT {groupKey}) AS group_tags FROM {source}) AS samples";
+                keys = Enumerable.Range(1, projectedLabels.Count)
+                    .Select(i => $"json_extract_string(samples.group_tags[{i}], '$')").ToArray();
             }
         }
 
@@ -278,7 +277,15 @@ public static class PromqlSqlTranslator
             groups.Add("samples.bucket");
         }
 
-        groups.AddRange(keys);
+        if (projectedLabels != null && inner.ProjectedLabelNames == null)
+        {
+            groups.Add("samples.group_tags");
+        }
+        else
+        {
+            groups.AddRange(keys);
+        }
+
         var groupClause = groups.Count > 0 ? $"GROUP BY {string.Join(", ", groups)}" : "HAVING count(*) > 0";
         var labelOut = projectedLabels != null ? KeyProjections(projectedLabels, keys) : "NULL AS labels";
         var bucketOut = byBucket ? "samples.bucket, " : string.Empty;
@@ -290,26 +297,29 @@ public static class PromqlSqlTranslator
         };
     }
 
-    private static string RankingGroupKey(IReadOnlyList<string> labels, bool hasMetricName, List<DuckDBParameter> parameters)
+    private static string RawGroupingKey(IReadOnlyList<string> labels, bool hasMetricName, List<DuckDBParameter> parameters, bool keepJson = false)
     {
-        var paths = $"rank_paths{parameters.Count}";
+        var paths = $"group_paths{parameters.Count}";
         var keys = labels.ToArray();
         parameters.Add(new DuckDBParameter(paths, keys.Select(key => $"$.{key}").ToArray()));
         var metricNameFallback = string.Empty;
         var metricIndex = hasMetricName ? Array.IndexOf(keys, "__name__") : -1;
         if (metricIndex >= 0)
         {
-            var position = $"rank_name_index{parameters.Count}";
+            var position = $"group_name_index{parameters.Count}";
             parameters.Add(new DuckDBParameter(position, metricIndex + 1));
-            metricNameFallback = $"WHEN position = ${position} THEN samples.name";
+            var metricName = keepJson ? "to_json(samples.name)" : "samples.name";
+            metricNameFallback = $"WHEN position = ${position} THEN {metricName}";
         }
 
-        // 一次提取所有分组路径。无效标签对象按缺失值处理。
+        var value = keepJson ? "tag" : "json_extract_string(tag, '$')";
+        // json_extract 重新序列化的有效 JSON 中，只有字符串以引号开头。
+        // 普通聚合可以在分组后再解码，排名则保留字符串排序。
         return $"""
             list_transform(
-                coalesce(try(json_extract(samples.labels, ${paths}::VARCHAR[])),
+                coalesce(json_extract(try_cast(samples.labels AS JSON), ${paths}::VARCHAR[]),
                          list_resize([]::JSON[], len(${paths}::VARCHAR[]))),
-                lambda tag, position: CASE WHEN json_type(tag) = 'VARCHAR' THEN json_extract_string(tag, '$')
+                lambda tag, position: CASE WHEN starts_with(tag::VARCHAR, '"') THEN {value}
                                            {metricNameFallback} END
             )
             """;
