@@ -21,6 +21,8 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     /// <summary>停机等待消费者退出的最长时限.</summary>
     private static readonly TimeSpan ShutdownGrace = TimeSpan.FromSeconds(5);
 
+    private const int MaxRetainedFingerprintBufferCapacity = 64 * 1024;
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly ISystemSettingsProvider _settingsProvider;
@@ -32,6 +34,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, byte> _retryRequests = new();
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
+    private ArrayBufferWriter<byte> _fingerprintBuffer = new();
     private int _wakePending;
     private CancellationToken _stoppingToken;
     private volatile SavedConfiguration? _savedConfiguration;
@@ -237,18 +240,35 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             return [];
         }
 
-        var buffer = new ArrayBufferWriter<byte>();
-        using var writer = new Utf8JsonWriter(buffer);
-        return ComputeDesired(instances, instance =>
+        var buffer = _fingerprintBuffer;
+        try
         {
+            using var writer = new Utf8JsonWriter(buffer);
+            return ComputeDesired(instances, instance =>
+            {
+                buffer.ResetWrittenCount();
+                writer.Reset();
+                JsonSerializer.Serialize(writer, instance, MqInstanceFingerprintJsonContext.Default.MqInstanceOptions);
+                writer.Flush();
+                return _running.TryGetValue(instance.Id, out var current) && buffer.WrittenSpan.SequenceEqual(current.Fingerprint)
+                    ? current.Fingerprint
+                    : buffer.WrittenSpan.ToArray();
+            });
+        }
+        finally
+        {
+            // Earlier instances may have written farther into the buffer than the last one.
             buffer.ResetWrittenCount();
-            writer.Reset();
-            JsonSerializer.Serialize(writer, instance, MqInstanceFingerprintJsonContext.Default.MqInstanceOptions);
-            writer.Flush();
-            return _running.TryGetValue(instance.Id, out var current) && buffer.WrittenSpan.SequenceEqual(current.Fingerprint)
-                ? current.Fingerprint
-                : buffer.WrittenSpan.ToArray();
-        });
+            if (buffer.Capacity != 0)
+            {
+                buffer.GetSpan(buffer.Capacity).Clear();
+            }
+
+            if (buffer.Capacity > MaxRetainedFingerprintBufferCapacity)
+            {
+                _fingerprintBuffer = new();
+            }
+        }
     }
 
     /// <summary>
