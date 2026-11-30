@@ -43,6 +43,13 @@ Feature: 指标查询
     And 小时平均值按样本数加权，明细 p95 使用所有原始样本
     And 标签值和 JSON 类型不同的序列保持独立
 
+  @METRICS-SERIES4 @auto:xunit
+  Scenario: 同一次查询可同时返回独立序列和需归并的序列
+    Given 查询范围内同时有使用一种标签写法和使用多种等价写法的序列
+    When 查询明细序列，或把小时汇总按两个小时分桶
+    Then 两类序列的样本都进入各自的聚合，独立序列保留标签原文
+    And 归并序列在每个时间桶只返回一个点
+
   @METRICS-PROM1 @auto:xunit
   Scenario: PromQL rate 端到端（Prometheus 兼容）
     Given counter 三样本 (100,200,400) 跨 300 秒写入 metrics 天表

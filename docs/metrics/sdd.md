@@ -27,6 +27,8 @@ metrics_{day}（name/ts/value/labels/kind）和 metrics_rollup_5m/1h（C6）。�
 
 序列查询对筛选结果中的每种标签文本整理一次顶层键顺序，按顶层键和值归并。响应在整个区间采用同一个原始标签文本，保留已有 JSON 字段。非对象、无效 JSON 或存在重复键的历史标签按原文分组。可合并的明细聚合先按原文和桶计算中间值，平均值保留总和与样本数，最后值同时保留时间戳。p95 在归并后的标签组内计算全部原始样本。[DuckDB JSON 类型](https://duckdb.org/docs/1.5/data/json/json_type) · [DuckDB MAP 函数](https://duckdb.org/docs/1.5/sql/functions/map)
 
+别名映射只保留存在多种文本写法的标签组。对可部分聚合的明细，单种写法直接返回第一次分桶结果，存在别名的行才再次聚合。p95 的两个分支都使用原始样本。小时汇总保留所有小时行，在应用查询步长后统一聚合。[DuckDB JOIN 文档](https://duckdb.org/docs/1.5/sql/query_syntax/from#semi-and-anti-joins)
+
 ## 关键决策
 
 - 解析选型手写零依赖（对比见 STATE.md 决策日志 T710）。

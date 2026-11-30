@@ -227,7 +227,6 @@ public sealed class MetricSeriesLabelsTests
         var request = new QueryMetricSeriesCommand
         {
             Name = "fixture", Start = Bucket, End = Bucket.AddMinutes(2), StepSeconds = 60,
-            Labels = new() { ["env"] = "prod" },
         };
 
         (string Aggregation, double Expected)[] cases =
@@ -235,7 +234,14 @@ public sealed class MetricSeriesLabelsTests
         foreach (var (aggregation, expected) in cases)
         {
             request.Aggregation = aggregation;
-            var series = Assert.Single((await handler.Handle(request, fixture.Token)).Series);
+            var response = await handler.Handle(request, fixture.Token);
+            Assert.Equal(2, response.Series.Count);
+            const string independentLabels = """{"env":"dev","host":"blue"}""";
+            var independent = Assert.Single(response.Series, item => item.Labels == independentLabels);
+            var independentPoint = Assert.Single(independent.Points);
+            Assert.Equal(Bucket.ToUnixTimeMilliseconds(), independentPoint.TimestampMs);
+            Assert.Equal(aggregation == "count" ? 1d : 99d, independentPoint.Value);
+            var series = Assert.Single(response.Series, item => item.Labels != independentLabels);
             Assert.Equal(2, series.Points.Count);
             Assert.Equal(Bucket.ToUnixTimeMilliseconds(), series.Points[0].TimestampMs);
             Assert.Equal(expected, Assert.IsType<double>(series.Points[0].Value), 6);
@@ -243,8 +249,8 @@ public sealed class MetricSeriesLabelsTests
             Assert.Equal(aggregation == "count" ? 1d : 7d, series.Points[1].Value);
         }
 
-        request.Labels.Clear();
-        Assert.Equal(2, (await handler.Handle(request, fixture.Token)).Series.Count);
+        request.Labels.Add("env", "prod");
+        Assert.Single((await handler.Handle(request, fixture.Token)).Series);
     }
 
     [Fact]
@@ -255,20 +261,30 @@ public sealed class MetricSeriesLabelsTests
             INSERT INTO {{TimeTables.Rollup1hTable}}
             VALUES ('fixture', 'a', '{"host":"blue","env":"prod"}', $bucket, 2, 4, 6, 2),
                    ('fixture', 'b', '{ "env": "prod", "host": "blue" }', $bucket, 9, 9, 9, 1),
-                   ('fixture', 'c', '{"env":"dev","host":"blue"}', $bucket, 99, 99, 99, 1)
+                   ('fixture', 'b', '{ "env": "prod", "host": "blue" }', $bucket + INTERVAL '1 hour', 13, 13, 13, 1),
+                   ('fixture', 'c', '{"env":"dev","host":"blue"}', $bucket, 99, 99, 99, 1),
+                   ('fixture', 'c', '{"env":"dev","host":"blue"}', $bucket + INTERVAL '1 hour', 3, 3, 9, 3)
             """, [new DuckDBParameter("bucket", Bucket.UtcDateTime)], fixture.Token);
         var store = new MetricStore(fixture.Manager, fixture.Services.GetRequiredService<SystemOptions>());
         var query = new MetricSeriesQuery
         {
-            Name = "fixture", Start = Bucket.AddDays(-2), End = Bucket.AddHours(1), StepSeconds = 3600,
-            Labels = new() { ["env"] = "prod" },
+            Name = "fixture", Start = Bucket.AddDays(-2), End = Bucket.AddHours(2), StepSeconds = 7200,
         };
 
-        var series = Assert.Single((await store.QueryRangeAsync(query, fixture.Token)).SeriesList);
-        Assert.Equal(5d, Assert.Single(series.Points).Value);
+        var response = await store.QueryRangeAsync(query, fixture.Token);
+        Assert.Equal(2, response.SeriesList.Count);
+        const string independentLabels = """{"env":"dev","host":"blue"}""";
+        var independent = Assert.Single(response.SeriesList, item => item.LabelsJson == independentLabels);
+        Assert.Equal(27d, Assert.Single(independent.Points).Value);
+        var series = Assert.Single(response.SeriesList, item => item.LabelsJson != independentLabels);
+        var point = Assert.Single(series.Points);
+        Assert.Equal(Bucket.ToUnixTimeMilliseconds(), point.TimestampMs);
+        Assert.Equal(7d, point.Value);
+
+        query.Labels.Add("env", "prod");
         query.Aggregation = MetricAggregation.Count;
         series = Assert.Single((await store.QueryRangeAsync(query, fixture.Token)).SeriesList);
-        Assert.Equal(3d, Assert.Single(series.Points).Value);
+        Assert.Equal(4d, Assert.Single(series.Points).Value);
     }
 
     [Fact]
