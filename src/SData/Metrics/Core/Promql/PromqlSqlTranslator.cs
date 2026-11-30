@@ -267,7 +267,7 @@ public static class PromqlSqlTranslator
             outerSql = $"SELECT {bucketOut}{labelOut}, {func} AS value FROM ({inner.Sql}) AS samples {groupClause} {orderBy}";
         }
 
-        return new PromqlSqlPlan(outerSql, parameters, inner.Tables);
+        return new PromqlSqlPlan(outerSql, parameters, inner.Tables) { ProjectsLabels = projectsLabels };
     }
 
     /// <summary>
@@ -322,4 +322,10 @@ public static class PromqlSqlTranslator
 /// <summary>
 /// SQL 计划（Sql + 参数 + 表集合）.
 /// </summary>
-public sealed record PromqlSqlPlan(string Sql, IReadOnlyList<DuckDBParameter> Parameters, ResolvedTables Tables);
+public sealed record PromqlSqlPlan(string Sql, IReadOnlyList<DuckDBParameter> Parameters, ResolvedTables Tables)
+{
+    /// <summary>
+    /// 聚合结果返回单独的标签列，列名使用查询指定的标签名.
+    /// </summary>
+    internal bool ProjectsLabels { get; init; }
+}

@@ -566,6 +566,44 @@ public class PromqlExecutorTests : IDisposable
         Assert.Equal(2, QueryCount() - before);
     }
 
+    [Theory]
+    [InlineData("sum by (name, labels, __name__)(projected_metric)")]
+    [InlineData("topk by (name, labels, __name__)(2, projected_metric)")]
+    public async Task AggregateProjection_PreservesLabelsWithPhysicalColumnNames(string expression)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        const string tagA = """{"name":"edge-a","labels":"plain-text","__name__":"source-a"}""";
+        const string tagB = """{"name":"edge-b","labels":"{\"region\":\"west\"}","__name__":"source-b"}""";
+        Insert("projected_metric", from, 2, tagA);
+        Insert("projected_metric", from, 4, tagB);
+        Insert("projected_metric", from.AddSeconds(1), 3, tagA);
+        Insert("projected_metric", from.AddSeconds(1), 5, tagB);
+
+        var to = from.AddSeconds(2);
+        var vector = await _executor.ExecuteAsync(expression, from, to, null);
+        var matrix = await _executor.ExecuteAsync(expression, from, to, TimeSpan.FromSeconds(1));
+
+        Assert.Equal(2, vector.Result.Count);
+        Assert.Equal(2, matrix.Result.Count);
+        foreach (var (name, labels, metricName, first, last) in new[]
+        {
+            ("edge-a", "plain-text", "source-a", 2d, 3d),
+            ("edge-b", """{"region":"west"}""", "source-b", 4d, 5d),
+        })
+        {
+            var point = Assert.Single(vector.Result, item => item.Metric.GetValueOrDefault("name") == name);
+            var series = Assert.Single(matrix.Result, item => item.Metric.GetValueOrDefault("name") == name);
+            Assert.Equal(3, point.Metric.Count);
+            Assert.Equal(3, series.Metric.Count);
+            Assert.Equal(labels, point.Metric["labels"]);
+            Assert.Equal(labels, series.Metric["labels"]);
+            Assert.Equal(metricName, point.Metric["__name__"]);
+            Assert.Equal(metricName, series.Metric["__name__"]);
+            Assert.Equal((to.AddMilliseconds(-1), last), point.Value);
+            Assert.Equal([(from.AddMilliseconds(999), first), (to.AddMilliseconds(-1), last)], series.Values);
+        }
+    }
+
     private static List<(DateTimeOffset Time, double Value)> ExpectedRates(
         (DateTimeOffset Time, double Value)[] samples, DateTimeOffset from, DateTimeOffset to, TimeSpan step, TimeSpan window)
     {

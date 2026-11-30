@@ -8,6 +8,7 @@
 | @METRICS-PROM8 | `PromqlExecutorTests.RateRange_*` | 基线四项返回值校验通过，查询次数分别为 6、6、6、131。候选降为 1、1、1、2，本地及 154 各 81/81，覆盖跨日冷热、重叠及间隔窗口、部分末桶和批次交界 |
 | @METRICS-PROM11 | `PromqlExecutorTests.AggregateWithoutGrouping_CombinesSeriesAndKeepsEmptyWindows` | 2026-11-30：基线五种运算各复现两个同标签结果。候选本地及 154 Metrics 各 93/93，验证单值、空桶及空即时结果 |
 | @METRICS-PROM12 | `PromqlExecutorTests.AggregateRange_*` | 2026-11-30：冷热分组五项查询次数 5→1，两项聚合 rate 由 131→2。候选本地及 154 Metrics 各 93/93，覆盖分组别名、跨批次及部分末桶 |
+| @METRICS-PROM13 | `PromqlExecutorTests.AggregateProjection_PreservesLabelsWithPhysicalColumnNames` | 2026-11-30：sum 与 topk 的基线用例均复现标签错误。候选本地及 154 Metrics 各 95/95，覆盖即时、范围、普通字符串和 JSON 文本 |
 | @METRICS-S1 | `ui/src/design-system/__tests__/charts.test.tsx`、`Chart.test.tsx` | 2026-11-18：全量前端 209/209，构建通过；指标页缩放的浏览器交互验收待完成 |
 | @METRICS-GO1 | `go/cmd/sdata/prometheus_parity_test.go` | 2026-11-22：真实临时 DuckDB 定向通过，selector/aggregate=70、rate=0.5、bad_data 与面板毫秒精度；PromQL 仅对齐当前 C# 子集 |
 | @METRICS-SERIES1 | `MetricSeriesLabelsTests` | 2026-11-29 本地和 154 新增 9 项通过，连同已有回填和汇总回归各 22/22。实际 DI、SQLite、DuckDB 及 Parquet 验证冷热无标签合并、七种聚合、标签过滤、右边界和旧小时计数 |

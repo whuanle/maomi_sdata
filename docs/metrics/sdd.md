@@ -36,6 +36,7 @@ metrics_{day}（name/ts/value/labels/kind）和 metrics_rollup_5m/1h（C6）。�
 - 普通范围选择器在起点和步长与 DuckDB 微秒精度对齐时批量读取，每次最多 128 桶。SQL 按相对起点的桶号及原始标签分组，取样范围为半开区间。部分末桶使用实际结束时间。单桶和亚微秒边界沿用逐桶求值。[DuckDB 时间戳函数](https://duckdb.org/docs/1.5/sql/functions/timestamp#epoch_ustimestamp)
 - 显式正回看时长的 rate 在边界、步长和回看时长对齐到微秒时，每批计算最多 128 个窗口。SQL 按样本覆盖的桶号区间和原始标签预聚合最小值、最大值，再按桶合并极值。回看左边界截到请求起点，右边界排除，末桶使用实际结束时间。速率沿用 (最大值 − 最小值) / max(1, 回看时长的整数秒)。单桶、未指定正回看时长和亚微秒精度沿用逐桶求值。[DuckDB range 函数](https://duckdb.org/docs/1.5/sql/functions/list#range-functions) · [DuckDB UNNEST](https://duckdb.org/docs/1.5/sql/query_syntax/unnest)
 - 直接作用于选择器或合格 rate 的单层聚合复用每批结果。sum、avg、min、max、count 按桶及分组键归并，topk/bottomk 按桶独立排名。无分组的非排名聚合在每个有数据的桶合并全部序列，即时查询在空输入时也返回空结果。多层聚合沿用逐桶求值。[Prometheus 聚合运算](https://prometheus.io/docs/prometheus/latest/querying/operators/#aggregation-operators) · [DuckDB QUALIFY](https://duckdb.org/docs/1.5/sql/query_syntax/qualify)
+- 查询计划记录结果是原始序列还是独立分组标签列。原始序列会将指标名映射为 `__name__` 并展开标签对象。分组标签按查询指定的名称读取，每个值保留为原始字符串。
 
 - 解析选型手写零依赖（对比见 STATE.md 决策日志 T710）。
 - PromqlParseException 定义在 Metrics.Shared（Api 层 Controller 捕获转 Prometheus error，保持 Api→Shared 单向）。

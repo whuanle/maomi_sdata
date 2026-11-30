@@ -152,7 +152,7 @@ public class PromqlExecutor : IPromqlExecutor
                         lastBucket = bucket;
                     }
 
-                    var (metric, value) = ReadSample(reader, firstLabelColumn: 1);
+                    var (metric, value) = ReadSample(reader, plan.ProjectsLabels, firstLabelColumn: 1);
                     AppendRangePoint(result, seriesByMetric, metric, stamp, value);
                 }
 
@@ -200,7 +200,7 @@ public class PromqlExecutor : IPromqlExecutor
         {
             while (await reader.ReadAsync(cancellationToken))
             {
-                series.Add(ReadSample(reader));
+                series.Add(ReadSample(reader, plan.ProjectsLabels));
             }
 
             return 0;
@@ -208,11 +208,11 @@ public class PromqlExecutor : IPromqlExecutor
         return series;
     }
 
-    private static (Dictionary<string, string> Metric, double Value) ReadSample(DbDataReader reader, int firstLabelColumn = 0)
+    private static (Dictionary<string, string> Metric, double Value) ReadSample(DbDataReader reader, bool projectsLabels, int firstLabelColumn = 0)
     {
         var metric = new Dictionary<string, string>();
         var valueColumn = reader.FieldCount - 1;
-        // name 映射到 __name__，labels 展开为键值对，聚合列以自身列名作为标签名。
+        // 只有源列 name 和 labels 需要转换，分组列使用查询指定的标签名。
         for (var column = firstLabelColumn; column < valueColumn; column++)
         {
             if (reader.IsDBNull(column))
@@ -220,15 +220,19 @@ public class PromqlExecutor : IPromqlExecutor
                 continue;
             }
 
-            var key = reader.GetName(column);
-            var raw = reader.GetValue(column);
-            if (key == "labels" && raw is string labelsJson)
+            if (reader.GetValue(column) is not string labelValue)
             {
-                MergeLabels(metric, labelsJson);
+                continue;
             }
-            else if (raw is string labelValue)
+
+            var key = reader.GetName(column);
+            if (!projectsLabels && key == "labels")
             {
-                metric[key == "name" ? "__name__" : key] = labelValue;
+                MergeLabels(metric, labelValue);
+            }
+            else
+            {
+                metric[!projectsLabels && key == "name" ? "__name__" : key] = labelValue;
             }
         }
 
