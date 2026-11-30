@@ -13,9 +13,12 @@ public class IngestBufferStats
     public IngestWriterFailure? WriterFailure { get; set; }
 
     /// <summary>
-    /// 各类型缓冲中条数：logs/traces/metrics/iot.
+    /// 各类型队列中尚未读出的条数，键为小写类型名.
     /// </summary>
     public Dictionary<string, long> Buffered { get; set; } = new();
+
+    /// <summary>共享队列中尚未读出的总条数，含不占条数闸门的 MQ 记录.</summary>
+    public long TotalBuffered { get; set; }
 
     /// <summary>
     /// 已落库条数.

@@ -87,14 +87,18 @@ public class QueryOverviewCommandHandlerTests
             ],
         };
         var buffer = new StubBuffer();
-        buffer.Stats.Buffered["log"] = 9;
-        buffer.Stats.Buffered["trace"] = 9;
+        buffer.Stats.Buffered["log"] = 2;
+        buffer.Stats.Buffered["trace"] = 6;
+        buffer.Stats.Buffered["mqconsumption"] = 1;
+        buffer.Stats.TotalBuffered = 9;
         await using var services = CreateServices(new StubStoreInfo(new()), buffer, settings);
 
         var response = await QueryOverviewAsync(services);
 
         Assert.True(response.Storage.ColdEnabled);
         Assert.Equal(9, response.BufferedRecords);
+        Assert.Equal(2, response.Channels.Single(channel => channel.Name == "logs").Buffered);
+        Assert.Equal(6, response.Channels.Single(channel => channel.Name == "traces").Buffered);
         Assert.Equal(3, response.MqConsumers.Count);
         Assert.DoesNotContain(response.MqConsumers, x => x.InstanceId == deletedId);
         var consumer = Assert.Single(response.MqConsumers, x => x.InstanceId == enabledId);
@@ -143,6 +147,7 @@ public class QueryOverviewCommandHandlerTests
         var first = await QueryOverviewAsync(services);
         storeInfo.Counts[TimeTables.Name(TimeTables.LogsPrefix, today)] = 55;
         buffer.Stats.Buffered["log"] = 7;
+        buffer.Stats.TotalBuffered = 7;
         settings.S3 = new S3Options { Endpoint = "s3.example", Bucket = "archive" };
         settings.Instances = [new MqInstanceOptions { Id = 28, Name = "new-source", Enabled = false }];
         metrics.Local = new LocalStorageSnapshot { DatabaseBytes = 77 };

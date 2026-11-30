@@ -72,7 +72,7 @@ public class QueryOverviewCommandHandler : IRequestHandler<QueryOverviewCommand,
         }).ToList();
 
         var stats = _buffer.GetStats();
-        response.BufferedRecords = stats.Buffered.Values.DefaultIfEmpty(0).Max();
+        response.BufferedRecords = stats.TotalBuffered;
         var tableCounts = _storeInfo.CountTablesByPrefix(DomainPrefixes);
         var domains = OverviewTodayRowsCache.Domains;
         for (var i = 0; i < domains.Count; i++)

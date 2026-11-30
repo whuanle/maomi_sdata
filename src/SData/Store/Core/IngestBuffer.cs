@@ -83,7 +83,10 @@ public readonly struct IngestItem
 /// </summary>
 public class IngestBuffer : IIngestBuffer
 {
+    private static readonly string[] KindNames = Enum.GetNames<IngestKind>().Select(name => name.ToLowerInvariant()).ToArray();
+
     private readonly Channel<IngestItem> _channel;
+    private readonly int[] _buffered = new int[KindNames.Length];
     private int _capacity;
     private long _byteBudgetBytes;
     private long _estimatedBytes;
@@ -133,8 +136,8 @@ public class IngestBuffer : IIngestBuffer
         if (failure != null && failure.RecoveredAt == null)
             Interlocked.CompareExchange(ref _writerFailure, failure with { RecoveredAt = DateTimeOffset.UtcNow }, failure);
     }
-    private readonly long[] _processed = new long[8];
-    private readonly long[] _dropped = new long[8];
+    private readonly long[] _processed = new long[KindNames.Length];
+    private readonly long[] _dropped = new long[KindNames.Length];
 
     /// <summary>
     /// Initializes a new instance of the <see cref="IngestBuffer"/> class.
@@ -149,6 +152,7 @@ public class IngestBuffer : IIngestBuffer
             SingleWriter = false,
             FullMode = BoundedChannelFullMode.Wait,
         });
+        Reader = new BufferedReader(_channel.Reader, _buffered);
         Volatile.Write(ref _capacity, Math.Max(1, tuning.BufferCapacity));
         Volatile.Write(ref _byteBudgetBytes, Math.Max(1L, tuning.BufferByteBudgetBytes));
     }
@@ -156,7 +160,7 @@ public class IngestBuffer : IIngestBuffer
     /// <summary>
     /// 读取通道（写入器使用）.
     /// </summary>
-    public ChannelReader<IngestItem> Reader => _channel.Reader;
+    public ChannelReader<IngestItem> Reader { get; }
 
     /// <summary>
     /// 写入数据.
@@ -180,7 +184,7 @@ public class IngestBuffer : IIngestBuffer
             return false;
         }
 
-        if (_channel.Writer.TryWrite(new IngestItem(kind, record, estimated)))
+        if (TryWriteBuffered(new IngestItem(kind, record)))
         {
             return true;
         }
@@ -247,7 +251,7 @@ public class IngestBuffer : IIngestBuffer
             for (var i = 0; i < count; i++)
             {
                 var record = records[i];
-                if (!_channel.Writer.TryWrite(new IngestItem(kind, record!, estimates[i])))
+                if (!TryWriteBuffered(new IngestItem(kind, record!, estimates[i])))
                 {
                     // 通道已满时只回滚该条尚未提交的预留。
                     ReleaseSlot();
@@ -315,7 +319,7 @@ public class IngestBuffer : IIngestBuffer
                         : new IngestItem(IngestKind.Log, records[i], estimated, counted: false);
                     try
                     {
-                        await _channel.Writer.WriteAsync(item, cancellationToken);
+                        await WriteBufferedAsync(item, cancellationToken);
                     }
                     catch
                     {
@@ -334,6 +338,35 @@ public class IngestBuffer : IIngestBuffer
         finally
         {
             ArrayPool<long>.Shared.Return(estimates);
+        }
+    }
+
+    private bool TryWriteBuffered(IngestItem item)
+    {
+        // 先计数再发布，读者可能在 TryWrite 返回前取走条目。
+        ref var buffered = ref _buffered[(int)item.Kind];
+        Interlocked.Increment(ref buffered);
+        if (_channel.Writer.TryWrite(item))
+        {
+            return true;
+        }
+
+        Interlocked.Decrement(ref buffered);
+        return false;
+    }
+
+    private async ValueTask WriteBufferedAsync(IngestItem item, CancellationToken cancellationToken)
+    {
+        // 只在实际尝试入队的短窗口计数，等待通道可写的 MQ 记录仍在通道外。
+        cancellationToken.ThrowIfCancellationRequested();
+        while (!TryWriteBuffered(item))
+        {
+            if (!await _channel.Writer.WaitToWriteAsync(cancellationToken))
+            {
+                throw new ChannelClosedException();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
         }
     }
 
@@ -528,11 +561,15 @@ public class IngestBuffer : IIngestBuffer
     /// <inheritdoc/>
     public IngestBufferStats GetStats()
     {
-        var stats = new IngestBufferStats { WriterFailure = Volatile.Read(ref _writerFailure) };
-        for (var i = 0; i < _processed.Length; i++)
+        var stats = new IngestBufferStats
         {
-            var name = ((IngestKind)i).ToString().ToLowerInvariant();
-            stats.Buffered[name] = _channel.Reader.Count;
+            WriterFailure = Volatile.Read(ref _writerFailure),
+            TotalBuffered = _channel.Reader.Count,
+        };
+        for (var i = 0; i < KindNames.Length; i++)
+        {
+            var name = KindNames[i];
+            stats.Buffered[name] = Volatile.Read(ref _buffered[i]);
             stats.Processed[name] = Interlocked.Read(ref _processed[i]);
             stats.Dropped[name] = Interlocked.Read(ref _dropped[i]);
         }
@@ -551,5 +588,47 @@ public class IngestBuffer : IIngestBuffer
     public void MarkProcessed(IngestKind kind, int count)
     {
         Interlocked.Add(ref _processed[(int)kind], count);
+    }
+
+    /// <summary>
+    /// 写入器标记一批已成功落库，并释放对应载荷字节预算.
+    /// </summary>
+    public void MarkProcessed(IngestKind kind, IReadOnlyList<object> records)
+    {
+        long released = 0;
+        foreach (var record in records)
+        {
+            released += EstimateRecord(record);
+        }
+
+        ReleaseBufferedBytes(released);
+        Interlocked.Add(ref _processed[(int)kind], records.Count);
+    }
+
+    private sealed class BufferedReader(ChannelReader<IngestItem> inner, int[] buffered) : ChannelReader<IngestItem>
+    {
+        public override Task Completion => inner.Completion;
+
+        public override bool CanCount => inner.CanCount;
+
+        public override int Count => inner.Count;
+
+        public override bool CanPeek => inner.CanPeek;
+
+        public override bool TryPeek(out IngestItem item) => inner.TryPeek(out item);
+
+        public override ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken = default)
+            => inner.WaitToReadAsync(cancellationToken);
+
+        public override bool TryRead(out IngestItem item)
+        {
+            if (!inner.TryRead(out item))
+            {
+                return false;
+            }
+
+            Interlocked.Decrement(ref buffered[(int)item.Kind]);
+            return true;
+        }
     }
 }

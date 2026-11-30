@@ -8,6 +8,7 @@ using SData.Infra.Configuration;
 using SData.Monitor.Api;
 using SData.Store;
 using SData.Store.Core;
+using SData.Store.Models;
 using System.Globalization;
 
 namespace SData.Monitor.Tests;
@@ -86,12 +87,19 @@ public class MonitorControllerTests
 
         await using (var scope = provider.CreateAsyncScope())
         {
+            var buffer = scope.ServiceProvider.GetRequiredService<IIngestBuffer>();
+            Assert.True(buffer.TryEnqueueLog(new LogRecord()));
+            Assert.True(buffer.TryEnqueueMetric(new MetricPointRecord()));
+            Assert.True(buffer.TryEnqueueMetric(new MetricPointRecord()));
             var controller = CreateController(scope.ServiceProvider);
             var metrics = await controller.Metrics(CancellationToken.None);
 
             Assert.Equal(1, store.CountCalls);
             Assert.Equal(0, store.ListCalls);
             Assert.Equal(0, store.BatchCalls);
+            Assert.Contains("sdata_buffer_count{kind=\"log\"} 1\n", metrics, StringComparison.Ordinal);
+            Assert.Contains("sdata_buffer_count{kind=\"metric\"} 2\n", metrics, StringComparison.Ordinal);
+            Assert.Contains("sdata_buffer_count{kind=\"trace\"} 0\n", metrics, StringComparison.Ordinal);
             foreach (var (domain, count) in store.Rows)
             {
                 Assert.Contains(FormattableString.Invariant($"sdata_today_rows{{domain=\"{domain}\"}} {count}\n"), metrics, StringComparison.Ordinal);
