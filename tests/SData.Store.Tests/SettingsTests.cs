@@ -283,6 +283,16 @@ public class SettingsTests
         }
 
         /// <inheritdoc/>
+        public async Task<S3Options> SaveAndApplyS3SecretAsync(Func<S3Options> buildOptions, Func<S3Options, Task> persist, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var s3 = buildOptions();
+            await persist(s3);
+            await ApplyS3SecretAsync(s3, cancellationToken);
+            return s3;
+        }
+
+        /// <inheritdoc/>
         public Task TestConnectionAsync(S3Options s3, CancellationToken cancellationToken)
         {
             throw new NotImplementedException();
