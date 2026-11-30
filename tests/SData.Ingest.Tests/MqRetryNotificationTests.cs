@@ -1269,6 +1269,85 @@ public class MqRetryNotificationTests
     }
 
     [Fact]
+    public async Task ConcurrentRetrySignalsCarryPendingWorkIntoEachNextRound()
+    {
+        const long firstId = 8_700_000_000_000_000_600;
+        const long secondId = firstId + 1;
+        const long addedId = secondId + 1;
+        var options = new SystemOptions { Mq = [Instance(firstId), Instance(secondId)] };
+        using var manager = new MqConsumerManagerService(SystemSettingsProvider.FileOnly(options),
+            new SData.Store.IngestBuffer(new SData.Store.TuningState()), new MqLogDecoder(new SData.Ingest.Services.OtlpProtoParserService()),
+            NullLogger<MqConsumerManagerService>.Instance);
+        var entries = (Dictionary<string, Func<MqInstanceOptions, CancellationToken, Task>>)typeof(MqConsumerManagerService)
+            .GetField("_consumerEntries", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(manager)!;
+        var started = new[] { Signal(), Signal() };
+        var restarted = new[] { Signal(), Signal() };
+        var firstStopping = Signal();
+        var addedStarted = Signal();
+        var releaseFirst = Signal();
+        var secondRestartedAgain = Signal();
+        var launches = new int[2];
+        entries["kafka"] = async (instance, token) =>
+        {
+            if (instance.Id == addedId)
+            {
+                addedStarted.TrySetResult();
+                await Task.Delay(Timeout.Infinite, token);
+                return;
+            }
+
+            var index = (int)(instance.Id - firstId);
+            var generation = Interlocked.Increment(ref launches[index]);
+            if (generation == 1 && index == 0)
+            {
+                using var registration = token.Register(() => firstStopping.TrySetResult());
+                started[index].TrySetResult();
+                await releaseFirst.Task;
+                return;
+            }
+
+            if (generation == 1) started[index].TrySetResult();
+            else if (generation == 2) restarted[index].TrySetResult();
+            else if (index == 1) secondRestartedAgain.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+        };
+
+        try
+        {
+            await manager.StartAsync(default);
+            await Task.WhenAll(started.Select(signal => signal.Task)).WaitAsync(TimeSpan.FromSeconds(3));
+            options.Mq = [Instance(firstId), Instance(secondId), Instance(addedId)];
+            Assert.True(manager.RequestRetry(firstId));
+            // The new consumer starts after this round has examined every running instance.
+            await Task.WhenAll(firstStopping.Task, addedStarted.Task).WaitAsync(TimeSpan.FromSeconds(3));
+            Parallel.For(0, 128, index => Assert.True(manager.RequestRetry(index % 2 == 0 ? firstId : secondId)));
+            Assert.False(restarted[1].Task.IsCompleted);
+
+            releaseFirst.SetResult();
+            await Task.WhenAll(restarted.Select(signal => signal.Task)).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(manager.RequestRetry(secondId));
+            await secondRestartedAgain.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(new[] { 2, 3 }, launches);
+        }
+        finally
+        {
+            releaseFirst.TrySetResult();
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            await manager.StopAsync(stop.Token);
+            MqRuntime.Remove(firstId);
+            MqRuntime.Remove(secondId);
+            MqRuntime.Remove(addedId);
+        }
+
+        static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        static MqInstanceOptions Instance(long id) => new()
+        {
+            Id = id, Enabled = true, BootstrapServers = "unused", Topics = [new() { Name = "logs" }],
+        };
+    }
+
+    [Fact]
     public async Task ImmediateRetryCoalescesRequestsAndNeverOverlapsConsumers()
     {
         var id = Random.Shared.NextInt64(1_000_000, long.MaxValue);
