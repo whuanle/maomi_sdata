@@ -1197,6 +1197,78 @@ public class MqRetryNotificationTests
     }
 
     [Fact]
+    public async Task ImmediateRetryReadsSavedChangesBeforeTheNextReconciliation()
+    {
+        const long activeId = 8_700_000_000_000_000_590;
+        const long disabledId = activeId + 1;
+        const long newId = activeId + 2;
+        var directory = Directory.CreateTempSubdirectory("sdata-mq-retry-config-");
+        try
+        {
+            await using var services = new ServiceCollection()
+                .AddDbContext<DatabaseContext, SqliteDatabaseContext>(builder => builder.UseSqlite("Data Source=" + Path.Combine(directory.FullName, "test.db")))
+                .BuildServiceProvider();
+            var scopes = services.GetRequiredService<IServiceScopeFactory>();
+            await using (var scope = scopes.CreateAsyncScope())
+            {
+                await scope.ServiceProvider.GetRequiredService<DatabaseContext>().Database.EnsureCreatedAsync();
+            }
+
+            var options = new SystemOptions();
+            var settings = new SystemSettingsProvider(options, scopes, new DefaultIdProvider(1),
+                NullLogger<SystemSettingsProvider>.Instance);
+            using var manager = new MqConsumerManagerService(settings,
+                new SData.Store.IngestBuffer(new SData.Store.TuningState()), new MqLogDecoder(new SData.Ingest.Services.OtlpProtoParserService()),
+                NullLogger<MqConsumerManagerService>.Instance);
+            var entries = (Dictionary<string, Func<MqInstanceOptions, CancellationToken, Task>>)typeof(MqConsumerManagerService)
+                .GetField("_consumerEntries", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(manager)!;
+            entries["kafka"] = (_, token) => Task.Delay(Timeout.Infinite, token);
+
+            try
+            {
+                await SaveAsync(CreateInstance(activeId, true), CreateInstance(disabledId, false));
+                Assert.True(manager.RequestRetry(activeId));
+                await manager.ReconcileAsync();
+                Assert.True(manager.RequestRetry(activeId));
+                Assert.False(manager.RequestRetry(disabledId));
+                Assert.False(manager.RequestRetry(newId));
+
+                await SaveAsync(CreateInstance(activeId, false), CreateInstance(disabledId, true), CreateInstance(newId, true));
+                Assert.False(manager.RequestRetry(activeId));
+                Assert.True(manager.RequestRetry(disabledId));
+                Assert.True(manager.RequestRetry(newId));
+                await manager.ReconcileAsync();
+                Assert.False(manager.RequestRetry(activeId));
+                Assert.True(manager.RequestRetry(newId));
+
+                options.Mq = [CreateInstance(activeId, true)];
+                await settings.SaveAsync(SettingKeys.Mq, "{", default);
+                Assert.True(manager.RequestRetry(activeId));
+                Assert.False(manager.RequestRetry(newId));
+                options.Mq[0].Enabled = false;
+                Assert.False(manager.RequestRetry(activeId));
+            }
+            finally
+            {
+                await SaveAsync();
+                await manager.ReconcileAsync();
+            }
+
+            Task SaveAsync(params MqInstanceOptions[] instances)
+                => settings.SaveAsync(SettingKeys.Mq, JsonSerializer.Serialize(instances, SystemSettingsProvider.JsonOptions), default);
+        }
+        finally
+        {
+            Directory.Delete(directory.FullName, recursive: true);
+        }
+
+        static MqInstanceOptions CreateInstance(long id, bool enabled) => new()
+        {
+            Id = id, Enabled = enabled, BootstrapServers = "unused", Topics = [new() { Name = "logs" }],
+        };
+    }
+
+    [Fact]
     public async Task ImmediateRetryCoalescesRequestsAndNeverOverlapsConsumers()
     {
         var id = Random.Shared.NextInt64(1_000_000, long.MaxValue);
