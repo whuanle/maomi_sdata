@@ -195,6 +195,36 @@ public class TableResolverTests
         Assert.Contains(resolved.ColdFiles, file => file.EndsWith("20200102.parquet", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task Resolve_HourlyShard_IntersectsExactUtcWindowWithLegacyDayFallback()
+    {
+        using var harness = new ResolverHarness();
+        var day = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        const string batch = "87654321876543218765432187654321";
+        foreach (var file in new[] { $"{batch}/2020010111.parquet", $"{batch}/2020010112.parquet",
+                     "2020010113.parquet", "20200101.parquet", "legacy-import.parquet", "2020010217.parquet" })
+        {
+            harness.Ledger.ColdArchives.Add(new ColdArchiveEntity
+            {
+                Domain = "logs", Day = "20200101", ObjectKey = $"data/cold/logs/{file}",
+                RowCount = 1, ArchivedTime = DateTimeOffset.UtcNow,
+            });
+        }
+
+        await harness.Ledger.SaveChangesAsync();
+        var start = day.AddHours(12).ToOffset(TimeSpan.FromHours(8));
+        var resolved = await harness.Resolver.ResolveAsync(DataDomain.Logs, start, start.AddHours(1));
+
+        Assert.Empty(resolved.ColdParquetGlobs);
+        Assert.Equal(
+            new[] { "20200101.parquet", "2020010112.parquet", "2020010217.parquet", "legacy-import.parquet" },
+            resolved.ColdFiles.Select(Path.GetFileName).Order(StringComparer.Ordinal));
+
+        var acrossHours = await harness.Resolver.ResolveAsync(DataDomain.Logs, start.AddMinutes(-1), start.AddHours(1).AddMinutes(1));
+        Assert.Contains(acrossHours.ColdFiles, file => Path.GetFileName(file) == "2020010111.parquet");
+        Assert.Contains(acrossHours.ColdFiles, file => Path.GetFileName(file) == "2020010113.parquet");
+    }
+
     /// <summary>双写并存去重（T512）：同分片的本地与 S3 两行台账派生相同 ShardName——仅收录本地路径（绝对路径直读），S3 副本跳过防重复扫描.</summary>
     [Fact]
     public async Task Resolve_DualWriteShard_PrefersLocalOverS3()
@@ -218,7 +248,11 @@ public class TableResolverTests
     [Fact]
     public async Task Resolve_S3OnlyShard_StillResolvesS3Path()
     {
-        using var harness = new ResolverHarness();
+        using var harness = new ResolverHarness(options =>
+        {
+            options.S3.Endpoint = "http://127.0.0.1:1";
+            options.S3.Bucket = "bkt";
+        });
         var d1 = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
         var s3OnlyBatch = Guid.NewGuid().ToString("N");
         harness.Ledger.ColdArchives.Add(
@@ -282,6 +316,76 @@ public class TableResolverTests
         Assert.Equal(2, all.ColdFiles.Count);
     }
 
+    [Fact]
+    public async Task Resolve_Keyword_DoesNotWarmPrunedS3Shard()
+    {
+        const string missKey = "s3://bkt/logs/20200101.parquet";
+        const string hitKey = "s3://bkt/logs/20200102.parquet";
+        const string lastKey = "s3://bkt/logs/20200103.parquet";
+        var objects = new RecordingObjectStore(lastKey);
+        // s3:// 台账条目要求已应用 S3 路由（端点隔离语义），InitializeAsync 会随 options 自动应用
+        using var harness = new ResolverHarness(
+            options =>
+            {
+                options.S3.Endpoint = "http://127.0.0.1:1";
+                options.S3.Bucket = "bkt";
+            }, objectStore: objects);
+        var from = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        harness.Ledger.ColdArchives.AddRange(
+            new ColdArchiveEntity { Domain = "logs", Day = "20200101", ObjectKey = missKey, RowCount = 1 },
+            new ColdArchiveEntity { Domain = "logs", Day = "20200102", ObjectKey = hitKey, RowCount = 1 });
+        await harness.Ledger.SaveChangesAsync();
+
+        var index = ColdTermIndex.LocalMirrorPath("logs", "20200101");
+        Directory.CreateDirectory(Path.GetDirectoryName(index)!);
+        await harness.Manager.ExecuteWriteAsync(
+            $"COPY (SELECT 'absent' AS term) TO '{index.Replace("'", "''")}' (FORMAT PARQUET)");
+
+        var files = await harness.Resolver.ResolveAsync(DataDomain.Logs, from, from.AddDays(2), "checkout");
+        Assert.Equal(hitKey, Assert.Single(files.ColdFiles));
+
+        // 先排好请求和标记，再启动单读者，避免夹具的共享上下文被并发读取。
+        harness.ColdCache.Warm(lastKey);
+        await harness.ColdCache.StartAsync(default);
+        try
+        {
+            await objects.LastDownload.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal([hitKey, lastKey], objects.Downloads);
+        }
+        finally
+        {
+            await harness.ColdCache.StopAsync(default);
+        }
+    }
+
+    private sealed class RecordingObjectStore(string lastKey) : IObjectStore
+    {
+        public List<string> Downloads { get; } = [];
+        public TaskCompletionSource LastDownload { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<bool> ExistsAsync(string objectKey, CancellationToken cancellationToken = default) => Task.FromResult(false);
+
+        public async Task DownloadAsync(string objectKey, string localPath, CancellationToken cancellationToken = default)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+            await File.WriteAllTextAsync(localPath, "synthetic", cancellationToken);
+            Downloads.Add(objectKey);
+            if (objectKey == lastKey)
+            {
+                LastDownload.SetResult();
+            }
+        }
+
+        // 测试桩不建模端点来源；无论来源如何都按普通下载记录
+        public async Task<bool> DownloadForCacheAsync(string objectKey, string source, string localPath, CancellationToken cancellationToken = default)
+        {
+            await DownloadAsync(objectKey, localPath, cancellationToken);
+            return true;
+        }
+
+        public Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
     /// <summary>解析器测试夹具.</summary>
     private sealed class ResolverHarness : IDisposable
     {
@@ -297,6 +401,8 @@ public class TableResolverTests
         /// <summary>表解析器.</summary>
         public readonly TableResolver Resolver;
 
+        public readonly ColdCacheService ColdCache;
+
         /// <summary>SQLite 台账上下文.</summary>
         public readonly DatabaseContext Ledger;
 
@@ -311,7 +417,7 @@ public class TableResolverTests
         /// </summary>
         /// <param name="configure">配置回调.</param>
         /// <param name="resolverLogger">解析器日志（缺省 NullLogger，可传入记录用 logger 断言告警）.</param>
-        public ResolverHarness(Action<SystemOptions>? configure = null, ILogger<TableResolver>? resolverLogger = null)
+        public ResolverHarness(Action<SystemOptions>? configure = null, ILogger<TableResolver>? resolverLogger = null, IObjectStore? objectStore = null)
         {
             TempDirectory = Path.Combine(Path.GetTempPath(), "sdata-tresolver-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(TempDirectory);
@@ -319,12 +425,13 @@ public class TableResolverTests
 
             var options = new SystemOptions();
             options.DuckDb.Path = Path.Combine(TempDirectory, "tresolver-test.duckdb");
-            options.DuckDb.Threads = 2;
             configure?.Invoke(options);
 
             Manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-            Manager.InitializeAsync().GetAwaiter().GetResult();
-            Writer = new IngestWriterService(new IngestBuffer(options), Manager, SystemSettingsProvider.FileOnly(options), new DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+            Manager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
+            var tuning = new TuningState();
+            var ids = new DefaultIdProvider(1);
+            Writer = new IngestWriterService(new IngestBuffer(tuning), Manager, tuning, new ResourceInterner(ids), ids, NullLogger<IngestWriterService>.Instance);
 
             var sqlitePath = Path.Combine(TempDirectory, "ledger.db");
             var dbOptions = new DbContextOptionsBuilder<DatabaseContext>().UseSqlite($"Data Source={sqlitePath}").Options;
@@ -332,15 +439,18 @@ public class TableResolverTests
             Ledger.Database.EnsureCreated();
             var scopeFactory = new SingleScopeFactory(Ledger);
             Settings = new SystemSettingsProvider(options, scopeFactory, new DefaultIdProvider(1), NullLogger<SystemSettingsProvider>.Instance);
-            var objectStore = new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(options, NullLogger<S3ObjectStore>.Instance));
-            var coldCache = new ColdCacheService(Settings, objectStore, NullLogger<ColdCacheService>.Instance);
+            objectStore ??= new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(options, NullLogger<S3ObjectStore>.Instance));
+            ColdCache = new ColdCacheService(Settings, tuning, objectStore, NullLogger<ColdCacheService>.Instance);
             var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
-            Resolver = new TableResolver(Manager, options, Settings, ledgerCache, coldCache, resolverLogger ?? NullLogger<TableResolver>.Instance);
+            Resolver = new TableResolver(Manager, ledgerCache, ColdCache, resolverLogger ?? NullLogger<TableResolver>.Instance);
         }
 
         /// <inheritdoc/>
         public void Dispose()
         {
+            ColdCache.Dispose();
+            Writer.Dispose();
+            Ledger.Dispose();
             Manager.DisposeAsync().AsTask().GetAwaiter().GetResult();
             try
             {

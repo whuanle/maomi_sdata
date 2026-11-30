@@ -9,6 +9,8 @@ namespace SData.Ingest.Consumers;
 /// </summary>
 public static class MqConsumerSupport
 {
+    private const string RecordBudgetFailureCode = "record_over_buffer_budget";
+
     /// <summary>原消息必须完整解析并提交后才返回；失败阻塞并退避，不确认也不跳过.</summary>
     public static async Task ProcessMessageAsync(MqInstanceOptions instance, MqTopicOptions topic, byte[] payload, string source,
         IIngestBuffer buffer, IMqLogDecoder decoder, Microsoft.Extensions.Logging.ILogger logger, CancellationToken cancellationToken)
@@ -65,7 +67,17 @@ public static class MqConsumerSupport
                     MqRuntime.Blocked(instance.Id, rule.Name, rule.MatchMode, token);
                     Microsoft.Extensions.Logging.LoggerExtensions.LogWarning(logger, exception,
                         "MQ 消息持久化失败，保持未确认并退避重试（实例={Instance}，topic={Topic}）", instance.Name, topic.Name);
+                    var requiredBudget = (exception as IngestRecordBudgetException)?.RequiredBudgetBytes ?? 0;
                     await MqRetry.WaitAsync(instance, cancellationToken);
+                    for (var budget = buffer.RecordAdmissionBudgetBytes; budget < requiredBudget; budget = buffer.RecordAdmissionBudgetBytes)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var reason = $"{IngestRecordBudgetException.Describe(requiredBudget, budget)}，消息尚未确认";
+                        ReportPersistenceFailure(instance, topic, rule.Name, rule.MatchMode, RecordBudgetFailureCode, reason);
+                        Microsoft.Extensions.Logging.LoggerExtensions.LogWarning(logger,
+                            "MQ 消息仍超过缓冲预算（实例={Instance}，topic={Topic}）：{Reason}", instance.Name, topic.Name, reason);
+                        await MqRetry.WaitAsync(instance, cancellationToken);
+                    }
                 }
             }
         }
@@ -100,17 +112,30 @@ public static class MqConsumerSupport
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
+<<<<<<< HEAD
             var (code, reason) = exception is IngestRecordTooLargeException
                 ? ("record_too_large", "解码后单条日志超过接入缓冲预算硬上限，消息尚未确认")
                 : ("persistence_failed", "日志持久化失败，消息尚未确认");
             MqRuntime.PersistenceFailed(instance.Id, name, mode, code, reason);
             MqFailureEvents.Publish(new(instance.Id, topic.Name, "persist", code, reason, DateTimeOffset.UtcNow));
+=======
+            var (code, reason) = exception is IngestRecordBudgetException budget
+                ? (RecordBudgetFailureCode, $"{budget.Message}，消息尚未确认")
+                : ("persistence_failed", "日志持久化失败，消息尚未确认");
+            ReportPersistenceFailure(instance, topic, name, mode, code, reason);
+>>>>>>> origin/main
             throw;
         }
         finally
         {
             MqRuntime.EndPersistence(instance.Id, name, mode, persistenceToken);
         }
+    }
+
+    private static void ReportPersistenceFailure(MqInstanceOptions instance, MqTopicOptions topic, string rule, string mode, string code, string reason)
+    {
+        MqRuntime.PersistenceFailed(instance.Id, rule, mode, code, reason);
+        MqFailureEvents.Publish(new(instance.Id, topic.Name, "persist", code, reason, DateTimeOffset.UtcNow));
     }
 
     /// <summary>按配置规则记录接收，不展开实际队列.</summary>

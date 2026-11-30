@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using SData.Infra.Configuration;
 
 namespace SData.Store.Core;
@@ -39,20 +41,33 @@ internal static class S3SecretBuilder
         return trimmed.TrimEnd('/');
     }
 
+    internal static string GetServiceUrl(string endpoint) => (UseSsl(endpoint) ? "https://" : "http://") + NormalizeEndpoint(endpoint);
+
+    internal static string? GetEndpointKey(string? endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint) || NormalizeEndpoint(endpoint).Length == 0)
+        {
+            return null;
+        }
+
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(GetServiceUrl(endpoint))));
+    }
+
     /// <summary>
     /// 组装 CREATE OR REPLACE SECRET SQL（单引号转义在此统一处理；
     /// secretName 为调用方内部常量，禁止传入用户输入）.
     /// </summary>
     /// <param name="secretName">SECRET 名称（内部常量）.</param>
     /// <param name="s3">S3 配置.</param>
+    /// <param name="scope">可选的对象范围；默认使用配置的桶.</param>
     /// <returns>可执行的 CREATE OR REPLACE SECRET 语句.</returns>
-    public static string BuildCreateSql(string secretName, S3Options s3)
+    public static string BuildCreateSql(string secretName, S3Options s3, string? scope = null)
     {
         var endpoint = NormalizeEndpoint(s3.Endpoint).Replace("'", "''");
         var accessKey = s3.AccessKey.Replace("'", "''");
         var secretKey = s3.SecretKey.Replace("'", "''");
-        var bucket = s3.Bucket.Replace("'", "''");
+        var escapedScope = (scope ?? "s3://" + s3.Bucket).Replace("'", "''");
         var useSsl = UseSsl(s3.Endpoint);
-        return $"CREATE OR REPLACE SECRET {secretName} (TYPE S3, KEY_ID '{accessKey}', SECRET '{secretKey}', ENDPOINT '{endpoint}', USE_SSL {useSsl}, URL_STYLE 'path', SCOPE 's3://{bucket}')";
+        return $"CREATE OR REPLACE SECRET {secretName} (TYPE S3, KEY_ID '{accessKey}', SECRET '{secretKey}', ENDPOINT '{endpoint}', USE_SSL {useSsl}, URL_STYLE 'path', SCOPE '{escapedScope}')";
     }
 }

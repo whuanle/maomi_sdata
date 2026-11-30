@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using SData.Metrics;
@@ -13,6 +16,11 @@ namespace SData.Metrics.Api.Controllers;
 [Authorize]
 public class PromController : ControllerBase
 {
+    private static readonly long UnixEpochTicks = DateTimeOffset.UnixEpoch.UtcTicks;
+    private static readonly decimal MinUnixSeconds = -UnixEpochTicks / (decimal)TimeSpan.TicksPerSecond;
+    private static readonly decimal MaxUnixSeconds = (DateTimeOffset.MaxValue.UtcTicks - UnixEpochTicks) / (decimal)TimeSpan.TicksPerSecond;
+    private static readonly TimeSpan InstantLookback = TimeSpan.FromMinutes(5);
+
     private readonly IPromqlExecutor _executor;
 
     /// <summary>
@@ -39,8 +47,13 @@ public class PromController : ControllerBase
             return PromError("bad_data", "query 参数不能为空");
         }
 
-        var to = ParseTime(time) ?? DateTimeOffset.UtcNow;
-        var from = to.AddMinutes(-5);
+        var requestedTo = string.IsNullOrEmpty(time) ? DateTimeOffset.UtcNow : ParseTime(time);
+        if (requestedTo is not { } to || to.UtcTicks < InstantLookback.Ticks)
+        {
+            return PromError("bad_data", "time 参数无效（RFC3339 或 Unix 秒）");
+        }
+
+        var from = to - InstantLookback;
         try
         {
             var result = await _executor.ExecuteAsync(query, from, to, null, cancellationToken);
@@ -106,12 +119,12 @@ public class PromController : ControllerBase
             ? [.. result.Result.Select(x => (object)new
             {
                 metric = x.Metric,
-                values = x.Values.Select(v => new object[] { v.Time.ToUnixTimeSeconds(), v.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) }).ToArray(),
+                values = x.Values.Select(v => new QuerySample(v.Time, v.Value)),
             })]
             : [.. result.Result.Select(x => (object)new
             {
                 metric = x.Metric,
-                value = x.Value == null ? null : new object[] { x.Value.Value.Time.ToUnixTimeSeconds(), x.Value.Value.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) },
+                value = x.Value is { } point ? new QuerySample(point.Time, point.Value) : (QuerySample?)null,
             })];
     }
 
@@ -127,12 +140,20 @@ public class PromController : ControllerBase
             return null;
         }
 
-        if (double.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, out var unixSeconds))
+        if (decimal.TryParse(value, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var unixSeconds))
         {
-            return DateTimeOffset.FromUnixTimeMilliseconds((long)(unixSeconds * 1000));
+            if (unixSeconds < MinUnixSeconds || unixSeconds > MaxUnixSeconds)
+            {
+                return null;
+            }
+
+            var ticksFromEpoch = (long)decimal.Round(unixSeconds * TimeSpan.TicksPerSecond);
+            return new DateTimeOffset(UnixEpochTicks + ticksFromEpoch, TimeSpan.Zero);
         }
 
-        return DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed) ? parsed : null;
+        return DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed)
+            ? parsed.ToUniversalTime()
+            : null;
     }
 
     private static bool TryParseStep(string? step, out TimeSpan span)
@@ -144,30 +165,41 @@ public class PromController : ControllerBase
         }
 
         // 纯数字按秒
-        if (double.TryParse(step, System.Globalization.CultureInfo.InvariantCulture, out var seconds))
+        if (PromqlDuration.TryParse(step, TimeSpan.TicksPerSecond, NumberStyles.Float | NumberStyles.AllowThousands, out span))
         {
-            span = TimeSpan.FromSeconds(seconds);
-            return true;
+            return span > TimeSpan.Zero;
         }
 
         // 数字+单位（ms/s/m/h/d/w）
         var match = System.Text.RegularExpressions.Regex.Match(step, """^(\d+(?:\.\d+)?)(ms|s|m|h|d|w)$""");
-        if (!match.Success)
-        {
-            return false;
-        }
+        return match.Success
+            && PromqlDuration.TryParse(match.Groups[1].ValueSpan, PromqlDuration.GetUnitTicks(match.Groups[2].ValueSpan), NumberStyles.AllowDecimalPoint, out span)
+            && span > TimeSpan.Zero;
+    }
 
-        var value = double.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
-        span = match.Groups[2].Value switch
+    [JsonConverter(typeof(QuerySampleJsonConverter))]
+    private readonly record struct QuerySample(DateTimeOffset Time, double Value);
+
+    private sealed class QuerySampleJsonConverter : JsonConverter<QuerySample>
+    {
+        public override QuerySample Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            => throw new NotSupportedException();
+
+        public override void Write(Utf8JsonWriter writer, QuerySample sample, JsonSerializerOptions options)
         {
-            "ms" => TimeSpan.FromMilliseconds(value),
-            "s" => TimeSpan.FromSeconds(value),
-            "m" => TimeSpan.FromMinutes(value),
-            "h" => TimeSpan.FromHours(value),
-            "d" => TimeSpan.FromDays(value),
-            "w" => TimeSpan.FromDays(value * 7),
-            _ => TimeSpan.Zero,
-        };
-        return span > TimeSpan.Zero;
+            writer.WriteStartArray();
+            writer.WriteNumberValue((sample.Time.UtcTicks - UnixEpochTicks) / (decimal)TimeSpan.TicksPerSecond);
+            Span<byte> formatted = stackalloc byte[32];
+            if (sample.Value.TryFormat(formatted, out var written, provider: CultureInfo.InvariantCulture))
+            {
+                writer.WriteStringValue(formatted[..written]);
+            }
+            else
+            {
+                writer.WriteStringValue(sample.Value.ToString(CultureInfo.InvariantCulture));
+            }
+
+            writer.WriteEndArray();
+        }
     }
 }

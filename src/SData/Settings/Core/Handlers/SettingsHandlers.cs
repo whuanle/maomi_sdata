@@ -85,7 +85,7 @@ public class QuerySettingsCommandHandler : IRequestHandler<QuerySettingsCommand,
 }
 
 /// <summary>
-/// 保存 S3 冷存储设置处理：写覆盖 → 立即重建 DuckDB SECRET（立即生效）.
+/// 保存 S3 冷存储设置，并协调持久化配置与 DuckDB SECRET.
 /// </summary>
 public class SaveS3SettingsCommandHandler : IRequestHandler<SaveS3SettingsCommand, S3SettingsModel>
 {
@@ -106,6 +106,24 @@ public class SaveS3SettingsCommandHandler : IRequestHandler<SaveS3SettingsComman
     /// <inheritdoc/>
     public async ValueTask<S3SettingsModel> Handle(SaveS3SettingsCommand request, CancellationToken cancellationToken)
     {
+        var s3 = await _s3SecretManager.SaveAndApplyS3SecretAsync(
+            () => BuildOptions(request),
+            next => _settingsProvider.SaveAsync(SettingKeys.S3, JsonSerializer.Serialize(next, SystemSettingsProvider.JsonOptions), CancellationToken.None),
+            cancellationToken);
+
+        return new S3SettingsModel
+        {
+            Endpoint = s3.Endpoint,
+            Bucket = s3.Bucket,
+            Prefix = s3.Prefix,
+            AccessKey = s3.AccessKey,
+            SecretKey = string.IsNullOrWhiteSpace(s3.SecretKey) ? string.Empty : S3SettingsModel.SecretMask,
+            HasSecret = !string.IsNullOrWhiteSpace(s3.SecretKey),
+        };
+    }
+
+    private S3Options BuildOptions(SaveS3SettingsCommand request)
+    {
         var stored = _settingsProvider.GetS3();
         var s3 = new S3Options
         {
@@ -123,17 +141,7 @@ public class SaveS3SettingsCommandHandler : IRequestHandler<SaveS3SettingsComman
             throw BusinessException.Throw(400, "启用冷存储时 Bucket、AccessKey、SecretKey 均必填");
         }
 
-        await _settingsProvider.SaveAsync(SettingKeys.S3, JsonSerializer.Serialize(s3, SystemSettingsProvider.JsonOptions), cancellationToken);
-        await _s3SecretManager.ApplyS3SecretAsync(s3, cancellationToken);
-        return new S3SettingsModel
-        {
-            Endpoint = s3.Endpoint,
-            Bucket = s3.Bucket,
-            Prefix = s3.Prefix,
-            AccessKey = s3.AccessKey,
-            SecretKey = string.IsNullOrWhiteSpace(s3.SecretKey) ? string.Empty : S3SettingsModel.SecretMask,
-            HasSecret = !string.IsNullOrWhiteSpace(s3.SecretKey),
-        };
+        return s3;
     }
 }
 

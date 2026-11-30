@@ -62,7 +62,20 @@ public class IngestWriterService : BackgroundService
                 var minimumCount = batchSize / 2;
                 if (!_buffer.HasPersistWaiters && _buffer.Reader.Count < minimumCount)
                 {
+<<<<<<< HEAD
                     await _buffer.WaitForBatchAsync(minimumCount, _tuning.FlushIntervalMs, stoppingToken);
+=======
+                    // 低水位凑批改为有界等待：凑够半批立即出发，等满 FlushIntervalMs 兜底。
+                    // 固定睡满间隔会让高吞吐下批次欠满、循环空转（压测实测损失 ~10% 排水占空比）；
+                    // 每个轮询步都检查是否有新的持久化等待者，避免回执等满整个窗口。
+                    var waitedMs = 0;
+                    while (_buffer.Reader.Count < batchSize / 2 && !_buffer.HasPersistWaiters && waitedMs < _tuning.FlushIntervalMs)
+                    {
+                        var step = Math.Min(5, _tuning.FlushIntervalMs - waitedMs);
+                        await Task.Delay(step, stoppingToken);
+                        waitedMs += step;
+                    }
+>>>>>>> origin/main
                 }
 
                 var counted = 0;
@@ -210,6 +223,8 @@ public class IngestWriterService : BackgroundService
             {
                 _buffer.MarkProcessed(group.Key.Kind, group.Value.Count);
             }
+
+            _buffer.ReleaseBufferedBytes(reservedBytes);
         }
         finally
         {
