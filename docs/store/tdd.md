@@ -58,6 +58,7 @@
 | @STORE-MQ2 | `LogSourceTests.LegacyLogTable_MigratedWithSource`（迁移后 Appender 追加） | 通过，定向回归 7/7（2026-11-18） |
 | MQ 最终回归 | Store 128/128；`Metric_WriteThenAggregate_RoundTrip` 曾在全量中偶发失败，单项及全量复跑通过，原因未定位 | 如实保留偶发记录（2026-11-18） |
 | @STORE-S8 | `AnalyticsSearchSqlTests.SessionsToken_ExecutesReadOnlyBoundQuery` | 通过（2026-11-18，Store 全量 132/132） |
+| @STORE-DSL8 | `HotAggregateTests` | 2026-11-29：定向 3/3。真实 DuckDB 验证冷热混查、历史重复字典编号、缺少资源和半开时间边界，链路分桶用例检查资源字段回退路径 |
 | @STORE-S9 | `dotnet watch --project src/SData/SData.csproj --list` + MSBuild Content/None 元数据核对 | 通过（2026-11-19）：数据目录不在监听列表，12 个数据文件均为 Watch=false，Program.cs 仍被监听，appsettings 默认元数据不变；未启动服务实测 |
 | 回归基线 | `dotnet test tests/SData.Store.Tests` 120/120 + `SData.Database.Tests` 17/17 | 通过（2026-11-17） |
 | 四类归档、迟到补报、失败重试与重启恢复 | `ArchiveLifecycleTests.cs` + Store 全量；设置页/API 测试 | 2026-11-19：Store 153/153、Metrics 46/46，前端相关 7/7，前端构建通过；未重启部署新后端，真实 S3 四类验收待部署 |

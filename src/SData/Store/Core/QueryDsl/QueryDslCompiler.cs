@@ -25,6 +25,9 @@ public static class QueryDslCompiler
     private const int DefaultLimit = 50;
     private const int MaxLimit = 10000;
     private const int SeedParameterCount = 2;
+    private const string LogDataColumns = "id, ts, service, severity, body, trace_id, span_id, attributes";
+    private const string LogColumnsWithoutResource = LogDataColumns + ", source";
+    private const string TraceDataColumns = "trace_id, span_id, parent_span_id, ts, duration_us, service, name, kind, status, attributes, events";
 
     private const string OpEq = "eq";
     private const string OpNeq = "neq";
@@ -104,8 +107,8 @@ public static class QueryDslCompiler
 
     private static readonly Dictionary<DataDomain, string> Projections = new()
     {
-        [DataDomain.Logs] = "id, ts, service, severity, body, trace_id, span_id, attributes, resource, source",
-        [DataDomain.Traces] = "trace_id, span_id, parent_span_id, ts, duration_us, service, name, kind, status, attributes, events, resource",
+        [DataDomain.Logs] = $"{LogDataColumns}, resource, source",
+        [DataDomain.Traces] = $"{TraceDataColumns}, resource",
         [DataDomain.Metrics] = "name, ts, value, labels, kind",
         [DataDomain.Iot] = "device_key, signal, ts, num_value, str_value, quality",
     };
@@ -126,6 +129,9 @@ public static class QueryDslCompiler
     /// <param name="tables">表解析覆盖（契约 C2，由调用方经 ITableResolver 提供；缺省按 range 展开本地天表名）.</param>
     /// <returns>编译产物.</returns>
     public static CompiledQuery Compile(QueryDslModel model, DataDomain domain, ResolvedTables? tables = null)
+        => Compile(model, domain, tables, null);
+
+    internal static CompiledQuery Compile(QueryDslModel model, DataDomain domain, ResolvedTables? tables, Func<string, string, (string Data, string Resource)?>? findHotResourceTables)
     {
         ArgumentNullException.ThrowIfNull(model);
         if (!Schemas.TryGetValue(domain, out var schema))
@@ -145,7 +151,7 @@ public static class QueryDslCompiler
 
         var aggregateMode = model.Bucket != null || model.Aggregations.Count > 0 || model.GroupBy.Count > 0;
         var sql = aggregateMode
-            ? BuildAggregateQuery(model, domain, schema, resolved, where, parameters)
+            ? BuildAggregateQuery(model, domain, schema, resolved, where, parameters, findHotResourceTables)
             : BuildRawQuery(model, domain, resolved, where, parameters);
         return new CompiledQuery(sql, parameters, resolved.LocalTables);
     }
@@ -192,7 +198,7 @@ public static class QueryDslCompiler
         return $"SELECT {Projections[domain]} FROM ({Union(resolved, domain)}){WhereClause(where)}{order} LIMIT $limit";
     }
 
-    private static string BuildAggregateQuery(QueryDslModel model, DataDomain domain, Dictionary<string, FieldSpec> schema, ResolvedTables resolved, List<string> where, List<DuckDBParameter> parameters)
+    private static string BuildAggregateQuery(QueryDslModel model, DataDomain domain, Dictionary<string, FieldSpec> schema, ResolvedTables resolved, List<string> where, List<DuckDBParameter> parameters, Func<string, string, (string Data, string Resource)?>? findHotResourceTables)
     {
         if (model.Bucket == null && model.Aggregations.Count == 0)
         {
@@ -238,10 +244,22 @@ public static class QueryDslCompiler
 
         var order = BuildAggregateOrderBy(model.Sort, aliases, hasBucket: model.Bucket != null);
         ResolveLimit(model.Limit, parameters);
+        var union = findHotResourceTables != null
+            && domain is DataDomain.Logs or DataDomain.Traces
+            && !model.Filters.Any(filter => IsResourceField(filter.Field))
+            && !model.GroupBy.Any(IsResourceField)
+            && !aggregations.Any(aggregation => IsResourceField(aggregation.Field))
+            ? BuildBranchUnion(resolved, domain == DataDomain.Logs ? LogColumnsWithoutResource : TraceDataColumns,
+                table => findHotResourceTables(table, Prefixes[domain]))
+            : Union(resolved, domain);
+
         // 仅聚合无分组（aggregations 非空且无 bucket/groupBy）= 全局聚合，不输出 GROUP BY
         var groupBySql = groupBy.Count > 0 ? $" GROUP BY {string.Join(", ", groupBy)}" : string.Empty;
-        return $"SELECT {string.Join(", ", select)} FROM ({Union(resolved, domain)}){WhereClause(where)}{groupBySql}{order} LIMIT $limit";
+        return $"SELECT {string.Join(", ", select)} FROM ({union}){WhereClause(where)}{groupBySql}{order} LIMIT $limit";
     }
+
+    private static bool IsResourceField(string? field) =>
+        field == "resource" || field?.StartsWith("resource.", StringComparison.Ordinal) == true;
 
     private static string BuildAggregateExpression(QueryAggregation aggregation, DataDomain domain, Dictionary<string, FieldSpec> schema, List<DuckDBParameter> parameters, HashSet<string> aliases)
     {
@@ -468,10 +486,17 @@ public static class QueryDslCompiler
     /// </summary>
     /// <param name="resolved">表解析结果.</param>
     /// <param name="projection">SELECT 投影列清单.</param>
+    /// <param name="findHotResourceTables">无 resource 引用的聚合可按活动天表查找伴生表.</param>
     /// <returns>UNION ALL 分支串（无数据源时为空串）.</returns>
-    internal static string BuildBranchUnion(ResolvedTables resolved, string projection)
+    internal static string BuildBranchUnion(ResolvedTables resolved, string projection, Func<string, (string Data, string Resource)?>? findHotResourceTables = null)
     {
-        var branches = resolved.LocalTables.Select(table => $"SELECT {projection} FROM {table} WHERE ts >= $start AND ts < $end").ToList();
+        var branches = new List<string>();
+        foreach (var table in resolved.LocalTables)
+        {
+            branches.Add(findHotResourceTables?.Invoke(table) is { } hot
+                ? HotAggregateBranch(hot, projection)
+                : $"SELECT {projection} FROM {table} WHERE ts >= $start AND ts < $end");
+        }
         foreach (var glob in resolved.ColdParquetGlobs)
         {
             var escaped = glob.Replace("'", "''");
@@ -486,6 +511,23 @@ public static class QueryDslCompiler
         }
 
         return string.Join(" UNION ALL ", branches);
+    }
+
+    private static string HotAggregateBranch((string Data, string Resource) hot, string projection)
+    {
+        // LEFT JOIN 至少返回一行。只补出历史字典中重复 ID 多出来的行，保留原来的行数和权重。
+        return $"""
+            (
+                SELECT {projection} FROM {hot.Data} WHERE ts >= $start AND ts < $end
+                UNION ALL
+                SELECT {projection} FROM {hot.Data}
+                JOIN (
+                    SELECT id AS duplicate_resource_id, unnest(range(count(*) - 1))
+                    FROM {hot.Resource} GROUP BY id HAVING count(*) > 1
+                ) AS duplicates ON resource_id = duplicate_resource_id
+                WHERE ts >= $start AND ts < $end
+            )
+            """;
     }
 
     private static FieldSpec ResolveField(string field, DataDomain domain, Dictionary<string, FieldSpec> schema)

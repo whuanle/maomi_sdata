@@ -520,6 +520,19 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     /// <summary>获取视图门面的分区世代；冻结后重建同名视图时使用新世代，旧版物理宽表没有世代.</summary>
     internal bool TryGetViewGeneration(string table, out long generation) => _views.TryGetValue(table, out generation);
 
+    /// <summary>在查询源读锁内解析活动天视图的伴生表。旧宽表和冻结快照继续使用各自的表名.</summary>
+    internal (string Data, string Resource)? FindHotResourceTables(string table, string prefix)
+    {
+        if (!_views.ContainsKey(table) || TimeTables.ParseDay(table) is not { } day || TimeTables.Name(prefix, day) != table)
+        {
+            return null;
+        }
+
+        var data = TimeTables.DataTableName(prefix, day);
+        var resource = TimeTables.ResTableName(prefix, day);
+        return _tables.ContainsKey(data) && _tables.ContainsKey(resource) ? (data, resource) : null;
+    }
+
     /// <summary>
     /// 获取时间范围内已存在的按天表名.
     /// </summary>
