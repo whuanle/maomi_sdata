@@ -1104,7 +1104,7 @@ public class MqRetryNotificationTests
         var restarted = Signals();
         var cancelled = Signals();
         var launches = new int[4];
-        var releaseConsumers = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseConsumers = Signals();
         using var releaseCallback = new ManualResetEventSlim();
         entries["kafka"] = async (instance, token) =>
         {
@@ -1118,7 +1118,7 @@ public class MqRetryNotificationTests
                     if (index == 0) releaseCallback.Wait();
                 });
                 started[index].TrySetResult();
-                await releaseConsumers.Task;
+                await releaseConsumers[index].Task;
                 return;
             }
 
@@ -1141,12 +1141,16 @@ public class MqRetryNotificationTests
                 .WaitAsync(TimeSpan.FromSeconds(3));
             Assert.False(restarted[0].Task.IsCompleted);
             Assert.False(restarted[1].Task.IsCompleted);
+            releaseConsumers[1].SetResult();
+            await restarted[1].Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(restarted[0].Task.IsCompleted);
+
             await reconcile.WaitAsync(TimeSpan.FromSeconds(7));
             Assert.False(restarted[0].Task.IsCompleted);
-            Assert.False(restarted[1].Task.IsCompleted);
+            Assert.Equal(2, launches[1]);
 
             releaseCallback.Set();
-            releaseConsumers.TrySetResult();
+            releaseConsumers[0].TrySetResult();
             await manager.ReconcileAsync();
             await Task.WhenAll(restarted[0].Task, restarted[1].Task).WaitAsync(TimeSpan.FromSeconds(3));
             Assert.Equal(new[] { 2, 2, 2, 1 }, launches);
@@ -1154,7 +1158,8 @@ public class MqRetryNotificationTests
         finally
         {
             releaseCallback.Set();
-            releaseConsumers.TrySetResult();
+            releaseConsumers[0].TrySetResult();
+            releaseConsumers[1].TrySetResult();
             if (reconcile != null) await reconcile;
             options.Mq.Clear();
             await manager.ReconcileAsync();
