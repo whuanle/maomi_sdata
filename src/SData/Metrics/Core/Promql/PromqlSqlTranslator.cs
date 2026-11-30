@@ -211,8 +211,16 @@ public static class PromqlSqlTranslator
     private static string BuildDirectLabelCondition(PromqlLabelMatcher matcher, int index, List<DuckDBParameter> parameters)
     {
         var path = $"label_path{index}";
+        var key = $"label_key{index}";
         parameters.Add(new DuckDBParameter(path, $"$.{matcher.Label}"));
-        var tag = $"json_extract(try_cast(labels AS JSON), ${path})";
+        parameters.Add(new DuckDBParameter(key, matcher.Label));
+        const string document = "try_cast(labels AS JSON)";
+        var tag = $"""
+            (CASE WHEN coalesce(len(list_filter(json_keys({document}), lambda key: key = ${key})), 0) <= 1
+                  THEN json_extract({document}, ${path})
+                  ELSE {LastStringLabel(LabelEntriesReversed(document), $"${key}")}
+             END)
+            """;
         if (matcher.Operator is "=~" or "!~")
         {
             var decoded = $"CASE WHEN starts_with({tag}::VARCHAR, '\"') THEN json_extract_string({tag}, '$') END";
@@ -221,9 +229,15 @@ public static class PromqlSqlTranslator
 
         var value = $"label_value{index}";
         parameters.Add(new DuckDBParameter(value, matcher.Value));
-        // 字面量编码为 JSON 字符串，以保留类型并让 DuckDB 下推筛选。
         var comparison = matcher.Operator == "=" ? "=" : "IS DISTINCT FROM";
-        return $"{tag}::VARCHAR {comparison} to_json(${value}::VARCHAR)::VARCHAR";
+        var unmatched = matcher.Operator == "=" ? "false" : "true";
+        // 无转义的对象必须含有完整字面量才可能相等。命中原文时仍按 JSON 类型和重复键规则比较。
+        return $"""
+            CASE WHEN contains(labels, '"' || ${value}::VARCHAR || '"') OR contains(labels, chr(92))
+                 THEN {tag}::VARCHAR {comparison} to_json(${value}::VARCHAR)::VARCHAR
+                 ELSE {unmatched}
+            END
+            """;
     }
 
     private static string BuildLabelCondition(PromqlLabelMatcher matcher, int index, List<DuckDBParameter> parameters, string extracted)
@@ -338,26 +352,43 @@ public static class PromqlSqlTranslator
     {
         var prefix = sourceAlias == null ? string.Empty : $"{sourceAlias}.";
         var paths = $"label_paths{parameters.Count}";
+        var keys = $"label_keys{parameters.Count}";
         parameters.Add(new DuckDBParameter(paths, labels.Select(key => $"$.{key}").ToArray()));
+        parameters.Add(new DuckDBParameter(keys, labels.ToArray()));
         var metricNameFallback = string.Empty;
         if (hasMetricName && labels.Contains("__name__", StringComparer.Ordinal))
         {
             var metricName = keepJson ? $"to_json({prefix}name)" : $"{prefix}name";
-            metricNameFallback = $"WHEN list_extract(${paths}::VARCHAR[], position) = '$.__name__' THEN {metricName}";
+            metricNameFallback = $"WHEN list_extract(${keys}::VARCHAR[], position) = '__name__' THEN {metricName}";
         }
 
+        var document = $"try_cast({prefix}labels AS JSON)";
+        var tags = $"""
+            CASE WHEN coalesce(len(json_keys({document})) = list_unique(json_keys({document})), true)
+                 THEN json_extract({document}, ${paths}::VARCHAR[])
+                 ELSE list_transform([{LabelEntriesReversed(document)}],
+                          lambda entries: list_transform(${keys}::VARCHAR[], lambda wanted: {LastStringLabel("entries", "wanted")}))[1]
+            END
+            """;
         var value = keepJson ? "tag" : "json_extract_string(tag, '$')";
         // json_extract 重新序列化的有效 JSON 中，只有字符串以引号开头。
         // 普通聚合可以在分组后再解码，排名则保留字符串排序。
         return $"""
             list_transform(
-                coalesce(json_extract(try_cast({prefix}labels AS JSON), ${paths}::VARCHAR[]),
+                coalesce({tags},
                          list_resize([]::JSON[], len(${paths}::VARCHAR[]))),
                 lambda tag, position: CASE WHEN starts_with(tag::VARCHAR, '"') THEN {value}
                                            {metricNameFallback} END
             )
             """;
     }
+
+    private static string LabelEntriesReversed(string document)
+        => $"list_reverse(list_zip(json_keys({document}), json_extract({document}, '$.*')))";
+
+    private static string LastStringLabel(string entries, string key)
+        // 忽略非字符串，并从末尾取值，与响应层及 without 的重复键规则一致。
+        => $"list_extract(list_filter({entries}, lambda member: member[1] = {key} AND starts_with(member[2]::VARCHAR, '\"')), 1)[2]";
 
     private static PromqlSqlPlan BuildRanking(PromqlAggregate aggregate, PromqlSqlPlan inner, List<DuckDBParameter> parameters, string input, string? groupKey, bool byBucket, bool sortBuckets)
     {

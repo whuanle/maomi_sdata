@@ -1333,6 +1333,92 @@ public class PromqlExecutorTests : IDisposable
     }
 
     [Theory]
+    [InlineData("""host="a" """, 8, 10, 12)]
+    [InlineData("""host!="old" """, 8, 10, 12)]
+    [InlineData("""host=~"^a$",region="east" """, 8, 10, 12)]
+    [InlineData("""host!~"(old|other)",region!="west" """, 8, 10, 12)]
+    public async Task DuplicateLabels_MatchTheLastStringReturnedInTheResponse(string matchers, params int[] expected)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("duplicate_match", from, 10,
+            """{"Host":"upper","host":"old","host":false,"ho\u0073t":"a","host":null,"region":"east"}""");
+        Insert("duplicate_match", from, 12, """{"host":"old","host":"a","host":17,"region":"east"}""");
+        Insert("duplicate_match", from, 8, """{"host":"a","region":"east"}""");
+        Insert("duplicate_match", from, 5, """{"host":"old","region":"east"}""");
+        Insert("duplicate_match", from, 6, """{"host":"old","role":"a","region":"east"}""");
+
+        var result = await _executor.ExecuteAsync($"duplicate_match{{{matchers}}}", from, from.AddSeconds(1), null);
+
+        Assert.Equal(expected.Select(value => (double)value), result.Result.Select(series => series.Value!.Value.Value).Order());
+        Assert.All(result.Result, series => Assert.Equal("a", series.Metric["host"]));
+    }
+
+    [Theory]
+    [InlineData("sum by (host)(duplicate_group)", 18d)]
+    [InlineData("topk by (host)(1, duplicate_group)", 10d)]
+    [InlineData("sum without (region)(duplicate_group)", 18d)]
+    public async Task DuplicateLabels_UseTheSameGroupingKeyForByRankingAndWithout(string expression, double expected)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(2);
+        const string duplicated = """{"host":"old","host":"a","host":null,"region":"east"}""";
+        foreach (var time in new[] { from, from.AddSeconds(1) })
+        {
+            Insert("duplicate_group", time, 10, duplicated);
+            Insert("duplicate_group", time, 8, """{"host":"a","region":"east"}""");
+            Insert("duplicate_group", time, 5, """{"host":"old","region":"east"}""");
+        }
+
+        var result = await _executor.ExecuteAsync(expression, from, to, TimeSpan.FromSeconds(1));
+
+        Assert.Equal(2, result.Result.Count);
+        var actual = Assert.Single(result.Result, series => series.Metric.GetValueOrDefault("host") == "a");
+        var old = Assert.Single(result.Result, series => series.Metric.GetValueOrDefault("host") == "old");
+        Assert.Equal([(from.AddMilliseconds(999), expected), (to.AddMilliseconds(-1), expected)], actual.Values);
+        Assert.Equal([5d, 5d], old.Values.Select(point => point.Value));
+    }
+
+    [Fact]
+    public async Task DuplicateLabels_MatchMetricNameUsingTheLastString()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(1);
+        Insert("duplicate_name", from, 2d, """{"__name__":7,"__name__":"alias","__name__":false}""");
+        Insert("duplicate_name", from, 3d, """{"__name__":7,"__name__":false}""");
+
+        var alias = await _executor.ExecuteAsync("""duplicate_name{__name__="alias"}""", from, to, null);
+        var source = await _executor.ExecuteAsync("""duplicate_name{__name__="duplicate_name"}""", from, to, null);
+
+        Assert.Equal(2d, Assert.Single(alias.Result).Value!.Value.Value);
+        Assert.Equal(3d, Assert.Single(source.Result).Value!.Value.Value);
+    }
+
+    [Fact]
+    public async Task DuplicateLabels_SelectColdAndHotRateSamplesUsingTheLastString()
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var from = midnight.AddSeconds(-1);
+        var to = midnight.AddMilliseconds(400);
+        const string labels = """{"host":"old","host":"a","host":null,"role":"core"}""";
+        Insert("duplicate_rate", midnight.AddMilliseconds(100), 7d, labels);
+        var parquet = Path.Combine(_tempDirectory, "duplicate-rate.parquet");
+        var escapedPath = parquet.Replace("'", "''", StringComparison.Ordinal);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            COPY (SELECT 'duplicate_rate' AS name, CAST($ts AS TIMESTAMP) AS ts, 1::DOUBLE AS value, $labels AS labels)
+            TO '{{escapedPath}}' (FORMAT PARQUET)
+            """, [new DuckDBParameter("ts", from.AddMilliseconds(500).UtcDateTime), new DuckDBParameter("labels", labels)]);
+        var executor = new PromqlExecutor(_connectionManager, new LocalOnlyResolver(_connectionManager, parquet),
+            SystemSettingsProvider.FileOnly(new SystemOptions()));
+
+        var result = await executor.ExecuteAsync(
+            """rate(duplicate_rate{host=~"a|b",role="core"}[3s])""", from, to, TimeSpan.FromSeconds(1));
+
+        var series = Assert.Single(result.Result);
+        Assert.Equal("a", series.Metric["host"]);
+        Assert.Equal([(midnight.AddMilliseconds(-1), 0d), (to.AddMilliseconds(-1), 2d)], series.Values);
+    }
+
+    [Theory]
     [InlineData("cache_fixture")]
     [InlineData("topk(3, cache_fixture)")]
     public async Task RangeSeries_ReusesIdentityAcrossRawAliasesAndBatches(string expression)
