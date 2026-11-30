@@ -1017,6 +1017,10 @@ public class MqRetryNotificationTests
             consumerExit.SetResult();
             await manager.ReconcileAsync();
             Assert.DoesNotContain(MqRuntime.Snapshot(), item => item.InstanceId == activeId);
+
+            options.Mq.Clear();
+            await manager.ReconcileAsync();
+            Assert.DoesNotContain(MqRuntime.Snapshot(), item => item.InstanceId is activeId or disabledId);
         }
         finally
         {

@@ -27,6 +27,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     private readonly IMqLogDecoder _decoder;
     private readonly ILogger<MqConsumerManagerService> _logger;
     private readonly Dictionary<long, ConsumerHandle> _running = new();
+    private readonly HashSet<long> _retainedRuntimeIds = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, byte> _retryRequests = new();
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
@@ -168,12 +169,27 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             await CompleteConsumerStopsAsync(stopping, desired);
         }
 
-        var retainedIds = configured.Select(instance => instance.Id).ToHashSet();
-        retainedIds.UnionWith(_running.Keys);
-        MqRuntime.RemoveExcept(retainedIds);
+        // The reconcile gate protects this set, including handles that have not stopped yet.
+        _retainedRuntimeIds.Clear();
+        foreach (var instance in configured)
+        {
+            _retainedRuntimeIds.Add(instance.Id);
+        }
 
-        foreach (var instance in configured.Where(x => !desired.ContainsKey(x.Id) && !_running.ContainsKey(x.Id)))
-            MqRuntime.SetState(instance.Id, instance.Enabled ? "error" : "disabled", instance.Enabled ? "消费配置不完整或解析规则无效" : null);
+        foreach (var id in _running.Keys)
+        {
+            _retainedRuntimeIds.Add(id);
+        }
+
+        MqRuntime.RemoveExcept(_retainedRuntimeIds);
+
+        foreach (var instance in configured)
+        {
+            if (!desired.ContainsKey(instance.Id) && !_running.ContainsKey(instance.Id))
+            {
+                MqRuntime.SetState(instance.Id, instance.Enabled ? "error" : "disabled", instance.Enabled ? "消费配置不完整或解析规则无效" : null);
+            }
+        }
     }
 
     /// <summary>

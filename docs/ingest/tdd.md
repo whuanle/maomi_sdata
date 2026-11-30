@@ -50,7 +50,7 @@
 | @INGEST-MQ-RETRY-WAKE | `MqRetryNotificationTests.ConcurrentRetrySignalsCarryPendingWorkIntoEachNextRound` | 2026-11-30 真实后台循环覆盖协调轮次内的并发重试，以及处理完成后下一条请求再次唤醒 |
 | @INGEST-MQ-SAVED-CONFIG | `MqRetryNotificationTests.ReconcileReusesSavedConfigurationAndRestartsOnlyTheChangedInstance` | 2026-11-30 真实 SQLite 验证版本复用、原样保存、单实例规则变更与立即重试、读取副本隔离、文件回退和恢复 |
 | @INGEST-MQ-FILE-FINGERPRINT | `MqRetryNotificationTests.ReconcileDetectsInPlaceFileRuleChangesWithReusableFingerprints` | 2026-11-30 核对生成与原序列化的指纹一致，覆盖重复协调、转义字符、等长 Unicode 规则变化和相邻实例分别重建 |
-| @INGEST-MQ-RUNTIME-PRUNE | `MqRetryNotificationTests.ReconcilePrunesStaleRuntimeWhileAnActiveTopicIsLocked` | 2026-11-30 基线等待运行态主题锁，候选在锁释放前完成清理。核对孤立实例移除，以及会话、主题更新、禁用状态和未退出消费者的保留 |
+| @INGEST-MQ-RUNTIME-PRUNE | `MqRetryNotificationTests.ReconcilePrunesStaleRuntimeWhileAnActiveTopicIsLocked` | 2026-11-30 协调可在主题锁释放前清理孤立实例。核对活跃会话和主题更新、退出前后运行态，以及删除禁用实例后的清理 |
 | @INGEST-MQ-RUNTIME-UPDATES | `MqRuntimeTests.UpdatesKeepRuleKeysAndConcurrentPersistenceWaitsIndependent` | 2026-11-30 基线及候选通过；覆盖同名不同匹配方式、区分大小写、并发累计、逆序结束和重复释放。154 真实写入器核对接收、提交回执和确认计数 |
 | @INGEST-MQ-SAMPLER-SESSION | `MqConsumptionSamplerTests` | 2026-11-30 基线复现重启后继承 2 个缺口。候选覆盖同会话累计、重启清零、重试和移除规则；154 真实缓冲及 DuckDB 回读核对两个会话 |
 | @INGEST-MQ-SAMPLER-DIAGNOSTICS | `MqConsumptionSamplerTests.PreservesDiagnosticAndCounterSnapshotWhenRuntimeChangesBeforeEnqueue` | 2026-11-30 基线及候选均通过。核对同名不同匹配模式、故障恢复时的快照隔离和实例通知去重；154 真实 DuckDB 回读核对故障以及重启后样本的历史 JSON |
