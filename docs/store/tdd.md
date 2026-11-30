@@ -28,6 +28,7 @@
 | @STORE-S4 | `StoreIntegrationTests.Telemetry_WriteThenQuery_RoundTrip` | 通过（2026-11-15） |
 | @STORE-S5 | `StoreIntegrationTests.Analytics_RejectsWrite_AllowsSelect` | 通过（2026-11-15） |
 | @STORE-S6 | 手工验证（可写 e2e 脚本补充） | 未自动化 |
+| @STORE-DSL6 | `QueryDslLiteralMatchTests` | 2026-11-29：真实 DuckDB 3/3，通过百分号、下划线、反斜杠和中文匹配验证 |
 | @STORE-DSL1–4 | `QueryDslTests`（26 例）+ `QueryDslExecutorTests`（4 例） | 通过（2026-11-15，T310/T311） |
 | @STORE-DSL5 | `QueryDslTests` 比较操作符 4 例（数值 gt/lte 绑定、JSON TRY_CAST、字符串拒绝、时间 lt）+ `Execute_MetricsValueGt` | 通过（2026-11-16，统一搜索页） |
 | Store 回归工程 | `dotnet test tests/SData.Store.Tests/SData.Store.Tests.csproj -c Release` | 2026-11-29：312/312，通过真实 DuckDB、SQLite 与本地 HTTP 夹具；测试沿用自动调参接口和视图门面，包含链路冻结修复 |

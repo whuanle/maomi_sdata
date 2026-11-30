@@ -354,16 +354,25 @@ public static class QueryDslCompiler
             return $"{expr} {sqlOp} ${paramName}";
         }
 
-        var boundValue = op == OpMatch
-            ? $"%{EscapeLike(values[0])}%"
-            : BindValue(values[0], spec.Kind, filter.Field);
-        parameters.Add(new DuckDBParameter(paramName, boundValue));
+        if (op == OpMatch)
+        {
+            var needle = values[0];
+            if (needle.AsSpan().IndexOfAny('%', '_', '\\') >= 0)
+            {
+                parameters.Add(new DuckDBParameter(paramName, needle));
+                return $"contains({spec.Expression}, ${paramName})";
+            }
+
+            parameters.Add(new DuckDBParameter(paramName, $"%{needle}%"));
+            return $"{spec.Expression} LIKE ${paramName}";
+        }
+
+        parameters.Add(new DuckDBParameter(paramName, BindValue(values[0], spec.Kind, filter.Field)));
         return op switch
         {
             OpEq => $"{spec.Expression} = ${paramName}",
             OpNeq => $"{spec.Expression} != ${paramName}",
             OpPrefix => $"starts_with({spec.Expression}, ${paramName})",
-            OpMatch => $"{spec.Expression} LIKE ${paramName}",
             _ => throw BusinessException.Throw(400, $"不支持的过滤操作符：{filter.Op}"),
         };
     }
@@ -619,11 +628,6 @@ public static class QueryDslCompiler
             _ => "day",
         };
         return $"INTERVAL '{value} {name}{(value > 1 ? "s" : string.Empty)}'";
-    }
-
-    private static string EscapeLike(string value)
-    {
-        return value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
     }
 
     private static string QuoteAlias(string alias, bool allowDot)
