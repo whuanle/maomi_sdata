@@ -20,6 +20,14 @@ Feature: 指标查询
     When 查询远早于建库的区间
     Then 返回空行、列名为 metrics 物理列、TablesScanned=0
 
+  @METRICS-SERIES1 @auto:xunit
+  Scenario: 同一无标签序列在每个桶只返回一个点
+    Given 热数据和冷归档中都存在同一指标的无标签样本
+    When 查询指标序列并指定聚合方式
+    Then 历史空标签和空对象标签合并成同一序列
+    And 时间桶使用所有样本聚合，取最后值时比较原始时间戳
+    And 按标签查询时只返回命中标签的序列
+
   @METRICS-PROM1 @auto:xunit
   Scenario: PromQL rate 端到端（Prometheus 兼容）
     Given counter 三样本 (100,200,400) 跨 300 秒写入 metrics 天表
