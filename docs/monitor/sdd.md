@@ -24,6 +24,7 @@
 
 - 通道健康按数据类型维度而非接入协议维度：缓冲统计仅有 kind 粒度（http-json/otlp/esbulk 共享 log/trace/metric kind），协议级区分需按端点埋点，留待需要时演进。
 - 今日行数批量统计：`QueryStatusCommandHandler` 与 `QueryOverviewCommandHandler` 经 `IStoreInfo.CountTablesAsync` 把各域当日表合并为一条 `UNION ALL` 查询，单次查询门获取 + 单次连接克隆取代逐域 count；未知/不存在表按 0 计，输出与逐表统计一致。
+- `/metrics` 复用状态查询的进程、缓冲与四域今日行数，并省去仅详情页使用的历史表清单、配置和 MQ 摘要。指标以一个字符串缓冲区组装，使用固定 LF 换行与不随系统文化变化的数字格式。[Prometheus 文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/#prometheus-text-format)
 - 总览的七域今日行数由进程单例 `OverviewTodayRowsCache` 一次批量统计，共用基于 UTC 日期和单调时钟的 5 秒快照。并发未命中只执行一次统计，取消或失败释放等待并允许后续请求重试。缓冲、存储、MQ 摘要随每个请求读取。
 - 存储探测直接读数据库文件大小（Monitor.Core 经传递引用 AppConst），不给 IStoreInfo 增加契约面。
 - 前端 api client 统一 `/api` 前缀，与全局 ApiRouteConvention("api") 对齐；overview 端点用 action 级绝对路由 `/api/overview/status`。

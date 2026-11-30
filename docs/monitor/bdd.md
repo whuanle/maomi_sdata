@@ -28,6 +28,12 @@ Feature: 服务状态与总览聚合
     When 监控系统采集服务性能指标
     Then 返回带有限定边界的累积直方图、计数器及 GC 指标，仅在存储采样可用时返回对应 DuckDB 内存与 WAL 大小
 
+  @MON-PF15 @auto:xunit
+  Scenario: 指标抓取只读取输出所需的监控数据
+    Given 四个数据域有当日数据和历史天对象
+    When 分别抓取 Prometheus 指标与查看服务状态
+    Then 指标包含四域当前日行数，服务状态同时提供历史天对象数量
+
   @MON-S8 @auto:e2e
   Scenario: 共享持久化故障恢复后不再显示提示
     Given 共享写入器曾发生失败且后续批次已提交
