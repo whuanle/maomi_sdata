@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using SData.Metrics;
@@ -106,12 +109,12 @@ public class PromController : ControllerBase
             ? [.. result.Result.Select(x => (object)new
             {
                 metric = x.Metric,
-                values = x.Values.Select(v => new object[] { v.Time.ToUnixTimeSeconds(), v.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) }).ToArray(),
+                values = x.Values.Select(v => new QuerySample(v.Time, v.Value)),
             })]
             : [.. result.Result.Select(x => (object)new
             {
                 metric = x.Metric,
-                value = x.Value == null ? null : new object[] { x.Value.Value.Time.ToUnixTimeSeconds(), x.Value.Value.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) },
+                value = x.Value is { } point ? new QuerySample(point.Time, point.Value) : (QuerySample?)null,
             })];
     }
 
@@ -144,30 +147,41 @@ public class PromController : ControllerBase
         }
 
         // 纯数字按秒
-        if (double.TryParse(step, System.Globalization.CultureInfo.InvariantCulture, out var seconds))
+        if (PromqlDuration.TryParse(step, TimeSpan.TicksPerSecond, NumberStyles.Float | NumberStyles.AllowThousands, out span))
         {
-            span = TimeSpan.FromSeconds(seconds);
-            return true;
+            return span > TimeSpan.Zero;
         }
 
         // 数字+单位（ms/s/m/h/d/w）
         var match = System.Text.RegularExpressions.Regex.Match(step, """^(\d+(?:\.\d+)?)(ms|s|m|h|d|w)$""");
-        if (!match.Success)
-        {
-            return false;
-        }
+        return match.Success
+            && PromqlDuration.TryParse(match.Groups[1].ValueSpan, PromqlDuration.GetUnitTicks(match.Groups[2].ValueSpan), NumberStyles.AllowDecimalPoint, out span)
+            && span > TimeSpan.Zero;
+    }
 
-        var value = double.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
-        span = match.Groups[2].Value switch
+    [JsonConverter(typeof(QuerySampleJsonConverter))]
+    private readonly record struct QuerySample(DateTimeOffset Time, double Value);
+
+    private sealed class QuerySampleJsonConverter : JsonConverter<QuerySample>
+    {
+        public override QuerySample Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            => throw new NotSupportedException();
+
+        public override void Write(Utf8JsonWriter writer, QuerySample sample, JsonSerializerOptions options)
         {
-            "ms" => TimeSpan.FromMilliseconds(value),
-            "s" => TimeSpan.FromSeconds(value),
-            "m" => TimeSpan.FromMinutes(value),
-            "h" => TimeSpan.FromHours(value),
-            "d" => TimeSpan.FromDays(value),
-            "w" => TimeSpan.FromDays(value * 7),
-            _ => TimeSpan.Zero,
-        };
-        return span > TimeSpan.Zero;
+            writer.WriteStartArray();
+            writer.WriteNumberValue((sample.Time.UtcTicks - DateTimeOffset.UnixEpoch.Ticks) / (decimal)TimeSpan.TicksPerSecond);
+            Span<byte> formatted = stackalloc byte[32];
+            if (sample.Value.TryFormat(formatted, out var written, provider: CultureInfo.InvariantCulture))
+            {
+                writer.WriteStringValue(formatted[..written]);
+            }
+            else
+            {
+                writer.WriteStringValue(sample.Value.ToString(CultureInfo.InvariantCulture));
+            }
+
+            writer.WriteEndArray();
+        }
     }
 }

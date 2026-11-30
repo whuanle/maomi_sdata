@@ -3,6 +3,7 @@ using System.Net;
 using Mediator;
 using System.Net.Http.Json;
 using System.Security.Claims;
+using System.Text.Json;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -30,7 +31,7 @@ namespace SData.Ingest.Tests;
 public class DuckDbSettingsIntegrationTests
 {
     [Fact]
-    public async Task MemorySettings_AdminOnly_ApplyAndSurviveRestart()
+    public async Task RuntimeSettings_AdminOnly_AndLegacyMemoryOverrideDoesNotChangeStartup()
     {
         var directory = Path.Combine(Path.GetTempPath(), "sdata-memory-api-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -43,35 +44,34 @@ public class DuckDbSettingsIntegrationTests
             await using (var app = Build(options, key))
             {
                 await PrepareDatabaseAsync(app);
+                var settings = app.Services.GetRequiredService<ISystemSettingsProvider>();
+                await settings.SaveAsync("duckdb", """{"memoryLimit":"3GB"}""", default);
+                await settings.SaveAsync(SettingKeys.Runtime, """{"duckDb":{"maxQueryDays":17}}""", default);
                 await app.StartAsync();
                 var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
                 using var client = new HttpClient { BaseAddress = new Uri(address) };
-                var payload = new { memoryLimit = "3GB" };
-                Assert.Equal(HttpStatusCode.Unauthorized, (await client.PutAsJsonAsync("/api/settings/duckdb", payload)).StatusCode);
+                Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/settings")).StatusCode);
                 foreach (var role in new[] { "readonly", "write" })
                 {
                     client.DefaultRequestHeaders.Authorization = new("Bearer", Token(role, key));
-                    Assert.Equal(HttpStatusCode.Forbidden, (await client.PutAsJsonAsync("/api/settings/duckdb", payload)).StatusCode);
+                    Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/settings")).StatusCode);
                 }
 
                 client.DefaultRequestHeaders.Authorization = new("Bearer", Token("admin", key));
-                Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync("/api/settings/duckdb", new { memoryLimit = "unlimited" })).StatusCode);
-                var saved = await client.PutAsJsonAsync("/api/settings/duckdb", payload);
-                Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
-                var result = (await saved.Content.ReadFromJsonAsync<DuckDbSettingsResponse>())!;
-                Assert.Equal("3GB", result.MemoryLimit);
-                Assert.Equal(app.Services.GetRequiredService<IDuckDbRuntimeSettings>().EffectiveMemoryLimit, result.EffectiveMemoryLimit);
-                var queried = (await client.GetFromJsonAsync<SettingsResponse>("/api/settings"))!;
-                Assert.Equal(result.EffectiveMemoryLimit, queried.DuckDb.EffectiveMemoryLimit);
-                Assert.Equal("3GB", queried.DuckDb.MemoryLimit);
+                Assert.Equal(HttpStatusCode.NotFound, (await client.PutAsJsonAsync("/api/settings/duckdb", new { memoryLimit = "3GB" })).StatusCode);
+                var queried = await client.GetFromJsonAsync<JsonElement>("/api/settings");
+                var duckDb = queried.GetProperty("runtime").GetProperty("duckDb");
+                Assert.Equal(17, duckDb.GetProperty("maxQueryDays").GetInt32());
+                Assert.False(duckDb.TryGetProperty("memoryLimit", out _));
+                AssertUsesAutoTuning(app);
                 await app.StopAsync();
             }
 
             await using (var restarted = Build(options, key))
             {
                 await restarted.StartAsync();
-                Assert.Equal("3GB", restarted.Services.GetRequiredService<IDuckDbRuntimeSettings>().MemoryLimit);
-                Assert.Equal("2GB", options.DuckDb.MemoryLimit);
+                AssertUsesAutoTuning(restarted);
+                Assert.Equal(17, restarted.Services.GetRequiredService<ISystemSettingsProvider>().GetRuntime().DuckDb.MaxQueryDays);
                 await restarted.StopAsync();
             }
         }
@@ -94,9 +94,8 @@ public class DuckDbSettingsIntegrationTests
         builder.Services.AddScoped<IUserContextProvider, DefaultUserContextProvider>();
         builder.Services.AddSingleton<IIdProvider>(new DefaultIdProvider(1));
         builder.Services.AddSingleton<ISystemSettingsProvider, SystemSettingsProvider>();
-        builder.Services.AddSingleton<DuckDbSettingsService>();
+        builder.Services.AddSingleton<ITuningState, TuningState>();
         builder.Services.AddSingleton<DuckDbConnectionManager>();
-        builder.Services.AddSingleton<IDuckDbRuntimeSettings>(sp => sp.GetRequiredService<DuckDbConnectionManager>());
         builder.Services.AddSingleton<DuckDbSchemaBootstrapper>();
         builder.Services.AddSingleton<IS3SecretManager, S3SecretManager>();
         builder.Services.AddHostedService<StoreInitializer>();
@@ -124,6 +123,14 @@ public class DuckDbSettingsIntegrationTests
     {
         using var scope = app.Services.CreateScope();
         await scope.ServiceProvider.GetRequiredService<DatabaseContext>().Database.EnsureCreatedAsync();
+    }
+
+    private static void AssertUsesAutoTuning(WebApplication app)
+    {
+        var tuning = app.Services.GetRequiredService<ITuningState>();
+        var manager = app.Services.GetRequiredService<DuckDbConnectionManager>();
+        Assert.Equal(tuning.DuckDbMemoryLimit, manager.MemoryLimit);
+        Assert.NotEmpty(manager.EffectiveMemoryLimit);
     }
 
     private static string Token(string role, SecurityKey key)

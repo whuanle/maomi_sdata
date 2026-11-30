@@ -15,7 +15,7 @@ public class DuckDbResourceTests
     [Fact]
     public async Task QueryAdmission_CoversReaderLifetime_AndCancellationDoesNotLeakPermit()
     {
-        await using var harness = await Harness.CreateAsync(options => options.DuckDb.MaxConcurrentQueries = 1);
+        await using var harness = await Harness.CreateAsync(maxConcurrentQueries: 1);
         using var lease = await harness.Manager.LockQueryAsync(CancellationToken.None);
         using var stop = new CancellationTokenSource();
         var waiting = harness.Manager.QueryAsync("SELECT 42", null, async reader =>
@@ -47,14 +47,14 @@ public class DuckDbResourceTests
     [Fact]
     public async Task QueryFailure_ReleasesPermit_AndDefaultThreadsAreBounded()
     {
-        await using var harness = await Harness.CreateAsync();
+        await using var harness = await Harness.CreateAsync(threads: null);
         await Assert.ThrowsAsync<DuckDBException>(() => harness.Manager.QueryAsync("SELECT missing_column", null, _ => Task.FromResult(0)));
         var threads = await harness.Manager.QueryAsync("SELECT current_setting('threads')", null, async reader =>
         {
             await reader.ReadAsync();
             return reader.GetInt64(0);
         }).WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(8, threads);
+        Assert.Equal(TuningDefaults.Threads, threads);
     }
 
     [Theory]
@@ -62,7 +62,7 @@ public class DuckDbResourceTests
     [InlineData(2)]
     public async Task QueryBudget_RespectsConfiguredParallelism(int limit)
     {
-        await using var harness = await Harness.CreateAsync(options => options.DuckDb.MaxConcurrentQueries = limit);
+        await using var harness = await Harness.CreateAsync(maxConcurrentQueries: limit);
         var leases = new List<IDisposable>();
         try
         {
@@ -133,7 +133,7 @@ public class DuckDbResourceTests
         await using var harness = await Harness.CreateAsync();
         var now = DateTimeOffset.UtcNow;
         await harness.Manager.EnsureDayTablesAsync(TimeTables.TracesPrefix, [now]);
-        var table = TimeTables.Name(TimeTables.TracesPrefix, now);
+        var table = TimeTables.DataTableName(TimeTables.TracesPrefix, now);
         var indexName = table + "_tid_idx";
 
         var hotCount = await harness.Manager.QueryAsync(
@@ -154,7 +154,7 @@ public class DuckDbResourceTests
 
         var frozenCount = await harness.Manager.QueryAsync(
             "SELECT count(*) FROM duckdb_indexes() WHERE table_name = $table_name",
-            [new DuckDB.NET.Data.DuckDBParameter("table_name", snapshot)],
+            [new DuckDB.NET.Data.DuckDBParameter("table_name", TimeTables.ArchiveCompanions(TimeTables.TracesPrefix, snapshot).Data)],
             async reader =>
             {
                 await reader.ReadAsync();
@@ -166,7 +166,7 @@ public class DuckDbResourceTests
     [Fact]
     public async Task AnalyticsAndDsl_ShareQueryBudget_WithoutBlockingWriter()
     {
-        await using var harness = await Harness.CreateAsync(options => options.DuckDb.MaxConcurrentQueries = 1);
+        await using var harness = await Harness.CreateAsync(maxConcurrentQueries: 1);
         var now = DateTimeOffset.UtcNow;
         await harness.Manager.EnsureDayTablesAsync(TimeTables.LogsPrefix, [now]);
         var resolver = new HotResolver(harness.Manager);
@@ -301,16 +301,15 @@ public class DuckDbResourceTests
         public DuckDbConnectionManager Manager { get; private set; } = null!;
         public IngestWriterService Writer { get; private set; } = null!;
 
-        public static async Task<Harness> CreateAsync(Action<SystemOptions>? configure = null)
+        public static async Task<Harness> CreateAsync(int maxConcurrentQueries = 2, int? threads = 2)
         {
             var harness = new Harness();
             harness.Options.DuckDb.Path = Path.Combine(harness._directory, "resources.duckdb");
-            harness.Options.DuckDb.MemoryLimit = "128MB";
-            configure?.Invoke(harness.Options);
-            harness.Buffer = new IngestBuffer(harness.Options);
+            var tuning = new StoreTestTuning();
+            harness.Buffer = new IngestBuffer(tuning);
             harness.Manager = new DuckDbConnectionManager(harness.Options, NullLogger<DuckDbConnectionManager>.Instance);
-            await harness.Manager.InitializeAsync();
-            harness.Writer = new IngestWriterService(harness.Buffer, harness.Manager, SystemSettingsProvider.FileOnly(harness.Options), new DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+            await harness.Manager.InitializeAsync(memoryLimit: "128MB", threads: threads, maxConcurrentQueries: maxConcurrentQueries);
+            harness.Writer = tuning.CreateWriter(harness.Buffer, harness.Manager);
             return harness;
         }
 

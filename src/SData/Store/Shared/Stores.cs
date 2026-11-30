@@ -148,4 +148,20 @@ public interface IStoreInfo
     /// <param name="prefix">前缀.</param>
     /// <returns>表名列表.</returns>
     IReadOnlyList<string> GetTableNames(string prefix);
+
+    /// <summary>
+    /// 按输入前缀顺序返回已管理的表及视图数量.
+    /// </summary>
+    /// <param name="prefixes">区分大小写的表名前缀.</param>
+    /// <returns>与前缀一一对应的数量.</returns>
+    IReadOnlyList<int> CountTablesByPrefix(IReadOnlyList<string> prefixes)
+    {
+        var counts = new int[prefixes.Count];
+        for (var i = 0; i < counts.Length; i++)
+        {
+            counts[i] = GetTableNames(prefixes[i]).Count;
+        }
+
+        return counts;
+    }
 }

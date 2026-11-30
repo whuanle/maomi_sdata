@@ -12,6 +12,16 @@ namespace SData.Monitor.Handlers;
 /// </summary>
 public class QueryStatusCommandHandler : IRequestHandler<QueryStatusCommand, StatusResponse>
 {
+    private static readonly (string Prefix, string Name)[] Domains =
+    [
+        (TimeTables.LogsPrefix, "logs"),
+        (TimeTables.TracesPrefix, "traces"),
+        (TimeTables.MetricsPrefix, "metrics"),
+        (TimeTables.IotPrefix, "iot"),
+    ];
+
+    private static readonly string[] DomainPrefixes = Domains.Select(domain => domain.Prefix).ToArray();
+
     private readonly IIngestBuffer _buffer;
     private readonly IStoreInfo _storeInfo;
     private readonly SystemOptions _systemOptions;
@@ -42,33 +52,35 @@ public class QueryStatusCommandHandler : IRequestHandler<QueryStatusCommand, Sta
         using var process = Process.GetCurrentProcess();
         var response = new StatusResponse
         {
-            MqConsumers = SData.Ingest.MqRuntime.Snapshot(),
             Resources = _resources.Snapshot,
-            Name = _systemOptions.Name,
-            Version = typeof(QueryStatusCommandHandler).Assembly.GetName().Version?.ToString() ?? "0.0.0",
             UptimeSeconds = (long)(DateTimeOffset.UtcNow - process.StartTime).TotalSeconds,
             ProcessMemoryBytes = process.WorkingSet64,
             GcHeapBytes = GC.GetTotalMemory(false),
             ThreadCount = process.Threads.Count,
-            Os = System.Runtime.InteropServices.RuntimeInformation.OSDescription,
             Buffer = _buffer.GetStats(),
-            DuckDbMemoryLimit = _duckDb.EffectiveMemoryLimit,
-            Tuning = _tuning.Snapshot,
         };
 
-        var today = DateTimeOffset.UtcNow;
-        var todayTables = new List<(string Name, string TableName)>();
-        foreach (var (prefix, name) in new[]
-                 {
-                     (TimeTables.LogsPrefix, "logs"),
-                     (TimeTables.TracesPrefix, "traces"),
-                     (TimeTables.MetricsPrefix, "metrics"),
-                     (TimeTables.IotPrefix, "iot"),
-                 })
+        if (request.IncludeDetails)
         {
-            var tables = _storeInfo.GetTableNames(prefix);
-            response.TableCounts[name] = tables.Count;
-            todayTables.Add((name, TimeTables.Name(prefix, today)));
+            response.MqConsumers = SData.Ingest.MqRuntime.Snapshot();
+            response.Name = _systemOptions.Name;
+            response.Version = typeof(QueryStatusCommandHandler).Assembly.GetName().Version?.ToString() ?? "0.0.0";
+            response.Os = System.Runtime.InteropServices.RuntimeInformation.OSDescription;
+            response.DuckDbMemoryLimit = _duckDb.EffectiveMemoryLimit;
+            response.Tuning = _tuning.Snapshot;
+        }
+
+        var tableCounts = request.IncludeDetails ? _storeInfo.CountTablesByPrefix(DomainPrefixes) : null;
+        var today = DateTimeOffset.UtcNow;
+        var todayTables = new (string Name, string TableName)[Domains.Length];
+        for (var i = 0; i < Domains.Length; i++)
+        {
+            var (prefix, name) = Domains[i];
+            todayTables[i] = (name, TimeTables.Name(prefix, today));
+            if (tableCounts is not null)
+            {
+                response.TableCounts[name] = tableCounts[i];
+            }
         }
 
         var todayRows = await _storeInfo.CountTablesAsync(todayTables, cancellationToken);

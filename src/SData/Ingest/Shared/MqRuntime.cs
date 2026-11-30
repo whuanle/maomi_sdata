@@ -237,10 +237,13 @@ public static class MqRuntime
         => Change(id, name, mode, topic => topic.Blocked.Remove(token));
 
     public static void PersistenceFailed(long id, string name, string mode)
+        => PersistenceFailed(id, name, mode, "persistence_failed", "日志持久化失败，消息尚未确认");
+
+    internal static void PersistenceFailed(long id, string name, string mode, string code, string reason)
         => Change(id, name, mode, topic =>
         {
             topic.PersistenceError = true;
-            Failure(topic, "persist", "persistence_failed", "日志持久化失败，消息尚未确认");
+            Failure(topic, "persist", code, reason);
         });
 
     public static void Persisting(long id, string name, string mode, int delta)
