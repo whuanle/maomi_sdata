@@ -118,8 +118,7 @@ public class AlertIntegrationTests
     [Fact]
     public async Task QueueFull_IsBoundedAndVisible()
     {
-        using var harness = new Harness();
-        await harness.SetAlertsAsync(alerts => alerts.MaxPendingDeliveries = 1);
+        using var harness = new Harness(new StoreTestTuning { AlertMaxPendingDeliveries = 1 });
         await harness.SaveAsync();
         harness.Executor.Count = 2;
         harness.Clock.Advance(300);
@@ -207,7 +206,7 @@ public class AlertIntegrationTests
         public readonly AlertScheduler Scheduler;
         public readonly AlertDeliveryWorker Worker;
 
-        public Harness()
+        public Harness(StoreTestTuning? tuning = null)
         {
             Services = new ServiceCollection()
                 .AddDbContext<DatabaseContext>(builder => builder.UseSqlite("Data Source=" + _path))
@@ -221,7 +220,7 @@ public class AlertIntegrationTests
             db.Database.EnsureCreated();
             db.NotificationChannels.Add(new NotificationChannelEntity { Id = 1, Name = "test", Type = "webhook", Enabled = true, ProtectedConfig = "secret" });
             db.SaveChanges();
-            Scheduler = new(Services.GetRequiredService<IServiceScopeFactory>(), Gate, Settings, Clock, NullLogger<AlertScheduler>.Instance);
+            Scheduler = new(Services.GetRequiredService<IServiceScopeFactory>(), Gate, Settings, tuning ?? new StoreTestTuning(), Clock, NullLogger<AlertScheduler>.Instance);
             Worker = new(Services.GetRequiredService<IServiceScopeFactory>(), Clock, Settings, NullLogger<AlertDeliveryWorker>.Instance);
         }
 

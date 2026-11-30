@@ -21,12 +21,12 @@ public class MqPersistenceTests
         AppConst.ContentRoot = root;
         var options = new SystemOptions();
         options.DuckDb.Path = "receipt.duckdb";
-        options.DuckDb.Threads = 2;
-        options.Ingest.FlushIntervalMs = 10;
-        var buffer = new IngestBuffer(options);
+
+        var tuning = new StoreTestTuning();
+        var buffer = new IngestBuffer(tuning);
         await using var manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-        await manager.InitializeAsync();
-        using var writer = new IngestWriterService(buffer, manager, SystemSettingsProvider.FileOnly(options), new DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+        await manager.InitializeAsync(threads: 2);
+        using var writer = tuning.CreateWriter(buffer, manager);
         var now = DateTimeOffset.UtcNow;
         var receipt = buffer.PersistLogsAsync(new[] { new LogRecord { Timestamp = now, Body = "receipt", Source = "kafka:test" } }, CancellationToken.None);
         Assert.False(receipt.IsCompleted);
@@ -39,8 +39,8 @@ public class MqPersistenceTests
     [Fact]
     public async Task PersistLogsAsync_UsesOneReceiptForTheBatch()
     {
-        var options = new SystemOptions();
-        var buffer = new IngestBuffer(options);
+        var tuning = new StoreTestTuning();
+        var buffer = new IngestBuffer(tuning);
         var records = new[]
         {
             new LogRecord { Body = "first" },
@@ -72,11 +72,12 @@ public class MqPersistenceTests
         AppConst.ContentRoot = root;
         var options = new SystemOptions();
         options.DuckDb.Path = "statistics.duckdb";
-        options.DuckDb.Threads = 2;
-        var buffer = new IngestBuffer(options);
+
+        var tuning = new StoreTestTuning();
+        var buffer = new IngestBuffer(tuning);
         await using var manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-        await manager.InitializeAsync();
-        using var writer = new IngestWriterService(buffer, manager, SystemSettingsProvider.FileOnly(options), new DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+        await manager.InitializeAsync(threads: 2);
+        using var writer = tuning.CreateWriter(buffer, manager);
         var today = new DateTimeOffset(DateTimeOffset.UtcNow.UtcDateTime.Date, TimeSpan.Zero);
         await manager.EnsureDayTablesAsync(TimeTables.MqConsumptionPrefix, [today.AddDays(-1)]);
         var legacyTable = TimeTables.Name(TimeTables.MqConsumptionPrefix, today.AddDays(-1));
@@ -106,7 +107,7 @@ public class MqPersistenceTests
     [Fact]
     public void WriterFailureIsSafeAndRecoveryKeepsFailureTime()
     {
-        var buffer = new IngestBuffer(new SystemOptions());
+        var buffer = new IngestBuffer(new StoreTestTuning());
         buffer.WriterFailed(new IOException("private payload and credentials"));
         var failure = buffer.GetStats().WriterFailure!;
         Assert.Equal("storage_io", failure.Code);
@@ -123,12 +124,12 @@ public class MqPersistenceTests
         var directory = Path.Combine(Path.GetTempPath(), "sdata-mq-retry-" + Guid.NewGuid().ToString("N"));
         var options = new SystemOptions();
         options.DuckDb.Path = Path.Combine(directory, "retry.duckdb");
-        options.Ingest.FlushIntervalMs = 10;
-        var buffer = new IngestBuffer(options);
+        var tuning = new StoreTestTuning();
+        var buffer = new IngestBuffer(tuning);
         await using var manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-        await manager.InitializeAsync();
+        await manager.InitializeAsync(threads: 2);
         var ids = new FailOnceIdProvider();
-        using var writer = new IngestWriterService(buffer, manager, SystemSettingsProvider.FileOnly(options), ids, NullLogger<IngestWriterService>.Instance);
+        using var writer = tuning.CreateWriter(buffer, manager, ids);
         var now = DateTimeOffset.UtcNow;
         var logs = new[] { new LogRecord { Timestamp = now, Body = "first" }, new LogRecord { Timestamp = now, Body = "second" } };
         var receipt = buffer.PersistLogsAsync(logs, CancellationToken.None);
@@ -164,7 +165,7 @@ public class MqPersistenceTests
     [InlineData("unknown private payload", "batch_write_failed")]
     public void WriterFailure_ClassifiesDuckDbWithoutExposingRawErrors(string message, string expected)
     {
-        var buffer = new IngestBuffer(new SystemOptions());
+        var buffer = new IngestBuffer(new StoreTestTuning());
         using var connection = new DuckDB.NET.Data.DuckDBConnection("Data Source=:memory:");
         connection.Open();
         using var command = connection.CreateCommand();
@@ -190,9 +191,7 @@ public class MqPersistenceTests
     [Fact]
     public void ConcurrentFullBufferNeverReportsDroppedWritesAsAccepted()
     {
-        var options = new SystemOptions();
-        options.Ingest.BufferCapacity = 8;
-        var buffer = new IngestBuffer(options);
+        var buffer = new IngestBuffer(new StoreTestTuning { BufferCapacity = 8 });
         var accepted = 0;
         Parallel.For(0, 1000, _ =>
         {
@@ -209,9 +208,7 @@ public class MqPersistenceTests
     [Fact]
     public void BatchEnqueuePreservesAcceptedAndDroppedCounts()
     {
-        var options = new SystemOptions();
-        options.Ingest.BufferCapacity = 3;
-        var buffer = new IngestBuffer(options);
+        var buffer = new IngestBuffer(new StoreTestTuning { BufferCapacity = 3 });
         var result = buffer.TryEnqueueLogs([
             new LogRecord { Body = "1" },
             new LogRecord { Body = "2" },
@@ -228,10 +225,7 @@ public class MqPersistenceTests
     [Fact]
     public void ByteBudgetRejectsOversizedBatchAndTracksBufferedBytes()
     {
-        var options = new SystemOptions();
-        options.Ingest.BufferCapacity = 100;
-        options.Ingest.BufferByteBudgetBytes = 63;
-        var buffer = new IngestBuffer(options);
+        var buffer = new IngestBuffer(new StoreTestTuning { BufferCapacity = 100, BufferByteBudgetBytes = 63 });
 
         Assert.False(buffer.TryEnqueueLog(new LogRecord()));
         Assert.Equal(1, buffer.GetStats().Dropped["log"]);
@@ -242,7 +236,7 @@ public class MqPersistenceTests
     [Fact]
     public async Task CancellationDoesNotPretendPendingWriteWasPersisted()
     {
-        var buffer = new IngestBuffer(new SystemOptions());
+        var buffer = new IngestBuffer(new StoreTestTuning());
         using var stop = new CancellationTokenSource();
         var receipt = buffer.PersistLogsAsync(new[] { new LogRecord() }, stop.Token);
         stop.Cancel();

@@ -109,17 +109,19 @@ public sealed class TableResolver : ITableResolver
 
         var local = _connectionManager.GetDayTables(prefix, from, to);
         var s3Route = _connectionManager.AppliedS3Route;
-        var coldFiles = await ResolveColdFilesAsync(ledger, s3Route, domain, from, to, searchKeyword, cancellationToken);
-        var coldGlobs = !hasLedger ? await ResolveFallbackGlobsAsync(domain, s3Route, cancellationToken) : new List<string>();
+        var coldFiles = await ResolveColdFilesAsync(domain, ledger, s3Route, from, to, searchKeyword, cancellationToken);
+        var coldGlobs = coldFiles.Count == 0 && !hasLedger
+            ? await ResolveFallbackGlobsAsync(domain, s3Route, cancellationToken)
+            : new List<string>();
         return new ResolvedTables(local, coldGlobs) { ColdFiles = coldFiles };
     }
 
     /// <summary>
-    /// 台账镜像驱动的窗内逐分片冷层路径（天表同口径：day &gt;= from.Date 且 day &lt; to.Date）.
+    /// 台账镜像驱动的窗内逐分片冷层路径：小时分片按 UTC 小时相交筛选，旧对象沿用台账日期。
     /// 双写分片保留本地优先；同批次同日期且行数相符的有效 S3 副本可补缺盘。
-    /// 完成分片裁剪后查询获选的 S3 缓存，未命中时直读并预热.
+    /// 完成分片和时间裁剪后才查询获选 S3 对象的缓存，未命中时直读并预热.
     /// </summary>
-    private async Task<List<string>> ResolveColdFilesAsync(IReadOnlyList<ColdLedgerCache.ShardEntry> ledger, DuckDbConnectionManager.S3Route? s3Route, DataDomain domain, DateTimeOffset from, DateTimeOffset to, string? searchKeyword, CancellationToken cancellationToken)
+    private async Task<List<string>> ResolveColdFilesAsync(DataDomain domain, IReadOnlyList<ColdLedgerCache.ShardEntry> ledger, DuckDbConnectionManager.S3Route? s3Route, DateTimeOffset from, DateTimeOffset to, string? searchKeyword, CancellationToken cancellationToken)
     {
         if (ledger.Count == 0)
         {
@@ -169,7 +171,7 @@ public sealed class TableResolver : ITableResolver
     }
 
     private static bool InQueryWindow(ColdLedgerCache.ShardEntry entry, DateTimeOffset from, DateTimeOffset to)
-        => entry.RowCount > 0 && entry.Day.AddDays(1) > from && entry.Day < to;
+        => entry.RowCount > 0 && entry.Overlaps(from, to);
 
     private static void SelectS3Replicas(List<(ColdLedgerCache.ShardEntry Shard, string Path)> entries, IReadOnlyList<ColdLedgerCache.ShardEntry> ledger, DuckDbConnectionManager.S3Route s3Route, string contentRoot, DateTimeOffset from, DateTimeOffset to)
     {
@@ -225,7 +227,7 @@ public sealed class TableResolver : ITableResolver
     }
 
     /// <summary>
-    /// 词项索引候选分片裁剪：只保留「词项全部存在」或有索引镜像的分片（无镜像的分片保守保留，防漏）；
+    /// 词项索引候选分片裁剪：保留「词项全部存在」的分片；无索引镜像的分片保守保留；
     /// idx 文件用显式列表（仅查询窗内有镜像的分片），不扫全域通配.
     /// </summary>
     private async Task<List<(ColdLedgerCache.ShardEntry Shard, string Path)>> PruneByTermIndexAsync(DataDomain domain, List<(ColdLedgerCache.ShardEntry Shard, string Path)> entries, string keyword, CancellationToken cancellationToken)

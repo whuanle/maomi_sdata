@@ -15,10 +15,11 @@ Feature: 日志查询
     When 以关键字 "timeout" 检索
     Then 仅返回 body 含该关键字的日志
 
-  @LOGS-S3 @manual
+  @LOGS-S3 @auto:xunit
   Scenario: 服务名列表
+    Given 本地查询窗口内已有活动日志和正在交接的冻结日志
     When 查询日志服务列表
-    Then 返回已接入过的服务名集合
+    Then 返回按名称去重排序的服务，已从查询目录隐藏的快照与窗口外样本不参与
 
   @LOGS-SEARCH1 @auto:xunit
   Scenario: 统一查询 DSL 过滤与排序（POST /api/logs/search）
