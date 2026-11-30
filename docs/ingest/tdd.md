@@ -43,10 +43,10 @@
 | @INGEST-MQ3 | `MqLogDecoderTests.EnqueueAllAsync_BufferFull_RetriesUntilAccepted`（假缓冲前 N 次拒绝后退避重试） | 通过（2026-11-17） |
 | @INGEST-MQ4 | 宿主启动日志：管理器「未启用实例不建连接」+ 无 broker 连接（本地烟雾验证） | 通过（2026-11-16，多实例改造后待复验） |
 | @INGEST-MQ7 | 8 种解析规则样例：`MqLogDecoderTests`（log4j regex + 堆栈续行、csv 列映射、logfmt、syslog 5424/3164、json 映射、级别别名/时间格式/epoch 单测） | 通过（2026-11-17） |
-| @INGEST-MQ8 | 管理器协调：`MqConsumerManagerTests`（可运行过滤/指纹稳定即不重启/白名单外 topic 不可运行） | 通过（2026-11-17） |
+| @INGEST-MQ8 | `MqConsumerManagerTests` | 2026-11-30 核对可运行过滤、稳定指纹、混合规则筛选和订阅顺序 |
 | @INGEST-MQ-SHUTDOWN-BATCH | `MqRetryNotificationTests.ReconcileRestartsReadyConsumersWhileOthersAreStillStopping` | 2026-11-30 覆盖阻塞取消回调、同轮共享期限、新增和已退出实例先启动、未退出实例后续重建以及立即重试合并 |
 | @INGEST-MQ-SHUTDOWN-WAKE | `MqRetryNotificationTests.TimedOutConsumerExitWakesTheManagerAndUsesLatestConfiguration` | 2026-11-30 使用真实后台循环，覆盖超时后再次协调、完成即唤醒、按最新配置启动一次 |
-| @INGEST-MQ-RETRY-CONFIG | `MqRetryNotificationTests.ImmediateRetryReadsSavedChangesBeforeTheNextReconciliation` | 2026-11-30 真实 SQLite 覆盖首次协调前、版本命中、新保存启停和新增配置，以及无效配置回退 |
+| @INGEST-MQ-RETRY-CONFIG | `MqRetryNotificationTests.ImmediateRetryReadsSavedChangesBeforeTheNextReconciliation` | 2026-11-30 真实 SQLite 覆盖首次协调前、版本命中、保存启停和新增配置，以及文件回退主题变更后的重试资格 |
 | @INGEST-MQ-RETRY-WAKE | `MqRetryNotificationTests.ConcurrentRetrySignalsCarryPendingWorkIntoEachNextRound` | 2026-11-30 真实后台循环覆盖协调轮次内的并发重试，以及处理完成后下一条请求再次唤醒 |
 | @INGEST-MQ-SAVED-CONFIG | `MqRetryNotificationTests.ReconcileReusesSavedConfigurationAndRestartsOnlyTheChangedInstance` | 2026-11-30 真实 SQLite 验证版本复用、原样保存、单实例规则变更与立即重试、读取副本隔离、文件回退和恢复 |
 | @INGEST-MQ-FILE-FINGERPRINT | `MqRetryNotificationTests.ReconcileDetectsInPlaceFileRuleChangesWithReusableFingerprints` | 2026-11-30 核对生成与原序列化的指纹一致，覆盖重复协调、转义字符、等长 Unicode 规则变化和相邻实例分别重建 |

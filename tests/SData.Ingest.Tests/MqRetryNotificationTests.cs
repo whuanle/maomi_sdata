@@ -1249,6 +1249,10 @@ public class MqRetryNotificationTests
                 await settings.SaveAsync(SettingKeys.Mq, "{", default);
                 Assert.True(manager.RequestRetry(activeId));
                 Assert.False(manager.RequestRetry(newId));
+                options.Mq[0].Topics[0].Format = "xml";
+                Assert.False(manager.RequestRetry(activeId));
+                options.Mq[0].Topics.Add(new() { Name = "logs-fallback" });
+                Assert.True(manager.RequestRetry(activeId));
                 options.Mq[0].Enabled = false;
                 Assert.False(manager.RequestRetry(activeId));
             }
