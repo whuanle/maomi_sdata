@@ -132,10 +132,18 @@ public static class MqRuntime
     public static bool IsHealthy(long id)
     {
         if (!Items.TryGetValue(id, out var entry)) return false;
-        lock (entry) return entry.State == "connected" && entry.NextRetryAt == null
-            && entry.Topics.Values.All(topic => topic.Blocked.Count == 0 && !topic.PersistenceError && topic.Error == null
-                && topic.Failures.Values.All(failure => failure.RecoveredAt != null)
-                && topic.States.Values.All(state => state == "connected"));
+        lock (entry)
+        {
+            if (entry.State != "connected" || entry.NextRetryAt != null) return false;
+            foreach (var topic in entry.Topics.Values)
+            {
+                if (topic.Blocked.Count != 0 || topic.PersistenceError || topic.Error != null) return false;
+                if (!(topic.ConnectionsAndFailuresHealthy ??= topic.Failures.Values.All(failure => failure.RecoveredAt != null)
+                    && topic.States.Values.All(state => state == "connected"))) return false;
+            }
+
+            return true;
+        }
     }
 
     public static void Connected(long id) => SetState(id, "connected");
@@ -145,6 +153,7 @@ public static class MqRuntime
         {
             var (actualTopic, state) = change;
             topic.States[actualTopic] = state;
+            topic.ConnectionsAndFailuresHealthy = null;
             if (state == "error")
             {
                 Failure(topic, "connecting", "connection_failed", "主题连接中断，等待客户端恢复");
@@ -436,6 +445,7 @@ public static class MqRuntime
 
     private static void Failure(TopicEntry topic, string stage, string code, string reason)
     {
+        topic.ConnectionsAndFailuresHealthy = false;
         var count = topic.Failures.TryGetValue(stage, out var previous) ? previous.Occurrences + 1 : 1;
         topic.Failures[stage] = new MqFailureItem
         {
@@ -447,7 +457,10 @@ public static class MqRuntime
     private static void Recover(TopicEntry topic, string stage, DateTimeOffset? now = null)
     {
         if (topic.Failures.TryGetValue(stage, out var failure) && failure.RecoveredAt == null)
+        {
             failure.RecoveredAt = now ?? DateTimeOffset.UtcNow;
+            topic.ConnectionsAndFailuresHealthy = null;
+        }
     }
 
     private static void Change<TState>(long id, string name, string mode, TState state, Action<TopicEntry, TState> action)
@@ -612,6 +625,7 @@ public static class MqRuntime
         public int PendingConfirmation;
         public DateTimeOffset? PersistenceSince, ConfirmationSince, LastProgressAt;
         public Dictionary<string, MqFailureItem> Failures { get; } = new(StringComparer.Ordinal);
+        public bool? ConnectionsAndFailuresHealthy;
         public bool PersistenceError;
         public DateTimeOffset? LastPersistedAt;
         public string? Error;
