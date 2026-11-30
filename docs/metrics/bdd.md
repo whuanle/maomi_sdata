@@ -244,6 +244,12 @@ Feature: 指标查询
     When 即时或范围表达式在合法前缀后附带多余内容，或写入非法数值和不受支持的聚合数量
     Then 返回带位置的 bad_data，并在访问指标存储前拒绝请求
 
+  @METRICS-PROM31 @auto:xunit
+  Scenario: PromQL 标签匹配保留转义后的值
+    Given 指标有包含换行、反斜杠、Unicode 和 NUL 的标签值
+    When 使用普通引号转义或反引号原样匹配这些标签
+    Then 等值与正则匹配使用正确的字面量，非法转义返回带位置的 bad_data
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列

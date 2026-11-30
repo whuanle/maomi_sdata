@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Text;
 using DuckDB.NET.Data;
 using SData.Metrics.Promql;
 using SData.Store;
@@ -21,8 +22,8 @@ public static class PromqlSqlTranslator
             list_sort(map_entries(raw.labels::JSON::MAP(VARCHAR, JSON))))))::VARCHAR), raw.labels)
         """;
 
-    // 析取符可分隔字面量，其他正则元字符由 RE2 处理。
-    private static readonly SearchValues<char> RegexSyntax = SearchValues.Create(@"\.^$?*+()[]{}");
+    // 析取符可分隔字面量。正则元字符或含 NUL 的模式交给 RE2，后者需按字节绑定。
+    private static readonly SearchValues<char> RegexLiteralExclusions = SearchValues.Create("\\.^$?*+()[]{}\0");
 
     /// <summary>
     /// 由 AST 生成完整查询计划（调用层：Call→内层+rate 语义；Aggregate→内层+聚合层）.
@@ -185,7 +186,7 @@ public static class PromqlSqlTranslator
                 || (selector.Matchers.Count == 2
                     && selector.Matchers.Any(matcher => matcher.Operator == "=" && IsNonemptyLiteralMatcher(matcher))
                     && selector.Matchers.Any(matcher => (matcher.Operator is "=~" or "!~")
-                        && matcher.Label != "__name__" && matcher.Value.AsSpan().ContainsAny(RegexSyntax)));
+                        && matcher.Label != "__name__" && matcher.Value.AsSpan().ContainsAny(RegexLiteralExclusions)));
             if (useDirectFilter)
             {
                 for (var i = 0; i < selector.Matchers.Count; i++)
@@ -227,14 +228,13 @@ public static class PromqlSqlTranslator
             return BuildLabelCondition(matcher, index, parameters, decoded);
         }
 
-        var value = $"label_value{index}";
-        parameters.Add(new DuckDBParameter(value, matcher.Value));
+        var value = BindLabelValue($"label_value{index}", matcher.Value, parameters);
         var comparison = matcher.Operator == "=" ? "=" : "IS DISTINCT FROM";
         var unmatched = matcher.Operator == "=" ? "false" : "true";
         // 无转义的对象必须含有完整字面量才可能相等。命中原文时仍按 JSON 类型和重复键规则比较。
         return $"""
-            CASE WHEN contains(labels, '"' || ${value}::VARCHAR || '"') OR contains(labels, chr(92))
-                 THEN {tag}::VARCHAR {comparison} to_json(${value}::VARCHAR)::VARCHAR
+            CASE WHEN contains(labels, '"' || {value}::VARCHAR || '"') OR contains(labels, chr(92))
+                 THEN {tag}::VARCHAR {comparison} to_json({value}::VARCHAR)::VARCHAR
                  ELSE {unmatched}
             END
             """;
@@ -243,9 +243,9 @@ public static class PromqlSqlTranslator
     private static string BuildLabelCondition(PromqlLabelMatcher matcher, int index, List<DuckDBParameter> parameters, string extracted)
     {
         var label = $"coalesce({extracted}, '')";
-        var value = $"label_value{index}";
+        var name = $"label_value{index}";
         var op = matcher.Operator;
-        if ((op is "=~" or "!~") && !matcher.Value.AsSpan().ContainsAny(RegexSyntax))
+        if ((op is "=~" or "!~") && !matcher.Value.AsSpan().ContainsAny(RegexLiteralExclusions))
         {
             var alternatives = matcher.Value.Split('|', MaxLiteralAlternatives + 1);
             if (alternatives.Length == 1)
@@ -254,23 +254,36 @@ public static class PromqlSqlTranslator
             }
             else if (alternatives.Length <= MaxLiteralAlternatives)
             {
-                parameters.Add(new DuckDBParameter(value, alternatives));
-                var contains = $"list_contains(${value}::VARCHAR[], {label})";
+                parameters.Add(new DuckDBParameter(name, alternatives));
+                var contains = $"list_contains(${name}::VARCHAR[], {label})";
                 return op == "=~" ? contains : $"NOT {contains}";
             }
         }
 
-        parameters.Add(new DuckDBParameter(value, matcher.Value));
+        var value = BindLabelValue(name, matcher.Value, parameters);
         return op switch
         {
-            "=" when matcher.Value.Length > 0 => $"{extracted} = ${value}",
-            "!=" when matcher.Value.Length > 0 => $"{extracted} IS DISTINCT FROM ${value}",
-            "=" => $"{label} = ${value}",
-            "!=" => $"{label} != ${value}",
-            "=~" => $"regexp_full_match({label}, ${value}, 's')",
-            "!~" => $"NOT regexp_full_match({label}, ${value}, 's')",
+            "=" when matcher.Value.Length > 0 => $"{extracted} = {value}",
+            "!=" when matcher.Value.Length > 0 => $"{extracted} IS DISTINCT FROM {value}",
+            "=" => $"{label} = {value}",
+            "!=" => $"{label} != {value}",
+            "=~" => $"regexp_full_match({label}, {value}, 's')",
+            "!~" => $"NOT regexp_full_match({label}, {value}, 's')",
             _ => throw new PromqlParseException(0, $"未知标签操作符 {matcher.Operator}"),
         };
+    }
+
+    private static string BindLabelValue(string name, string value, List<DuckDBParameter> parameters)
+    {
+        if (value.AsSpan().Contains('\0'))
+        {
+            // DuckDB.NET 的 VARCHAR 参数在 NUL 截断，BLOB 保留完整 UTF-8 长度。
+            parameters.Add(new DuckDBParameter(name, Encoding.UTF8.GetBytes(value)));
+            return $"decode(${name})";
+        }
+
+        parameters.Add(new DuckDBParameter(name, value));
+        return $"${name}";
     }
 
     /// <summary>
