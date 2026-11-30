@@ -598,12 +598,13 @@ public class QueryDslTests
 
             Options = new SystemOptions();
             Options.DuckDb.Path = Path.Combine(TempDirectory, "dsl-test.duckdb");
-            Options.DuckDb.Threads = 2;
+
 
             Manager = new DuckDbConnectionManager(Options, NullLogger<DuckDbConnectionManager>.Instance);
-            Manager.InitializeAsync().GetAwaiter().GetResult();
-            Buffer = new IngestBuffer(Options);
-            Writer = new IngestWriterService(Buffer, Manager, SystemSettingsProvider.FileOnly(Options), new SData.Infra.Services.DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+            Manager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
+            var tuning = new StoreTestTuning();
+            Buffer = new IngestBuffer(tuning);
+            Writer = tuning.CreateWriter(Buffer, Manager);
         }
 
         /// <inheritdoc/>

@@ -24,12 +24,13 @@
 | @STORE-RES4/RES5 | `ResourceDictionaryTests` | 2026-11-29：实际 DuckDB 定向 3/3 通过，覆盖跨日志与链路、跨日、冻结重建和写入失败重试 |
 | @STORE-S1 | `tests/SData.Store.Tests/StoreIntegrationTests.Log_WriteThenQuery_RoundTrip` | 通过（2026-11-15） |
 | @STORE-S2 | `StoreIntegrationTests.Trace_WriteThenGetTrace_RoundTrip` | 通过（2026-11-15） |
-| @STORE-S3 | `StoreIntegrationTests.Metric_WriteThenAggregate_RoundTrip` | 通过（2026-11-15） |
+| @STORE-S3 | `StoreIntegrationTests.Metric_WriteThenAggregate_RoundTrip` | 2026-11-29：固定时间验证同桶均值及跨桶两个均值，各桶开始时间均匹配 |
 | @STORE-S4 | `StoreIntegrationTests.Telemetry_WriteThenQuery_RoundTrip` | 通过（2026-11-15） |
 | @STORE-S5 | `StoreIntegrationTests.Analytics_RejectsWrite_AllowsSelect` | 通过（2026-11-15） |
 | @STORE-S6 | 手工验证（可写 e2e 脚本补充） | 未自动化 |
 | @STORE-DSL1–4 | `QueryDslTests`（26 例）+ `QueryDslExecutorTests`（4 例） | 通过（2026-11-15，T310/T311） |
 | @STORE-DSL5 | `QueryDslTests` 比较操作符 4 例（数值 gt/lte 绑定、JSON TRY_CAST、字符串拒绝、时间 lt）+ `Execute_MetricsValueGt` | 通过（2026-11-16，统一搜索页） |
+| Store 回归工程 | `dotnet test tests/SData.Store.Tests/SData.Store.Tests.csproj -c Release` | 2026-11-29：312/312，通过真实 DuckDB、SQLite 与本地 HTTP 夹具；测试沿用自动调参接口和视图门面，包含链路冻结修复 |
 | @STORE-ARCH1–3 | `ArchiveTests`（3 例）+ `tests/SData.Database.Tests/ColdArchiveTests` | 通过（2026-11-15，T512） |
 | @STORE-COLD-E2E | MinIO 真实 S3 归档一致性 + S3 超期对象清理（清单见 sop 冷存储对接） | e2e 待集成窗（T513；本地冷目录路径已由 ArchiveTests 覆盖） |
 | @STORE-ARCH4 | `ArchiveTests.Archive_SortedParquet_WithId_AndTermIndexMirror` + `ColdTermIndex_ExtractAndKeyRules` | 通过（2026-11-16，T514/T516） |

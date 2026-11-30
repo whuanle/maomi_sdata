@@ -176,12 +176,13 @@ public class QueryDslExecutorTests
 
             var options = new SystemOptions();
             options.DuckDb.Path = Path.Combine(TempDirectory, "dslexe-test.duckdb");
-            options.DuckDb.Threads = 2;
+
             configure?.Invoke(options);
 
             Manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-            Manager.InitializeAsync().GetAwaiter().GetResult();
-            Writer = new IngestWriterService(new IngestBuffer(options), Manager, SystemSettingsProvider.FileOnly(options), new SData.Infra.Services.DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+            Manager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
+            var tuning = new StoreTestTuning();
+            Writer = tuning.CreateWriter(new IngestBuffer(tuning), Manager);
 
             var sqlitePath = Path.Combine(TempDirectory, "ledger.db");
             var dbOptions = new DbContextOptionsBuilder<DatabaseContext>().UseSqlite($"Data Source={sqlitePath}").Options;
@@ -190,7 +191,7 @@ public class QueryDslExecutorTests
             var scopeFactory = new SingleScopeFactory(Ledger);
             var settings = new SystemSettingsProvider(options, scopeFactory, new SData.Infra.Services.DefaultIdProvider(1), NullLogger<SystemSettingsProvider>.Instance);
             var objectStore = new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(options, NullLogger<S3ObjectStore>.Instance));
-            var coldCache = new ColdCacheService(settings, objectStore, NullLogger<ColdCacheService>.Instance);
+            var coldCache = new ColdCacheService(settings, tuning, objectStore, NullLogger<ColdCacheService>.Instance);
             var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
             Executor = new QueryDslExecutorService(Manager, settings, new TableResolver(Manager, options, settings, ledgerCache, coldCache, NullLogger<TableResolver>.Instance));
         }

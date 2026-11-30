@@ -32,7 +32,7 @@ public class DuckDbMemorySettingsTests
             Assert.Equal("256MiB", manager.MemoryLimit);
             using var command = fresh.CreateCommand();
             command.CommandText = "SELECT current_setting('threads')";
-            Assert.Equal(options.DuckDb.Threads, Convert.ToInt32(await command.ExecuteScalarAsync()));
+            Assert.Equal(TuningDefaults.Threads, Convert.ToInt32(await command.ExecuteScalarAsync()));
         }
         finally
         {

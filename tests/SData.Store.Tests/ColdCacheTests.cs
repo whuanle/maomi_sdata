@@ -24,9 +24,9 @@ public class ColdCacheTests
         try
         {
             var options = new SystemOptions();
-            options.ColdCache.MaxBytes = 1L * 1024 * 1024 * 1024; // 先给足容量
+            var tuning = new StoreTestTuning { ColdCacheMaxBytes = 1L * 1024 * 1024 * 1024 }; // 先给足容量
             var objectStore = new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(options, NullLogger<S3ObjectStore>.Instance));
-            using var cache = new ColdCacheService(SystemSettingsProvider.FileOnly(options), objectStore, NullLogger<ColdCacheService>.Instance);
+            using var cache = new ColdCacheService(SystemSettingsProvider.FileOnly(options), tuning, objectStore, NullLogger<ColdCacheService>.Instance);
             await cache.StartAsync(CancellationToken.None);
 
             var keyA = "data/cold/logs/20200101.parquet";
@@ -43,7 +43,7 @@ public class ColdCacheTests
             Assert.Contains(Path.Combine("data", "cache", "cold", "logs"), pathA);
 
             // Warm B 后把容量压到 B 的体积：LRU 淘汰最久未访问的 A，B 存活
-            options.ColdCache.MaxBytes = new FileInfo(Path.Combine(temp, keyB.Replace('/', Path.DirectorySeparatorChar))).Length;
+            tuning.ColdCacheMaxBytes = new FileInfo(Path.Combine(temp, keyB.Replace('/', Path.DirectorySeparatorChar))).Length;
             cache.Warm(keyB);
             var pathB = AwaitHit(cache, keyB);
             Assert.NotNull(pathB);

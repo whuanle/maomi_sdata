@@ -79,14 +79,13 @@ public class StoreInitializerTests
     }
 
     [Fact]
-    public async Task Start_PersistedMemoryLimit_AppliesBeforeBootstrap()
+    public async Task Start_UsesTuningStateAndIgnoresLegacyMemoryOverride()
     {
         using var harness = new Harness();
-        await harness.Settings.SaveAsync(SettingKeys.DuckDb, """{"memoryLimit":"1GB"}""", default);
+        await harness.Settings.SaveAsync("duckdb", """{"memoryLimit":"2GB"}""", default);
         await harness.Initializer.StartAsync(default);
         Assert.Equal("1GB", harness.Manager.MemoryLimit);
         Assert.NotEmpty(harness.Manager.EffectiveMemoryLimit);
-        Assert.Equal("2GB", harness.Options.DuckDb.MemoryLimit); // 文件回退不能被运行值覆盖
     }
 
     /// <summary>测试夹具：Manager 不预初始化（由 StoreInitializer.StartAsync 负责打开）.</summary>
@@ -118,7 +117,6 @@ public class StoreInitializerTests
 
             Options = new SystemOptions();
             Options.DuckDb.Path = Path.Combine(TempDirectory, "storeinit-test.duckdb");
-            Options.DuckDb.Threads = 2;
 
             Manager = new DuckDbConnectionManager(Options, NullLogger<DuckDbConnectionManager>.Instance);
 
@@ -132,6 +130,7 @@ public class StoreInitializerTests
             Initializer = new StoreInitializer(
                 Manager,
                 new DuckDbSchemaBootstrapper(Manager, NullLogger<DuckDbSchemaBootstrapper>.Instance),
+                new StoreTestTuning(),
                 Options,
                 Settings,
                 new S3SecretManager(Manager, NullLogger<S3SecretManager>.Instance));
