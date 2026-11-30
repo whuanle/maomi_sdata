@@ -802,6 +802,7 @@ public class MqRetryNotificationTests
     {
         const long firstId = 8_700_000_000_000_000_560;
         const long secondId = firstId + 1;
+        const long rejectedId = secondId + 1;
         var parser = new MqParserOptions { Pattern = "(?<msg>甲)", SeverityMap = new() { ["级别"] = "INFO" } };
         var options = new SystemOptions
         {
@@ -860,14 +861,21 @@ public class MqRetryNotificationTests
 
             var secondTopics = options.Mq[1].Topics;
             options.Mq[1].Topics = null!;
+            options.Mq.Insert(1, new()
+            {
+                Id = rejectedId, Enabled = true, BootstrapServers = "unused", Topics = [new() { Name = "aborted" }],
+            });
             await manager.ReconcileAsync();
             Assert.Equal(first, Session(firstId));
             Assert.Equal(second, Session(secondId));
+            Assert.DoesNotContain(MqRuntime.Snapshot(), item => item.InstanceId == rejectedId);
 
+            options.Mq.RemoveAt(1);
             options.Mq[1].Topics = secondTopics;
             await manager.ReconcileAsync();
             Assert.NotEqual(first, Session(firstId));
             Assert.Equal(second, Session(secondId));
+            Assert.DoesNotContain(MqRuntime.Snapshot(), item => item.InstanceId == rejectedId);
 
             first = Session(firstId);
             options.Mq[0].Topics = originalTopics;
@@ -961,11 +969,24 @@ public class MqRetryNotificationTests
                 Assert.DoesNotContain(MqRuntime.Snapshot(), item => item.InstanceId == fallbackId);
                 Assert.Equal("disabled", MqRuntime.Snapshot().Single(item => item.InstanceId == fallbackId + 1).State);
 
+                options.Mq[0] = CreateInstance(fallbackId + 1);
+                await manager.ReconcileAsync();
+                Assert.True(manager.RequestRetry(fallbackId + 1));
+                Assert.False(manager.RequestRetry(firstId));
+
                 await settings.SaveAsync(SettingKeys.Mq, json, default);
                 await manager.ReconcileAsync();
-                Assert.NotEqual(firstSession, Session(firstId));
-                Assert.NotEqual(secondSession, Session(secondId));
+                var restoredFirst = Session(firstId);
+                var restoredSecond = Session(secondId);
+                Assert.NotEqual(firstSession, restoredFirst);
+                Assert.NotEqual(secondSession, restoredSecond);
                 Assert.DoesNotContain(MqRuntime.Snapshot(), item => item.InstanceId == fallbackId + 1);
+
+                await manager.ReconcileAsync();
+                Assert.Equal(restoredFirst, Session(firstId));
+                Assert.Equal(restoredSecond, Session(secondId));
+                Assert.True(manager.RequestRetry(firstId));
+                Assert.False(manager.RequestRetry(fallbackId + 1));
             }
             finally
             {
