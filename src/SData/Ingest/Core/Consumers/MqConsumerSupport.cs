@@ -96,11 +96,12 @@ public static class MqConsumerSupport
         var name = rule.Name;
         var mode = rule.MatchMode;
         var persistenceToken = MqRuntime.BeginPersistence(instance.Id, name, mode);
+        var receiptRecorded = false;
         try
         {
             await buffer.PersistLogsAsync(records, cancellationToken);
-            MqRuntime.Persisted(instance.Id, name, mode, records.Count);
-            MqRuntime.ConfirmationPending(instance.Id, name, mode, 1);
+            MqRuntime.CompletePersistence(instance.Id, name, mode, persistenceToken, records.Count);
+            receiptRecorded = true;
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
@@ -113,7 +114,10 @@ public static class MqConsumerSupport
         }
         finally
         {
-            MqRuntime.EndPersistence(instance.Id, name, mode, persistenceToken);
+            if (!receiptRecorded)
+            {
+                MqRuntime.EndPersistence(instance.Id, name, mode, persistenceToken);
+            }
         }
     }
 

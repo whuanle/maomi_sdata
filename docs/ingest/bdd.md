@@ -391,6 +391,13 @@ Feature: 数据接入
     Then 每条规则独立累计，并保持仍在等待的最早开始时间
     And 最后一条写入结束或重复释放已完成的等待时，待落库数量保持为零
 
+  @INGEST-MQ-PERSISTENCE-RECEIPT @auto:xunit
+  Scenario: 写入回执同时更新落库和待确认状态
+    Given 同一主题有两条消息正在等待持久化
+    When 后发消息先提交，或某条消息失败及取消
+    Then 成功回执移除自己的等待并按记录数记账，按消息数进入待确认
+    And 其他消息的写入等待保留，失败和取消只清理对应写入等待
+
   @INGEST-MQ-SAMPLER-SESSION @auto:xunit
   Scenario: 缓冲背压期间的消费采样缺口按会话隔离
     Given 共享缓冲已满，同一配置规则的若干次采样尚未入队
