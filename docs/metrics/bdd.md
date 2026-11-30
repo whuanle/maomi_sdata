@@ -17,6 +17,13 @@ Feature: 指标查询
     Then 每个样本返回原有时间精度，范围中不同时间的分桶仍可区分
     And 样本值沿用独立的字符串字段
 
+  @METRICS-PROM10 @auto:xunit
+  Scenario: PromQL 解析等价的亚秒时间输入
+    Given 同一查询时刻用 RFC3339 或带小数的 Unix 秒表示
+    When 执行即时查询或按亚秒起止时间查询范围
+    Then 查询按原有亚秒精度取样，不同时间格式得到等价的查询边界
+    And 无法解析或超出支持范围的时间返回参数错误
+
   @METRICS-SEARCH1 @auto:xunit
   Scenario: 统一查询 DSL 分桶聚合（POST /api/metrics/search）
     When 提交 range + bucket.step=1h avg(value) 与 labels.host 标签过滤
