@@ -174,10 +174,10 @@ public class RetentionService : BackgroundService
         var list = new List<ArchivedObject>();
         await using var scope = _scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-        var rows = await db.ColdArchives.Select(x => new { x.Id, x.Domain, x.Day, x.ObjectKey }).ToListAsync(cancellationToken);
+        var rows = await db.ColdArchives.Select(x => new { x.Id, x.Domain, x.Day, x.ObjectKey, x.S3EndpointKey }).ToListAsync(cancellationToken);
         foreach (var row in rows)
         {
-            list.Add(new ArchivedObject(row.Id, row.Domain, row.Day, row.ObjectKey));
+            list.Add(new ArchivedObject(row.Id, row.Domain, row.Day, row.ObjectKey, row.S3EndpointKey));
         }
 
         return list;
@@ -187,6 +187,9 @@ public class RetentionService : BackgroundService
     {
         var today = new DateTimeOffset(DateTimeOffset.UtcNow.UtcDateTime.Date, TimeSpan.Zero);
         var expired = new List<ArchivedObject>();
+        var retention = _settingsProvider.GetRetention();
+        var endpointKey = S3SecretBuilder.GetEndpointKey(_settingsProvider.GetS3().GetConfiguredEndpoint());
+        var deferred = 0;
         foreach (var item in archived)
         {
             var parsedDomain = ArchiveService.Domains.Select(x => x.Domain).Cast<DataDomain?>()
@@ -196,7 +199,7 @@ public class RetentionService : BackgroundService
                 continue;
             }
 
-            var (hotDays, coldDays) = ArchiveService.ResolveRetention(parsed, _settingsProvider.GetRetention(), _systemOptions.DuckDb);
+            var (hotDays, coldDays) = ArchiveService.ResolveRetention(parsed, retention, _systemOptions.DuckDb);
             if (coldDays <= 0 || !DateTimeOffset.TryParseExact(item.Day, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var dayTime))
             {
                 continue;
@@ -204,8 +207,20 @@ public class RetentionService : BackgroundService
 
             if (dayTime.UtcDateTime.Date < today.AddDays(-(hotDays + coldDays)))
             {
+                if (item.ObjectKey.StartsWith("s3://", StringComparison.Ordinal) &&
+                    (endpointKey is null || endpointKey != item.S3EndpointKey))
+                {
+                    deferred++;
+                    continue;
+                }
+
                 expired.Add(item);
             }
+        }
+
+        if (deferred != 0)
+        {
+            _logger.LogWarning("保留 {Count} 个到期 S3 归档，台账来源缺失或与当前端点不符", deferred);
         }
 
         return expired;
@@ -214,7 +229,7 @@ public class RetentionService : BackgroundService
     private async Task ExpireColdObjectsAsync(IReadOnlyList<ArchivedObject> archived, CancellationToken cancellationToken)
     {
         var pending = archived.Select(item => item.ObjectKey).ToHashSet(StringComparer.Ordinal);
-        foreach (var (id, domain, _, objectKey) in archived)
+        foreach (var (id, domain, _, objectKey, s3EndpointKey) in archived)
         {
             var deletedPrimary = false;
             try
@@ -226,7 +241,7 @@ public class RetentionService : BackgroundService
                 var idxKey = ColdTermIndex.ToIdxKey(objectKey);
                 if (parsed == DataDomain.Logs && !string.Equals(idxKey, objectKey, StringComparison.Ordinal))
                 {
-                    await _objectStore.DeleteAsync(idxKey, cancellationToken);
+                    await _objectStore.DeleteArchivedAsync(idxKey, s3EndpointKey, cancellationToken);
                 }
 
                 var normalizedKey = objectKey.Replace("\\", "/");
@@ -243,8 +258,8 @@ public class RetentionService : BackgroundService
                     File.Delete(idxMirror);
                 }
 
-                _coldCache.Invalidate(objectKey);
-                await _objectStore.DeleteAsync(objectKey, cancellationToken);
+                _coldCache.Invalidate(objectKey, s3EndpointKey);
+                await _objectStore.DeleteArchivedAsync(objectKey, s3EndpointKey, cancellationToken);
                 deletedPrimary = true;
 
                 // 主对象已删除后不再响应取消；必须尽快提交台账删除，避免进程取消留下指向空对象的行。
@@ -318,5 +333,5 @@ public class RetentionService : BackgroundService
         _connectionManager.RecordRetentionTablesDropped(1);
     }
 
-    private sealed record ArchivedObject(long Id, string Domain, string Day, string ObjectKey);
+    private sealed record ArchivedObject(long Id, string Domain, string Day, string ObjectKey, string? S3EndpointKey);
 }

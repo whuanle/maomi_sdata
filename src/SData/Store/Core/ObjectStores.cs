@@ -60,6 +60,21 @@ public interface IObjectStore
     /// <param name="cancellationToken">取消.</param>
     /// <returns>Task.</returns>
     Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default);
+
+    /// <summary>使用台账登记的归档来源删除对象.</summary>
+    /// <param name="objectKey">对象键.</param>
+    /// <param name="s3EndpointKey">S3 归档端点指纹.</param>
+    /// <param name="cancellationToken">取消.</param>
+    /// <returns>Task.</returns>
+    Task DeleteArchivedAsync(string objectKey, string? s3EndpointKey, CancellationToken cancellationToken)
+    {
+        if (objectKey.StartsWith("s3://", StringComparison.Ordinal))
+        {
+            throw BusinessException.Throw(409, "对象存储不支持验证 S3 归档来源，保留待清理对象");
+        }
+
+        return DeleteAsync(objectKey, cancellationToken);
+    }
 }
 
 /// <summary>
@@ -120,6 +135,10 @@ public sealed class CompositeObjectStore : IObjectStore
             : _local.DeleteAsync(objectKey, cancellationToken);
     }
 
+    /// <inheritdoc/>
+    public Task DeleteArchivedAsync(string objectKey, string? s3EndpointKey, CancellationToken cancellationToken)
+        => IsS3Key(objectKey) ? _s3.DeleteArchivedAsync(objectKey, s3EndpointKey, cancellationToken) : _local.DeleteAsync(objectKey, cancellationToken);
+
     private static bool IsS3Key(string objectKey)
     {
         return objectKey.StartsWith("s3://", StringComparison.Ordinal);
@@ -165,7 +184,6 @@ public sealed class LocalObjectStore : IObjectStore
 /// </summary>
 public sealed class S3ObjectStore : IDisposable
 {
-    private readonly SystemOptions _startupOptions;
     private readonly Func<S3Options> _getS3;
     private readonly Func<string?> _getCacheEndpoint;
     private readonly ILogger<S3ObjectStore> _logger;
@@ -178,25 +196,23 @@ public sealed class S3ObjectStore : IDisposable
     /// </summary>
     /// <param name="options">系统配置（S3 段）.</param>
     /// <param name="logger">日志.</param>
-    public S3ObjectStore(SystemOptions options, ILogger<S3ObjectStore> logger)
-        : this(options, () => options.S3, () => options.S3.GetConfiguredEndpoint(), logger)
+    internal S3ObjectStore(SystemOptions options, ILogger<S3ObjectStore> logger)
+        : this(() => options.S3, () => options.S3.GetConfiguredEndpoint(), logger)
     {
     }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="S3ObjectStore"/> class.
     /// </summary>
-    /// <param name="options">启动时生效的配置，供旧归档删除时校验端点.</param>
     /// <param name="settings">系统设置.</param>
     /// <param name="logger">日志.</param>
-    public S3ObjectStore(SystemOptions options, ISystemSettingsProvider settings, ILogger<S3ObjectStore> logger)
-        : this(options, settings.GetS3, settings.GetS3CacheEndpoint, logger)
+    public S3ObjectStore(ISystemSettingsProvider settings, ILogger<S3ObjectStore> logger)
+        : this(settings.GetS3, settings.GetS3CacheEndpoint, logger)
     {
     }
 
-    private S3ObjectStore(SystemOptions options, Func<S3Options> getS3, Func<string?> getCacheEndpoint, ILogger<S3ObjectStore> logger)
+    private S3ObjectStore(Func<S3Options> getS3, Func<string?> getCacheEndpoint, ILogger<S3ObjectStore> logger)
     {
-        _startupOptions = options;
         _getS3 = getS3;
         _getCacheEndpoint = getCacheEndpoint;
         _logger = logger;
@@ -277,18 +293,15 @@ public sealed class S3ObjectStore : IDisposable
     /// <param name="objectKey">s3:// 对象键.</param>
     /// <param name="cancellationToken">取消.</param>
     /// <returns>Task.</returns>
-    public async Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default)
+    public Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default)
+        => DeleteArchivedAsync(objectKey, null, cancellationToken);
+
+    internal async Task DeleteArchivedAsync(string objectKey, string? s3EndpointKey, CancellationToken cancellationToken)
     {
         var target = _getS3();
-        if (!IsConfigured(target))
+        if (s3EndpointKey is null || s3EndpointKey != S3SecretBuilder.GetEndpointKey(target.GetConfiguredEndpoint()))
         {
-            throw BusinessException.Throw(409, "S3 冷存储未配置，保留归档对象以待重试");
-        }
-
-        // 既有冷台账只登记桶和键，运行中改端点后无法确定该键的删除归属。
-        if (!IsConfigured(_startupOptions.S3) || ServiceUrl(target.Endpoint) != ServiceUrl(_startupOptions.S3.Endpoint))
-        {
-            throw BusinessException.Throw(409, "S3 端点已变更，保留归档对象以待核对来源");
+            throw BusinessException.Throw(409, "S3 归档端点未登记或与当前端点不符，保留待清理对象");
         }
 
         var (bucket, key) = ParseKey(objectKey);
@@ -309,7 +322,7 @@ public sealed class S3ObjectStore : IDisposable
 
     private ClientLease RentClient(S3Options target)
     {
-        var url = ServiceUrl(target.Endpoint);
+        var url = S3SecretBuilder.GetServiceUrl(target.Endpoint);
         lock (_clientLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -353,9 +366,6 @@ public sealed class S3ObjectStore : IDisposable
             previous.Sdk.Dispose();
         }
     }
-
-    private static string ServiceUrl(string endpoint) => endpoint.Contains("://", StringComparison.Ordinal)
-        ? endpoint.TrimEnd('/') : "http://" + endpoint.TrimEnd('/');
 
     private static bool IsConfigured(S3Options target) => target.GetConfiguredEndpoint() is not null;
 

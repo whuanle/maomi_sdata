@@ -64,6 +64,26 @@ public class ColdArchiveTests : IDisposable
         Assert.Single(metrics);
     }
 
+    [Fact]
+    public async Task SchemaReconcilerAddsNullableEndpointWithoutAttributingHistory()
+    {
+        _dbContext.ColdArchives.Add(new ColdArchiveEntity
+        {
+            Domain = "logs", Day = "20200101", ObjectKey = "s3://fixture-bucket/logs/history.parquet", RowCount = 1,
+            ArchivedTime = DateTimeOffset.UtcNow,
+        });
+        await _dbContext.SaveChangesAsync();
+        _dbContext.ChangeTracker.Clear();
+        await _dbContext.Database.ExecuteSqlRawAsync("ALTER TABLE \"ColdArchives\" DROP COLUMN \"s3_endpoint_key\"");
+
+        SchemaReconciler.Apply(_dbContext, NullLogger.Instance);
+        SchemaReconciler.Apply(_dbContext, NullLogger.Instance);
+
+        var history = await _dbContext.ColdArchives.SingleAsync();
+        Assert.Equal("s3://fixture-bucket/logs/history.parquet", history.ObjectKey);
+        Assert.Null(history.S3EndpointKey);
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {

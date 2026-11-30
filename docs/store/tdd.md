@@ -53,6 +53,7 @@
 | @STORE-ARCH6 | 同 @STORE-COLD-E2E（MinIO 集成窗） | e2e 待集成窗（T518） |
 | @STORE-ARCH12/14 | `ArchiveTests.Archive_ShardPlan_LocalAlwaysS3WhenConfigured`、`Archive_UsesRuntimeS3OverrideForObjectKeys`、`Archive_DualWrite_S3Failure_FailsWholeBatch` | 通过（2026-11-22，冷备双写并存：分片计划纯函数、运行时双目的地覆盖、S3 不可达时全有或全无失败语义与本地先行落盘） |
 | @STORE-ARCH13 | 同 @STORE-COLD-E2E（MinIO 集成窗） | e2e 待集成窗（真实 S3 双写一致性；本地侧行为已由 ARCH12/14 覆盖） |
+| @STORE-ARCH15 | `S3ReadReloadTests` 的归档与保留用例、`ColdArchiveTests.SchemaReconcilerAddsNullableEndpointWithoutAttributingHistory` | 真实 DuckDB Parquet、SQLite 和受控 S3 HTTP 端点覆盖配置应用、在途归档、重启、旧库加列、主文件与索引删除 |
 | @STORE-COLD7 | `TableResolverTests.Resolve_DualWriteShard_PrefersLocalOverS3`、`Resolve_S3OnlyShard_StillResolvesS3Path` | 通过（2026-11-22，双写分片本地优先去重防重复扫描 + S3-only 历史分片兼容） |
 | @STORE-MQ5 | `MqRetryNotificationTests.QueueCooldownSurvivesWorkerRestartAndStageChanges`、`NotificationSchemaTests` | 冷却持久化/阶段去重/失败预算/渠道停用及旧库补表通过（2026-11-20）；无真实通知外发 |
 | @STORE-MQ4 | `MqPersistenceTests`（旧表重复补列、诊断往返、writer 安全故障与恢复） | 通过（2026-11-19，消费存储专项 5/5） |

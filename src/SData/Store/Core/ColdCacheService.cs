@@ -134,9 +134,12 @@ public sealed class ColdCacheService : BackgroundService
     /// 失效并删除缓存文件（保留策略删除归档对象后调用，防止超期数据经缓存继续可读）.
     /// </summary>
     /// <param name="objectKey">归档对象键.</param>
-    public void Invalidate(string objectKey)
+    public void Invalidate(string objectKey) => Invalidate(objectKey, null);
+
+    internal void Invalidate(string objectKey, string? s3EndpointKey)
     {
-        if (GetCacheIdentity(objectKey) is not { } identity)
+        if (GetCacheIdentity(objectKey) is not { } identity ||
+            (s3EndpointKey is not null && s3EndpointKey != S3SecretBuilder.GetEndpointKey(identity.Source)))
         {
             return;
         }

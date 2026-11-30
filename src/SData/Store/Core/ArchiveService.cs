@@ -173,14 +173,8 @@ public class ArchiveService : BackgroundService
         {
             var dayString = FormatDay(day);
             var emptyRows = new List<(string ObjectKey, long RowCount)> { (BatchObjectKey(LocalArchiveKey(domain, dayString), batchId), 0L) };
-            var emptyS3Key = S3ArchiveKey(domain, dayString, _settingsProvider.GetS3());
-            if (emptyS3Key != null)
-            {
-                emptyRows.Add((BatchObjectKey(emptyS3Key, batchId), 0L));
-            }
-
             using var handoff = await _connectionManager.ChangeSourcesAsync(cancellationToken);
-            await SaveLedgerRowsAsync(domain, day, emptyRows, cancellationToken);
+            await SaveLedgerRowsAsync(domain, day, emptyRows, null, cancellationToken);
             _connectionManager.HidePublishedSnapshot(table);
             await _connectionManager.DropTableAsync(table, cancellationToken);
             return 0;
@@ -192,6 +186,11 @@ public class ArchiveService : BackgroundService
         var plan = BuildShardPlan(domain, day, s3);
         var ledgerRows = new List<(string ObjectKey, long RowCount)>();
         var shardTotal = 0;
+        var s3EndpointKey = S3SecretBuilder.GetEndpointKey(s3.GetConfiguredEndpoint());
+        // 配置变更等待本冻结批次完成，确保主文件校验、sidecar 和台账属于同一端点。
+        using var routeLease = plan.Any(shard => shard.S3Key is not null)
+            ? await _connectionManager.LockS3ArchiveRouteAsync(s3EndpointKey, s3.Bucket, cancellationToken)
+            : null;
 
         foreach (var (shardName, localKey, s3Key) in plan)
         {
@@ -264,7 +263,7 @@ public class ArchiveService : BackgroundService
 
         using (await _connectionManager.ChangeSourcesAsync(cancellationToken))
         {
-            await SaveLedgerRowsAsync(domain, day, ledgerRows, cancellationToken);
+            await SaveLedgerRowsAsync(domain, day, ledgerRows, s3EndpointKey, cancellationToken);
             _connectionManager.HidePublishedSnapshot(table);
             await _connectionManager.DropTableAsync(table, cancellationToken);
         }
@@ -420,9 +419,10 @@ public class ArchiveService : BackgroundService
     /// <param name="domain">数据域.</param>
     /// <param name="day">天.</param>
     /// <param name="rows">(对象键, 行数) 列表.</param>
+    /// <param name="s3EndpointKey">归档期间校验过的 S3 端点指纹.</param>
     /// <param name="cancellationToken">取消.</param>
     /// <returns>Task.</returns>
-    private async Task SaveLedgerRowsAsync(DataDomain domain, DateTimeOffset day, List<(string ObjectKey, long RowCount)> rows, CancellationToken cancellationToken)
+    private async Task SaveLedgerRowsAsync(DataDomain domain, DateTimeOffset day, List<(string ObjectKey, long RowCount)> rows, string? s3EndpointKey, CancellationToken cancellationToken)
     {
         await using var scope = _scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
@@ -436,6 +436,7 @@ public class ArchiveService : BackgroundService
                 Domain = domainName,
                 Day = dayString,
                 ObjectKey = objectKey,
+                S3EndpointKey = objectKey.StartsWith("s3://", StringComparison.Ordinal) ? s3EndpointKey : null,
                 RowCount = rowCount,
                 ArchivedTime = DateTimeOffset.UtcNow,
             });
