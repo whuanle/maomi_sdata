@@ -211,7 +211,7 @@ public static class MqRuntime
         {
             topic.PersistenceWaits[token] = DateTimeOffset.UtcNow;
             topic.InFlight = topic.PersistenceWaits.Count;
-            topic.PersistenceSince = Earliest(topic.PersistenceWaits.Values);
+            topic.PersistenceSince = null;
         });
         return token;
     }
@@ -232,7 +232,7 @@ public static class MqRuntime
     {
         topic.PersistenceWaits.Remove(token);
         topic.InFlight = topic.PersistenceWaits.Count;
-        topic.PersistenceSince = Earliest(topic.PersistenceWaits.Values);
+        topic.PersistenceSince = null;
     }
 
     public static void ResetPending(long id)
@@ -545,7 +545,8 @@ public static class MqRuntime
         var stage = topic.InFlight > 0 || topic.PersistenceError ? "persist"
             : topic.PendingConfirmation > 0 || topic.Error != null ? "confirm"
             : topic.Blocked.Count > 0 ? "parse" : connection is "starting" or "error" ? "connecting" : "receive";
-        var stageSince = topic.InFlight > 0 ? topic.PersistenceSince
+        // Tracked waits invalidate this value; snapshot and sampling reads share the recomputed timestamp.
+        var stageSince = topic.InFlight > 0 ? (topic.PersistenceSince ??= Earliest(topic.PersistenceWaits.Values))
             : topic.PendingConfirmation > 0 ? topic.ConfirmationSince : blockedSince;
         IReadOnlyList<MqFailureItem> failures = topic.Failures.Count == 0
             ? Array.Empty<MqFailureItem>()

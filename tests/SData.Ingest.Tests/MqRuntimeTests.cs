@@ -111,6 +111,79 @@ public class MqRuntimeTests
     }
 
     [Fact]
+    public void PersistenceDiagnosticsAdvanceAfterTheOldestWaitEnds()
+    {
+        const long id = 8_500_000_000_000_000_002;
+        MqRuntime.Start(id, [("logs", "exact")]);
+        MqRuntime.Connected(id);
+        try
+        {
+            var first = MqRuntime.BeginPersistence(id, "logs", "exact");
+            var firstStart = Assert.IsType<DateTimeOffset>(ReadDiagnostics().StageSince);
+            Assert.True(SpinWait.SpinUntil(() => DateTimeOffset.UtcNow > firstStart, TimeSpan.FromSeconds(1)));
+            var second = MqRuntime.BeginPersistence(id, "logs", "exact");
+            var third = MqRuntime.BeginPersistence(id, "logs", "exact");
+            Assert.Equal(("persist", 3, firstStart), ReadDiagnostics());
+
+            MqRuntime.EndPersistence(id, "logs", "exact", third);
+            Assert.Equal(("persist", 2, firstStart), ReadDiagnostics());
+
+            MqRuntime.EndPersistence(id, "logs", "exact", first);
+            var remaining = ReadDiagnostics();
+            Assert.Equal("persist", remaining.Stage);
+            Assert.Equal(1, remaining.Pending);
+            Assert.True(remaining.StageSince > firstStart);
+
+            MqRuntime.EndPersistence(id, "logs", "exact", second);
+            Assert.Equal(("receive", 0, (DateTimeOffset?)null), ReadDiagnostics());
+        }
+        finally { MqRuntime.Remove(id); }
+
+        (string Stage, int Pending, DateTimeOffset? StageSince) ReadDiagnostics()
+        {
+            var topic = Assert.Single(MqRuntime.Snapshot().Single(item => item.InstanceId == id).Topics);
+            var samples = new List<(MqConsumptionRecord Record, MqConsumptionDiagnostics Diagnostics)>();
+            MqRuntime.CaptureConsumption(DateTimeOffset.UtcNow, samples);
+            var sample = Assert.Single(samples, item => item.Record.InstanceId == id).Diagnostics;
+            var status = (topic.Stage, topic.PendingPersistence, topic.StageSince);
+            Assert.Equal(status, (sample.Stage, sample.PendingPersistence, sample.StageSince));
+            return status;
+        }
+    }
+
+    [Fact]
+    public void LegacyPersistenceDeltaPreservesStageTimeUntilTrackedWaitsReplaceIt()
+    {
+        const long id = 8_500_000_000_000_000_003;
+        MqRuntime.Start(id, [("logs", "exact")]);
+        MqRuntime.Connected(id);
+        try
+        {
+            MqRuntime.Persisting(id, "logs", "exact", 2);
+            var legacyStart = Assert.IsType<DateTimeOffset>(CurrentTopic().StageSince);
+            MqRuntime.Persisting(id, "logs", "exact", -1);
+            Assert.Equal((1, legacyStart), (CurrentTopic().PendingPersistence, CurrentTopic().StageSince));
+
+            Assert.True(SpinWait.SpinUntil(() => DateTimeOffset.UtcNow > legacyStart, TimeSpan.FromSeconds(1)));
+            var tracked = MqRuntime.BeginPersistence(id, "logs", "exact");
+            var current = CurrentTopic();
+            Assert.Equal(1, current.PendingPersistence);
+            Assert.True(current.StageSince > legacyStart);
+
+            MqRuntime.Persisting(id, "logs", "exact", 1);
+            var mixed = CurrentTopic();
+            Assert.Equal((2, current.StageSince), (mixed.PendingPersistence, mixed.StageSince));
+            MqRuntime.EndPersistence(id, "logs", "exact", tracked);
+            var released = CurrentTopic();
+            Assert.Equal(0, released.PendingPersistence);
+            Assert.Null(released.StageSince);
+        }
+        finally { MqRuntime.Remove(id); }
+
+        MqTopicRuntimeItem CurrentTopic() => Assert.Single(MqRuntime.Snapshot().Single(item => item.InstanceId == id).Topics);
+    }
+
+    [Fact]
     public void UnknownJsonPreservesOriginalBodyAndReportsFailure()
     {
         const string json = """{"message":"must not disappear"}""";
