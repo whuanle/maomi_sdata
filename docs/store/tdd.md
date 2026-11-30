@@ -74,4 +74,5 @@
 | @STORE-COLD16 | `S3ReadReloadTests` 的三组并发探测及两个取消用例 | 真实 DuckDB 与回环 S3 验证八路并发命中、空桶和拒绝访问，覆盖等候取消、探测取消及双向切换 |
 | @STORE-COLD17 | `MissingLocalArchiveUsesItsS3Replica`、`MissingLocalArchiveRejectsUnmatchedS3Replica` | 实际 Parquet 验证本地缺盘、S3 回源、本地恢复、历史台账兼容，以及端点、日期和行数不匹配时排除副本 |
 | @STORE-COLD18 | `ColdLedgerWindowHonorsUtcBoundsAndDomainPresence`、`PublishedFrozenBatchUsesVisibleLedgerOutsideQueryWindow` | 实际 SQLite 与 DuckDB 验证跨 UTC 午夜、右边界、全域台账兜底资格、保留隐藏及窗外已发布冻结批次 |
+| @STORE-COLD19 | `DuckDbArchiveCatalogTests` | 实际 DuckDB 覆盖指标物理表、日志及链路视图的冻结排序、边界、发布隐藏、重启恢复及删除，验证取消重试和伴生表删除失败时回滚 |
 | 四类归档、迟到补报、失败重试与重启恢复 | `ArchiveLifecycleTests.cs` + Store 全量；设置页/API 测试 | 2026-11-19：Store 153/153、Metrics 46/46，前端相关 7/7，前端构建通过；未重启部署新后端，真实 S3 四类验收待部署 |
