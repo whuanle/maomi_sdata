@@ -33,6 +33,7 @@ metrics_{day}（name/ts/value/labels/kind）和 metrics_rollup_5m/1h（C6）。�
 
 - .NET PromQL 标签比较先将缺失值统一为空字符串，历史无效 JSON 或非对象当作无标签处理。正则用 RE2 整值匹配，点号默认可匹配换行。纯字面量用等值比较，最多八个纯字面量的析取使用绑定列表判断。[Prometheus 选择器](https://prometheus.io/docs/prometheus/latest/querying/basics/#time-series-selectors) · [DuckDB 正则函数](https://duckdb.org/docs/1.5/sql/functions/regular_expressions)
 - .NET PromQL 范围查询在单次请求内按完整标签键值集合索引响应序列。索引忽略属性枚举顺序，按序数比较名称及值。响应仍按序列第一次出现的顺序返回，点位继续按桶追加。
+- 批量读取原标签列时，单次请求最多以 4,096 个指标名和原标签字符串组合复用已注册的序列。其他原标签继续按完整标签集合注册，历史文本的等价标签组沿用同一个响应序列。独立分组投影按各自列读取。
 - 普通范围选择器在起点和步长与 DuckDB 微秒精度对齐时批量读取，每次最多 128 桶。SQL 按相对起点的桶号及原始标签分组，取样范围为半开区间。部分末桶使用实际结束时间。单桶和亚微秒边界沿用逐桶求值。[DuckDB 时间戳函数](https://duckdb.org/docs/1.5/sql/functions/timestamp#epoch_ustimestamp)
 - .NET PromQL 先按原标签文本压缩样本，再按规范化的顶层标签对象归并序列。选择器保留最新非空样本的时间，用它比较不同原标签组。rate 保留各组极值，在窗口计算前合并等价标签。历史无效 JSON、非对象、重复键及 NULL 标签保留原先的分组身份。[DuckDB 聚合函数](https://duckdb.org/docs/1.5/sql/functions/aggregates)
 - 显式正回看时长的 rate 在边界、步长和回看时长对齐到微秒时，每批计算最多 128 个窗口。SQL 按样本覆盖的桶号区间和原始标签预聚合最小值、最大值，再按桶合并极值。回看左边界截到请求起点，右边界排除，末桶使用实际结束时间。速率沿用 (最大值 − 最小值) / max(1, 回看时长的整数秒)。单桶、未指定正回看时长和亚微秒精度沿用逐桶求值。[DuckDB range 函数](https://duckdb.org/docs/1.5/sql/functions/list#range-functions) · [DuckDB UNNEST](https://duckdb.org/docs/1.5/sql/query_syntax/unnest)
