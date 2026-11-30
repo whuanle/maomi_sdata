@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -18,7 +19,7 @@ namespace SData.Store;
 /// 冻结批次独立归档；失败保留本地批次重试，迟到数据追加新批次，台账发布后清理热副本。
 /// 双写并存（本地磁盘冷备）：本地冷存目录（data/cold/{domain}/{day[_HH]}.parquet）恒有副本且与 S3 桶内结构同构，
 /// 配置 S3 时每分片追写 s3:// 副本并各落一行台账；未配置 S3 时仅本地（与 T510 查询通配兼容）。
-/// 任一目的地失败整轮失败不落台账（全有或全无），下轮覆盖半写重试.
+/// 任一目的地失败时该批次不落台账（全有或全无），下轮覆盖半写重试.
 /// </summary>
 public class ArchiveService : BackgroundService
 {
@@ -74,7 +75,7 @@ public class ArchiveService : BackgroundService
                 await Task.Delay(TickInterval, stoppingToken);
                 await RunOnceAsync(stoppingToken);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
             }
@@ -99,6 +100,7 @@ public class ArchiveService : BackgroundService
         {
             using var maintenanceLease = await _connectionManager.LockMaintenanceAsync(cancellationToken);
             var archived = 0;
+            List<Exception>? failures = null;
             var today = new DateTimeOffset(DateTimeOffset.UtcNow.UtcDateTime.Date, TimeSpan.Zero);
             foreach (var (domain, prefix) in Domains)
             {
@@ -110,29 +112,50 @@ public class ArchiveService : BackgroundService
 
                 // 冻结批次先恢复，完成后再处理迟到数据重建的热表。
                 var cutoff = today.AddDays(-hotDays);
+                HashSet<DateTimeOffset>? failedDays = null;
                 foreach (var candidate in _connectionManager.GetManagedTables(prefix).OrderByDescending(TimeTables.IsArchive))
                 {
-                    var table = candidate;
-                    var day = TimeTables.ParseDay(table);
-                    if (day == null || day.Value > cutoff)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (TimeTables.ParseDay(candidate) is not { } day || day > cutoff || failedDays?.Contains(day) == true)
                     {
                         continue;
                     }
 
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (!TimeTables.IsArchive(table))
+                    var table = candidate;
+                    try
                     {
-                        table = await _connectionManager.FreezeDayAsync(prefix, day.Value, cancellationToken);
-                        if (table == null)
+                        if (!TimeTables.IsArchive(table))
                         {
-                            continue;
+                            table = await _connectionManager.FreezeDayAsync(prefix, day, cancellationToken);
+                            if (table == null)
+                            {
+                                continue;
+                            }
                         }
-                    }
 
-                    var archivedRows = await ArchiveAsync(domain, table, day.Value, cancellationToken);
-                    _connectionManager.RecordArchiveRows(archivedRows);
-                    archived++;
+                        var archivedRows = await ArchiveAsync(domain, table, day, cancellationToken);
+                        _connectionManager.RecordArchiveRows(archivedRows);
+                        archived++;
+                    }
+                    catch (Exception exception)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        (failedDays ??= []).Add(day);
+                        (failures ??= []).Add(exception);
+                        _logger.LogWarning("Archive candidate failed for {Domain} on {Day:yyyy-MM-dd} ({Table})", domain, day, table);
+                    }
                 }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (failures is { Count: 1 })
+            {
+                ExceptionDispatchInfo.Throw(failures[0]);
+            }
+
+            if (failures is not null)
+            {
+                throw new AggregateException("Several archive candidates failed.", failures);
             }
 
             return archived;
@@ -238,7 +261,7 @@ public class ArchiveService : BackgroundService
             }
 
             // 词项索引 sidecar（T518）：本地镜像（查询候选天裁剪零网络）恒建；S3 配置时对 s3:// 分片追建远端索引。
-            // 在落台账之前构建——失败则整轮归档失败（不落台账），下一轮覆盖重试，保持幂等语义
+            // 在落台账之前构建。该批次失败时下轮覆盖重试，保持幂等语义。
             if (domain == DataDomain.Logs)
             {
                 var idxMirror = ColdTermIndex.LocalMirrorPath(DomainName(domain), batchId + "_" + shardName);
