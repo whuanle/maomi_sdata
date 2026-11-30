@@ -654,6 +654,30 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     /// <inheritdoc/>
     IReadOnlyList<string> IStoreInfo.GetTableNames(string prefix) => GetManagedTables(prefix);
 
+    /// <inheritdoc/>
+    IReadOnlyList<int> IStoreInfo.CountTablesByPrefix(IReadOnlyList<string> prefixes)
+    {
+        if (prefixes.Count == 0)
+        {
+            return [];
+        }
+
+        var inputs = prefixes as string[] ?? prefixes.ToArray();
+        var counts = new int[inputs.Length];
+        foreach (var name in _tables.Keys)
+        {
+            for (var i = 0; i < inputs.Length; i++)
+            {
+                if (name.StartsWith(inputs[i], StringComparison.Ordinal))
+                {
+                    counts[i]++;
+                }
+            }
+        }
+
+        return counts;
+    }
+
     /// <summary>
     /// 统计表行数.
     /// </summary>

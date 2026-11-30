@@ -20,6 +20,8 @@ public class QueryStatusCommandHandler : IRequestHandler<QueryStatusCommand, Sta
         (TimeTables.IotPrefix, "iot"),
     ];
 
+    private static readonly string[] DomainPrefixes = Domains.Select(domain => domain.Prefix).ToArray();
+
     private readonly IIngestBuffer _buffer;
     private readonly IStoreInfo _storeInfo;
     private readonly SystemOptions _systemOptions;
@@ -68,15 +70,16 @@ public class QueryStatusCommandHandler : IRequestHandler<QueryStatusCommand, Sta
             response.Tuning = _tuning.Snapshot;
         }
 
+        var tableCounts = request.IncludeDetails ? _storeInfo.CountTablesByPrefix(DomainPrefixes) : null;
         var today = DateTimeOffset.UtcNow;
         var todayTables = new (string Name, string TableName)[Domains.Length];
         for (var i = 0; i < Domains.Length; i++)
         {
             var (prefix, name) = Domains[i];
             todayTables[i] = (name, TimeTables.Name(prefix, today));
-            if (request.IncludeDetails)
+            if (tableCounts is not null)
             {
-                response.TableCounts[name] = _storeInfo.GetTableNames(prefix).Count;
+                response.TableCounts[name] = tableCounts[i];
             }
         }
 

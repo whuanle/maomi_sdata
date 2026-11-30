@@ -91,6 +91,7 @@ public class MonitorControllerTests
 
             Assert.Equal(1, store.CountCalls);
             Assert.Equal(0, store.ListCalls);
+            Assert.Equal(0, store.BatchCalls);
             foreach (var (domain, count) in store.Rows)
             {
                 Assert.Contains(FormattableString.Invariant($"sdata_today_rows{{domain=\"{domain}\"}} {count}\n"), metrics, StringComparison.Ordinal);
@@ -103,7 +104,8 @@ public class MonitorControllerTests
             var status = await controller.Status(CancellationToken.None);
 
             Assert.Equal(2, store.CountCalls);
-            Assert.Equal(4, store.ListCalls);
+            Assert.Equal(0, store.ListCalls);
+            Assert.Equal(1, store.BatchCalls);
             Assert.Equal(4, status.TableCounts.Count);
             Assert.All(status.TableCounts.Values, count => Assert.Equal(2, count));
             Assert.Equal(store.Rows, status.TodayRows);
@@ -130,6 +132,7 @@ public class MonitorControllerTests
         public Dictionary<string, long> Rows { get; } = new() { ["logs"] = 35, ["traces"] = 20, ["metrics"] = 15, ["iot"] = 10 };
         public int CountCalls { get; private set; }
         public int ListCalls { get; private set; }
+        public int BatchCalls { get; private set; }
 
         public Task<long> CountTableAsync(string tableName, CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
@@ -144,6 +147,13 @@ public class MonitorControllerTests
         {
             ListCalls++;
             return [$"{prefix}20261130", $"{prefix}20261129"];
+        }
+
+        public IReadOnlyList<int> CountTablesByPrefix(IReadOnlyList<string> prefixes)
+        {
+            BatchCalls++;
+            Assert.Equal([TimeTables.LogsPrefix, TimeTables.TracesPrefix, TimeTables.MetricsPrefix, TimeTables.IotPrefix], prefixes);
+            return [2, 2, 2, 2];
         }
     }
 

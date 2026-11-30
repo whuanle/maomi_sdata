@@ -5,6 +5,7 @@
 | 场景 | 验证物 | 结果（日期） |
 |---|---|---|
 | @STORE-PF21 | `IngestBufferBudgetTests` | 2026-11-29：定向 2/2，覆盖写入后原额释放以及条数不足时的整批拒绝 |
+| @STORE-PF22 | `ManagedTableCountTests.PrefixCounts_MatchManagedTablesBeforeAndAfterDroppingAView` | 2026-11-30 本地与 154 的真实 DuckDB 均通过，覆盖旧宽表、归档与日视图、删除、大小写、重复和重叠前缀 |
 | @STORE-CACHE1 | `CachedQueryDslExecutorTests` | 2026-11-29：定向 2/2 通过，覆盖固定范围复用、滚动范围隔离与列式响应 |
 | @STORE-PF01 写入与维护观测 | `RollupTests.Backfill_Idempotent_Window`、`RollupRetention_RemovesExpiredBucketsButKeepsBoundaryAndPermanent`、`ArchiveTests.Archive_Idempotent_LedgerAndDrop`、`Retention_ThreeSegments_DropsOnlyArchivedExpired`、`LegacyMode_DropsDirectly_WithoutLedger` | 2026-11-21：Store Rollup/归档/保留定向测试 14/14；验证写/查/源/表锁、摄取阶段、rollup/归档/保留耗时及行/工作量计数器；Monitor 输出测试另 22 通过、1 平台跳过 |
 | @STORE-PF07 源切换独占锁持有时间与锁外冷对象删除 | `RollupTests.SourceSwitchLease_RecordsHoldDuration`、`ArchiveTests.Retention_ExpiredObjectDelete_DoesNotHoldSourceLockAndRetries`、`MonitorControllerTests.Metrics_ReportsGcAndAvailableStorageSamples` | 2026-11-21：持锁期间可观测；阻塞对象删除时新查询无需等待，删除目标在台账候选中暂时隐藏；故障后对象与台账恢复可见，第二轮重试清理成功。归档/保留类 17/17；p99 性能分布仍待 PF02/PF03 对照 |

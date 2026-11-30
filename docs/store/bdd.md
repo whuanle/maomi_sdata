@@ -4,6 +4,12 @@
 
 Feature: DuckDB 观测数据存储
 
+  @STORE-PF22 @auto:xunit
+  Scenario: 批量目录计数与单前缀枚举口径一致
+    Given 管理目录包含旧物理表、新日视图和归档视图
+    When 同时统计多个区分大小写的前缀并在删除日视图后重查
+    Then 每项与该前缀独立枚举的数量一致，重复和重叠前缀各自计数
+
   @STORE-PF04 @auto:xunit
   Scenario: Rollup 仅重算前进水位附近固定迟到窗口内的桶
     Given 首轮回填已将水位写入 DuckDB，随后 DuckDB 连接管理器重启且水位前固定迟到窗口（10 分钟）内的桶又收到迟到指标
