@@ -45,6 +45,7 @@ public sealed class ColdCacheSettingsTests
     {
         using var fixture = new CacheFixture();
         var settings = fixture.CreateSettings();
+        await fixture.WarmAsync(settings);
         using var cache = fixture.CreateCache(settings);
         Assert.NotNull(cache.TryGetLocalPath(CacheFixture.ObjectKey));
 
@@ -88,7 +89,7 @@ public sealed class ColdCacheSettingsTests
 
     private sealed class CacheFixture : IDisposable
     {
-        public const string ObjectKey = "s3://fixture/logs/fixture.parquet";
+        public const string ObjectKey = "data/cold/logs/fixture.parquet";
 
         private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("sdata-cold-setting-");
         private readonly string _previousRoot = AppConst.ContentRoot;
@@ -103,8 +104,9 @@ public sealed class ColdCacheSettingsTests
             using var scope = _services.CreateScope();
             scope.ServiceProvider.GetRequiredService<DatabaseContext>().Database.EnsureCreated();
 
-            var cache = _directory.CreateSubdirectory(Path.Combine("data", "cache", "cold", "logs"));
-            File.WriteAllText(Path.Combine(cache.FullName, "fixture.parquet"), "fixture");
+            var source = Path.Combine(_directory.FullName, ObjectKey);
+            Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+            File.WriteAllText(source, "fixture");
             AppConst.ContentRoot = _directory.FullName;
         }
 
@@ -118,6 +120,25 @@ public sealed class ColdCacheSettingsTests
 
         public ColdCacheService CreateCache(ISystemSettingsProvider settings) =>
             new(settings, new TuningState(), new LocalObjectStore(), NullLogger<ColdCacheService>.Instance);
+
+        public async Task WarmAsync(ISystemSettingsProvider settings)
+        {
+            using var cache = CreateCache(settings);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await cache.StartAsync(timeout.Token);
+            try
+            {
+                cache.Warm(ObjectKey);
+                while (cache.TryGetLocalPath(ObjectKey) is null)
+                {
+                    await Task.Delay(10, timeout.Token);
+                }
+            }
+            finally
+            {
+                await cache.StopAsync(CancellationToken.None);
+            }
+        }
 
         public void Dispose()
         {
