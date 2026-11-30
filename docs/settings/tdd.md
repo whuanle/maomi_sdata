@@ -34,6 +34,7 @@
 |---|---|---|
 | provider 合并语义：文件回退 / 覆盖生效 / 脏 JSON 回退 / 压缩白名单回退 | `tests/SData.Store.Tests/SettingsTests.cs`（6 用例） | 通过（2026-11-16） |
 | @SET-S3/S5 掩码语义 + 立即应用 SECRET | `SettingsTests.SaveS3_MaskedSecret_KeepsStoredSecret`、`SaveS3_MissingSecret_WhenEnabled_BadRequest` | 通过（2026-11-16） |
+| @SET-S57 | `S3ReadReloadTests` | SQLite 保存处理器、AWS SDK 和两个本地 HTTP 对端验证端点热切换、凭据轮换、旧请求完成及删除保护 |
 | @SET-S6/S7 运行时覆盖进入归档/保留 | `ArchiveTests.Archive_UsesRuntimeRetentionOverride`（文件 cold=0 → 覆盖后立即归档）、`Archive_UsesRuntimeCompressionOverride`（parquet_metadata 断言 ZSTD）、`Archive_UsesRuntimeS3OverrideForObjectKey` | 通过（2026-11-16） |
 | 原归档/保留行为无回归（幂等/三段/旧形态） | `ArchiveTests` 原有 3 用例 + 全套 `dotnet test tests/SData.Store.Tests`（74/74） | 通过（2026-11-16） |
 | @SET-S1 卡片渲染 + 掩码占位 | `ui/src/pages/settings/__tests__/SettingsPage.test.tsx`（5 用例：admin 卡片/非 admin 隐藏/S3 掩码保存/连接测试/压缩保存） | 通过（2026-11-16） |
