@@ -123,23 +123,18 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             return;
         }
 
-        foreach (var id in _retryRequests.Keys.ToList())
+        var stopping = RequestConsumerStops(desired);
+        foreach (var (id, (instance, fingerprint)) in desired)
         {
-            if (!desired.ContainsKey(id)) { _retryRequests.TryRemove(id, out _); continue; }
-            await ShutdownConsumerAsync(id, "管理员立即重试");
-            if (!_running.ContainsKey(id)) _retryRequests.TryRemove(id, out _);
+            if (!_running.ContainsKey(id))
+            {
+                LaunchConsumer(id, instance, fingerprint);
+            }
         }
 
-        foreach (var id in _running.Keys.ToList())
+        if (stopping is not null)
         {
-            var current = _running[id];
-            if (desired.TryGetValue(id, out var target) && target.Fingerprint.AsSpan().SequenceEqual(current.Fingerprint)
-                && !current.Task.IsCompleted && !current.Cts.IsCancellationRequested)
-            {
-                continue;
-            }
-
-            await ShutdownConsumerAsync(id, desired.ContainsKey(id) ? "配置变更或任务结束" : "实例已删除或停用");
+            await CompleteConsumerStopsAsync(stopping, desired);
         }
 
         var retainedIds = configured.Select(instance => instance.Id).ToHashSet();
@@ -148,16 +143,6 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
 
         foreach (var instance in configured.Where(x => !desired.ContainsKey(x.Id) && !_running.ContainsKey(x.Id)))
             MqRuntime.SetState(instance.Id, instance.Enabled ? "error" : "disabled", instance.Enabled ? "消费配置不完整或解析规则无效" : null);
-
-        foreach (var (id, (instance, fingerprint)) in desired)
-        {
-            if (_running.ContainsKey(id))
-            {
-                continue;
-            }
-
-            LaunchConsumer(id, instance, fingerprint);
-        }
     }
 
     /// <summary>
@@ -263,56 +248,112 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
         _logger.LogInformation("MQ 消费者已启动（实例={Name}，类型={Type}，topics={Topics}）", instance.Name, instance.Type, string.Join(",", ValidTopics(instance).Select(t => t.Name)));
     }
 
-    private async Task ShutdownConsumerAsync(long id, string reason)
+    private Dictionary<Task, ConsumerStop>? RequestConsumerStops(
+        Dictionary<long, (MqInstanceOptions Instance, byte[] Fingerprint)> desired)
     {
-        if (!_running.TryGetValue(id, out var handle))
+        foreach (var id in _retryRequests.Keys)
         {
-            return;
+            if (!desired.ContainsKey(id) || !_running.ContainsKey(id))
+            {
+                _retryRequests.TryRemove(id, out _);
+            }
         }
 
-        handle.Cts.Cancel();
-        if (await Task.WhenAny(handle.Task, Task.Delay(ShutdownGrace)) != handle.Task)
+        Dictionary<Task, ConsumerStop>? stopping = null;
+        foreach (var (id, handle) in _running)
         {
-            _logger.LogWarning("MQ 消费者尚未退出，延后重建（{Reason}）", reason);
-            return;
+            var configured = desired.TryGetValue(id, out var target);
+            var retry = configured && _retryRequests.ContainsKey(id);
+            if (!retry && configured && target.Fingerprint.AsSpan().SequenceEqual(handle.Fingerprint)
+                && !handle.ConsumerTask.IsCompleted && !handle.Cts.IsCancellationRequested)
+            {
+                continue;
+            }
+
+            var reason = retry ? "管理员立即重试" : configured ? "配置变更或任务结束" : "实例已删除或停用";
+            (stopping ??= []).Add(handle.RequestStop(), new(id, handle, reason, retry));
         }
 
+        return stopping;
+    }
+
+    private async Task CompleteConsumerStopsAsync(Dictionary<Task, ConsumerStop> stopping,
+        Dictionary<long, (MqInstanceOptions Instance, byte[] Fingerprint)> desired)
+    {
+        using var timer = new CancellationTokenSource();
+        var deadline = Task.Delay(ShutdownGrace, timer.Token);
         try
         {
-            await handle.Task;
+            while (stopping.Count != 0)
+            {
+                var finished = await Task.WhenAny(stopping.Keys.Append(deadline));
+                foreach (var (completion, stop) in stopping)
+                {
+                    if (completion.IsCompleted)
+                    {
+                        stopping.Remove(completion);
+                        CompleteConsumerStop(stop, completion, desired);
+                    }
+                }
+
+                if (finished == deadline)
+                {
+                    break;
+                }
+            }
         }
-        catch (Exception exception)
+        finally
         {
-            _logger.LogDebug(exception, "MQ 消费者退出");
+            timer.Cancel();
         }
 
-        _running.Remove(id);
-        MqRuntime.SetState(id, "stopped");
-        handle.Cts.Dispose();
-        _logger.LogInformation("MQ 消费者已停止（{Reason}）", reason);
+        foreach (var stop in stopping.Values)
+        {
+            _logger.LogWarning("MQ 消费者尚未退出，延后重建（实例={InstanceId}，{Reason}）", stop.Id, stop.Reason);
+        }
+    }
+
+    private void CompleteConsumerStop(ConsumerStop stop, Task completion,
+        Dictionary<long, (MqInstanceOptions Instance, byte[] Fingerprint)> desired)
+    {
+        if (completion.IsFaulted)
+        {
+            _logger.LogDebug(completion.Exception, "MQ 消费者退出（实例={InstanceId}）", stop.Id);
+        }
+
+        _running.Remove(stop.Id);
+        if (stop.Retry)
+        {
+            _retryRequests.TryRemove(stop.Id, out _);
+        }
+
+        MqRuntime.SetState(stop.Id, "stopped");
+        stop.Handle.Cts.Dispose();
+        _logger.LogInformation("MQ 消费者已停止（{Reason}）", stop.Reason);
+        if (desired.TryGetValue(stop.Id, out var target))
+        {
+            LaunchConsumer(stop.Id, target.Instance, target.Fingerprint);
+        }
     }
 
     private async Task ShutdownAllAsync()
     {
         var handles = _running.Values.ToList();
         _running.Clear();
-        foreach (var handle in handles)
-        {
-            handle.Cts.Cancel();
-        }
-
         if (handles.Count == 0)
         {
             return;
         }
 
         // 有界等待消费者退出；超时不阻塞宿主停机（消费循环会随取消令牌自行结束）
-        var allStopped = Task.WhenAll(handles.Select(h => h.Task));
+        var allStopped = Task.WhenAll(handles.Select(handle => handle.RequestStop()));
         await Task.WhenAny(allStopped, Task.Delay(ShutdownGrace));
     }
 
     private sealed record SavedConfiguration(object Revision, List<MqInstanceOptions> Configured,
         Dictionary<long, (MqInstanceOptions Instance, byte[] Fingerprint)> Desired);
+
+    private readonly record struct ConsumerStop(long Id, ConsumerHandle Handle, string Reason, bool Retry);
 
     /// <summary>
     /// 单实例运行态：配置指纹 + 消费任务 + 取消令牌.
@@ -321,8 +362,12 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     {
         public byte[] Fingerprint { get; } = fingerprint;
 
-        public Task Task { get; } = task;
+        private Task? _stop;
+
+        public Task ConsumerTask { get; } = task;
 
         public CancellationTokenSource Cts { get; } = cts;
+
+        public Task RequestStop() => _stop ??= Task.WhenAll(ConsumerTask, Cts.CancelAsync());
     }
 }
