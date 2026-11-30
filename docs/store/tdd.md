@@ -37,6 +37,7 @@
 | @STORE-COLD3 | `TableResolverTests.Resolve_Keyword_PrunesColdFilesByTermIndex` | 通过（2026-11-16，T516） |
 | @STORE-COLD4 | `TableResolverTests.Resolve_ConfiguredUnreachable_FailOpenSkipsColdGlob` | 通过（2026-11-17；原 `Resolve_Configured_EmitsDomainGlob` 按验存 fail-open 语义重写）。零命中分支与验存异常分支共用同一跳过逻辑；真桶空桶验证归入 sop 冷存储对接清单第 3 步（e2e 窗） |
 | @STORE-COLD6 | `TableResolverTests.Resolve_ProbeBroken_CircuitSkipsRepeatProbesWithinWindow` | 通过（2026-11-17；验存探测按窗口缓存 + 异常熔断，修复 S3 故障时逐查询付探测延迟导致搜索页极慢） |
+| @STORE-COLD8/COLD9 | `TableResolverTests` | 2026-11-29：解析回归 12/12 通过，覆盖小时边界、旧台账兼容及裁剪后预热 |
 | @STORE-COLD5 | `StoreInitializerTests.Start_PersistedS3Override_RebuildsRuntimeSecret` + `Start_NoS3_NoSecretCreated` | 通过（2026-11-17；修复设置页 S3 配置重启后 DuckDB SECRET 丢失 → 查询走默认 AWS 端点报 NoSuchBucket） |
 | @STORE-ARCH6 | 同 @STORE-COLD-E2E（MinIO 集成窗） | e2e 待集成窗（T518） |
 | @STORE-ARCH12/14 | `ArchiveTests.Archive_ShardPlan_LocalAlwaysS3WhenConfigured`、`Archive_UsesRuntimeS3OverrideForObjectKeys`、`Archive_DualWrite_S3Failure_FailsWholeBatch` | 通过（2026-11-22，冷备双写并存：分片计划纯函数、运行时双目的地覆盖、S3 不可达时全有或全无失败语义与本地先行落盘） |

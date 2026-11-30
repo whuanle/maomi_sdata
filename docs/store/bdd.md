@@ -434,6 +434,18 @@ Feature: 冷存档与三段保留（T512，契约 C4/C5）
     Then 双写分片仅收录本地绝对路径（防同分片重复扫描出重复行），S3 行不触发缓存预热；
          S3-only 分片仍解析 s3:// 路径（缓存命中/直读+预热）
 
+  @STORE-COLD8 @auto:xunit
+  Scenario: 冷层小时分片按 UTC 半开窗口选择
+    Given 同一天包含相邻的标准小时归档及旧日归档
+    When 查询只覆盖一个小时或跨过整点
+    Then 只读相交的小时归档并保留当天的旧归档，起点包含、终点排除
+
+  @STORE-COLD9 @auto:xunit
+  Scenario: 预热仅处理查询保留的远端分片
+    Given 部分远端归档已由本地词项索引确认不匹配
+    When 执行带关键词的冷层查询
+    Then 仅剩余候选分片会排队预热
+
 ## 视图门面与 resource 去重（2026-11-23）
 
   @ST-RES1 @manual
