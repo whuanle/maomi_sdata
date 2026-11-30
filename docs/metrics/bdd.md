@@ -75,6 +75,13 @@ Feature: 指标查询
     Then 缺失标签参与空字符串匹配，正则覆盖完整值
     And 同名标签的多个条件同时生效，范围查询保留命中序列的每个桶
 
+  @METRICS-PROM5 @auto:xunit
+  Scenario: PromQL 范围查询按完整标签集合归入已有序列
+    Given 同一序列在不同时间桶的标签属性顺序不同，另有大小写、空值或标签集合不同的序列
+    When 执行 PromQL 范围查询
+    Then 标签集合相同的点进入同一条序列，各点保留原时间桶
+    And 序列按第一次出现的顺序返回
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列

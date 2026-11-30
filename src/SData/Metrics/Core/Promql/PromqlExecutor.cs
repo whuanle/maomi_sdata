@@ -76,6 +76,7 @@ public class PromqlExecutor : IPromqlExecutor
         // （Prometheus 语义：评估点 t 取 (t-range, t] 的样本，窗口可跨越 step 桶），其余表达式按桶窗口
         var safeStep = step.Value <= TimeSpan.Zero ? TimeSpan.FromSeconds(1) : step.Value;
         var rateLookback = RateLookback(node);
+        var seriesByMetric = new Dictionary<Dictionary<string, string>, PromqlSeries>(MetricLabelSetComparer.Instance);
         for (var bucket = from; bucket < to; bucket = bucket.Add(safeStep))
         {
             var bucketEnd = bucket.Add(safeStep) > to ? to : bucket.Add(safeStep);
@@ -100,10 +101,10 @@ public class PromqlExecutor : IPromqlExecutor
             var stamp = bucketEnd.AddMilliseconds(-1);
             foreach (var (metric, value) in bucketSeries)
             {
-                var existing = result.Result.FirstOrDefault(x => DictionaryEquals(x.Metric, metric));
-                if (existing == null)
+                if (!seriesByMetric.TryGetValue(metric, out var existing))
                 {
                     existing = new PromqlSeries { Metric = metric };
+                    seriesByMetric.Add(metric, existing);
                     result.Result.Add(existing);
                 }
 
@@ -195,8 +196,43 @@ public class PromqlExecutor : IPromqlExecutor
         }
     }
 
-    private static bool DictionaryEquals(Dictionary<string, string> left, Dictionary<string, string> right)
+    private sealed class MetricLabelSetComparer : IEqualityComparer<Dictionary<string, string>>
     {
-        return left.Count == right.Count && !left.Except(right).Any();
+        public static MetricLabelSetComparer Instance { get; } = new();
+
+        public bool Equals(Dictionary<string, string>? left, Dictionary<string, string>? right)
+        {
+            if (ReferenceEquals(left, right))
+            {
+                return true;
+            }
+
+            if (left == null || right == null || left.Count != right.Count)
+            {
+                return false;
+            }
+
+            foreach (var (name, value) in left)
+            {
+                if (!right.TryGetValue(name, out var otherValue) || !string.Equals(value, otherValue, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public int GetHashCode(Dictionary<string, string> labels)
+        {
+            // 先对每个键值对哈希，再以与枚举顺序无关的方式合并。
+            var hash = 0;
+            foreach (var (name, value) in labels)
+            {
+                hash = unchecked(hash + HashCode.Combine(name, value));
+            }
+
+            return HashCode.Combine(labels.Count, hash);
+        }
     }
 }
