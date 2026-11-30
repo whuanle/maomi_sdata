@@ -298,6 +298,101 @@ public class PromqlExecutorTests : IDisposable
         Assert.Equal([100d, 26d], topk.Result.Select(series => Assert.Single(series.Values).Value));
     }
 
+    [Theory]
+    [InlineData("topk", "bca")]
+    [InlineData("bottomk", "acb")]
+    public async Task RankedRange_TakesKPerBucketAcrossMidnight(string op, string expectedOrder)
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var from = midnight.AddSeconds(-2);
+        var to = from.AddMilliseconds(3500);
+        const string a = """{"host":"a"}""";
+        const string b = """{"host":"b"}""";
+        const string c = """{"host":"c"}""";
+        Insert("rank_fixture", from, 99, a);
+        Insert("rank_fixture", from.AddMilliseconds(500), 2, a);
+        Insert("rank_fixture", from, 10, b);
+        Insert("rank_fixture", from, 5, c);
+        Insert("rank_fixture", from.AddSeconds(1), 6, a);
+        Insert("rank_fixture", from.AddSeconds(1), 3, b);
+        Insert("rank_fixture", from.AddSeconds(1), 20, c);
+        Insert("rank_fixture", from.AddSeconds(3), 50, a);
+        Insert("rank_fixture", from.AddSeconds(3), 9, b);
+        Insert("rank_fixture", from.AddSeconds(3), 20, c);
+        Insert("rank_fixture", to, 1000, a);
+        var before = QueryCount();
+
+        var result = await _executor.ExecuteAsync($"{op}(2, rank_fixture)", from, to, TimeSpan.FromSeconds(1));
+
+        Assert.Equal(expectedOrder.Select(host => host.ToString()), result.Result.Select(series => series.Metric["host"]));
+        (string Host, int Bucket, double Value)[] expected = op == "topk"
+            ? [("b", 0, 10), ("c", 0, 5), ("c", 1, 20), ("a", 1, 6), ("a", 3, 50), ("c", 3, 20)]
+            : [("a", 0, 2), ("c", 0, 5), ("b", 1, 3), ("a", 1, 6), ("b", 3, 9), ("c", 3, 20)];
+        foreach (var series in result.Result)
+        {
+            var host = series.Metric["host"];
+            Assert.Equal(expected.Where(point => point.Host == host)
+                    .Select(point => ((point.Bucket == 3 ? to : from.AddSeconds(point.Bucket + 1)).AddMilliseconds(-1), point.Value)),
+                series.Values);
+        }
+
+        Assert.Equal(1, QueryCount() - before);
+    }
+
+    [Theory]
+    [InlineData("bucket", "right")]
+    [InlineData("value", "a")]
+    public async Task RankedQueries_SortBySamplesWhenProjectedLabelSharesAColumnName(string label, string expected)
+    {
+        var from = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        const string low = """{"bucket":"left","value":"z","host":"low"}""";
+        const string high = """{"bucket":"right","value":"a","host":"high"}""";
+        Insert("project_fixture", from, 10, low);
+        Insert("project_fixture", from, 20, high);
+        Insert("project_fixture", from.AddSeconds(1), 11, low);
+        Insert("project_fixture", from.AddSeconds(1), 21, high);
+        var expression = $"topk by ({label})(1, project_fixture)";
+
+        var instant = await _executor.ExecuteAsync(expression, from, from.AddSeconds(2), null);
+        var matrix = await _executor.ExecuteAsync(expression, from, from.AddSeconds(2), TimeSpan.FromSeconds(1));
+
+        var instantSeries = Assert.Single(instant.Result);
+        Assert.Equal(expected, instantSeries.Metric[label]);
+        Assert.Equal(21d, instantSeries.Value!.Value.Value);
+        var matrixSeries = Assert.Single(matrix.Result);
+        Assert.Equal(expected, matrixSeries.Metric[label]);
+        Assert.Single(matrixSeries.Metric);
+        Assert.Equal([20d, 21d], matrixSeries.Values.Select(point => point.Value));
+    }
+
+    [Theory]
+    [InlineData("topk", 2)]
+    [InlineData("bottomk", 2)]
+    [InlineData("topk", 0)]
+    public async Task RankedRange_RespectsKWithTiedSamples(string op, int count)
+    {
+        var from = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        string[] labels = ["""{"host":"a"}""", """{"host":"b"}""", """{"host":"c"}"""];
+        foreach (var set in labels)
+        {
+            Insert("ties_fixture", from, 5, set);
+            Insert("ties_fixture", from.AddSeconds(1), 5, set);
+        }
+
+        var result = await _executor.ExecuteAsync($"{op} without (host)({count}, ties_fixture)", from, from.AddSeconds(2), TimeSpan.FromSeconds(1));
+
+        Assert.All(result.Result, series => Assert.Contains(series.Metric["host"], new[] { "a", "b", "c" }));
+        var points = result.Result.SelectMany(series => series.Values).ToArray();
+        for (var bucket = 1; bucket <= 2; bucket++)
+        {
+            var stamp = from.AddSeconds(bucket).AddMilliseconds(-1);
+            Assert.Equal(count, points.Count(point => point.Time == stamp));
+        }
+
+        Assert.Equal(count * 2, points.Length);
+        Assert.All(points, point => Assert.Equal(5d, point.Value));
+    }
+
     private long QueryCount() => _connectionManager.Snapshot.Histograms
         .Single(histogram => histogram.Name == "sdata_store_query_lock_wait_seconds").Count;
 

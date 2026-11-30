@@ -11,12 +11,12 @@ namespace SData.Metrics.Promql;
 
 /// <summary>
 /// PromQL 查询执行（T711）：解析 → 表解析（区间一次 ResolveAsync）→ 翻译 → 参数化执行 → Prometheus 形状序列.
-/// 即时查询取区间末端；普通范围选择器批量分桶，其他范围计算逐桶求值.
+/// 即时查询取区间末端；范围选择器和直接套在选择器上的排名支持批量分桶.
 /// 跨度校验与 QueryDsl 同规则（MaxQueryDays；含冷层放宽至 ColdMaxQueryDays，均为运行参数）.
 /// </summary>
 public class PromqlExecutor : IPromqlExecutor
 {
-    private const int SelectorBucketsPerBatch = 128;
+    private const int RangeBucketsPerBatch = 128;
 
     private readonly DuckDbConnectionManager _connectionManager;
     private readonly ITableResolver _tableResolver;
@@ -76,14 +76,16 @@ public class PromqlExecutor : IPromqlExecutor
         }
 
         var safeStep = step.Value <= TimeSpan.Zero ? TimeSpan.FromSeconds(1) : step.Value;
-        if (node is PromqlVectorSelector selector && to - from > safeStep
+        var supportsBatch = node is PromqlVectorSelector
+            or PromqlAggregate { Operator: "topk" or "bottomk", Argument: PromqlVectorSelector, Param: >= 0 };
+        if (supportsBatch && to - from > safeStep
             && from.Ticks % TimeSpan.TicksPerMicrosecond == 0 && safeStep.Ticks % TimeSpan.TicksPerMicrosecond == 0)
         {
-            await ReadSelectorRangeAsync(selector, from, to, safeStep, resolved, result, cancellationToken);
+            await ReadBatchRangeAsync(node, from, to, safeStep, resolved, result, cancellationToken);
             return result;
         }
 
-        // rate 的回看窗口可以跨桶，聚合和排序也需要各桶独立求值。
+        // rate 的回看窗口可以跨桶，这类表达式沿用逐桶求值。
         var rateLookback = RateLookback(node);
         var seriesByMetric = new Dictionary<Dictionary<string, string>, PromqlSeries>(MetricLabelSetComparer.Instance);
         for (var bucket = from; bucket < to; bucket = bucket.Add(safeStep))
@@ -117,15 +119,15 @@ public class PromqlExecutor : IPromqlExecutor
         return result;
     }
 
-    private async Task ReadSelectorRangeAsync(PromqlVectorSelector selector, DateTimeOffset from, DateTimeOffset to, TimeSpan step, ResolvedTables tables, PromqlResult result, CancellationToken cancellationToken)
+    private async Task ReadBatchRangeAsync(PromqlNode node, DateTimeOffset from, DateTimeOffset to, TimeSpan step, ResolvedTables tables, PromqlResult result, CancellationToken cancellationToken)
     {
         var seriesByMetric = new Dictionary<Dictionary<string, string>, PromqlSeries>(MetricLabelSetComparer.Instance);
         // 限制一次 DuckDB 聚合覆盖的桶数，长区间仍按原步长取完所有点。
-        var batchTicks = Math.Min(step.Ticks, long.MaxValue / SelectorBucketsPerBatch) * SelectorBucketsPerBatch;
+        var batchTicks = Math.Min(step.Ticks, long.MaxValue / RangeBucketsPerBatch) * RangeBucketsPerBatch;
         for (var batchFrom = from; batchFrom < to;)
         {
             var batchTo = (to - batchFrom).Ticks <= batchTicks ? to : batchFrom.AddTicks(batchTicks);
-            var plan = PromqlSqlTranslator.BuildRangeSelector(selector, batchFrom, batchTo, tables, step);
+            var plan = PromqlSqlTranslator.BuildRange(node, batchFrom, batchTo, tables, step);
             if (plan == null)
             {
                 return;
