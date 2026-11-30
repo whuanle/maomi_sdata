@@ -133,31 +133,60 @@ public class MqRuntimeTests
         MqRuntime.Connected(id);
         try
         {
+            var firstReceipt = buffer.Receipt;
             var pending = MqConsumerSupport.PersistAsync(instance, rule, [new LogRecord { Body = "test" }], buffer, CancellationToken.None);
             var before = MqRuntime.Snapshot().Single(x => x.InstanceId == id);
             Assert.Equal("persisting", before.State);
             Assert.Equal(0, before.PersistedRecords);
-            Assert.Equal(0, before.Topics[0].ConfirmedMessages);
+            Assert.Equal(1, before.Topics[0].PendingPersistence);
+            Assert.Equal(0, before.Topics[0].PendingConfirmation);
+
+            buffer.Receipt = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            var second = MqConsumerSupport.PersistAsync(instance, rule, [new(), new()], buffer, CancellationToken.None);
+            Assert.Equal(2, MqRuntime.Snapshot().Single(x => x.InstanceId == id).Topics[0].PendingPersistence);
             buffer.Receipt.SetResult();
+            await second;
+            var midway = MqRuntime.Snapshot().Single(x => x.InstanceId == id).Topics[0];
+            Assert.Equal(1, midway.PendingPersistence);
+            Assert.Equal(before.Topics[0].StageSince, midway.StageSince);
+            Assert.Equal(2, midway.PersistedRecords);
+            Assert.Equal(1, midway.PendingConfirmation);
+            Assert.Equal(0, midway.ConfirmedMessages);
+
+            firstReceipt.SetResult();
             await pending;
-            var after = MqRuntime.Snapshot().Single(x => x.InstanceId == id);
-            Assert.Equal(1, after.PersistedRecords);
-            Assert.Equal(0, after.Topics[0].ConfirmedMessages);
+            var after = MqRuntime.Snapshot().Single(x => x.InstanceId == id).Topics[0];
+            Assert.Equal(3, after.PersistedRecords);
+            Assert.Equal(0, after.PendingPersistence);
+            Assert.Equal(2, after.PendingConfirmation);
+            Assert.Equal(0, after.ConfirmedMessages);
+
+            MqConsumerSupport.Confirmed(instance, rule);
             buffer.Receipt = new(TaskCreationOptions.RunContinuationsAsynchronously);
             var failed = MqConsumerSupport.PersistAsync(instance, rule, [new LogRecord()], buffer, CancellationToken.None);
             buffer.Receipt.SetException(new IOException("disk"));
             await Assert.ThrowsAsync<IOException>(() => failed);
-            Assert.Equal(1, MqRuntime.Snapshot().Single(x => x.InstanceId == id).PersistedRecords);
+            var afterFailure = MqRuntime.Snapshot().Single(x => x.InstanceId == id).Topics[0];
+            Assert.Equal(3, afterFailure.PersistedRecords);
+            Assert.Equal(0, afterFailure.PendingPersistence);
+            Assert.Equal(1, afterFailure.PendingConfirmation);
+            Assert.Equal(1, afterFailure.ConfirmedMessages);
+
             using var stop = new CancellationTokenSource();
             buffer.Receipt = new(TaskCreationOptions.RunContinuationsAsynchronously);
             var cancelled = MqConsumerSupport.PersistAsync(instance, rule, [new LogRecord()], buffer, stop.Token);
             stop.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
-            Assert.Equal(0, MqRuntime.Snapshot().Single(x => x.InstanceId == id).Topics[0].ConfirmedMessages);
+            var afterCancellation = MqRuntime.Snapshot().Single(x => x.InstanceId == id).Topics[0];
+            Assert.Equal(3, afterCancellation.PersistedRecords);
+            Assert.Equal(0, afterCancellation.PendingPersistence);
+            Assert.Equal(1, afterCancellation.PendingConfirmation);
+            Assert.Equal(1, afterCancellation.ConfirmedMessages);
         }
         finally
         {
             MqRuntime.Remove(id);
+            MqRetry.Remove(id);
         }
     }
 

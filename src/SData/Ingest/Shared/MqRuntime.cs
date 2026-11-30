@@ -217,12 +217,23 @@ public static class MqRuntime
     }
 
     public static void EndPersistence(long id, string name, string mode, Guid token)
-        => Change(id, name, mode, token, static (topic, token) =>
+        => Change(id, name, mode, token, RemovePersistenceWait);
+
+    internal static void CompletePersistence(long id, string name, string mode, Guid token, int count)
+        => Change(id, name, mode, (Token: token, Count: count), static (topic, receipt) =>
         {
-            topic.PersistenceWaits.Remove(token);
-            topic.InFlight = topic.PersistenceWaits.Count;
-            topic.PersistenceSince = Earliest(topic.PersistenceWaits.Values);
+            var now = DateTimeOffset.UtcNow;
+            RecordPersisted(topic, receipt.Count, now);
+            UpdatePendingConfirmation(topic, 1, now);
+            RemovePersistenceWait(topic, receipt.Token);
         });
+
+    private static void RemovePersistenceWait(TopicEntry topic, Guid token)
+    {
+        topic.PersistenceWaits.Remove(token);
+        topic.InFlight = topic.PersistenceWaits.Count;
+        topic.PersistenceSince = Earliest(topic.PersistenceWaits.Values);
+    }
 
     public static void ResetPending(long id)
     {
@@ -260,15 +271,17 @@ public static class MqRuntime
         });
 
     public static void Persisted(long id, string name, string mode, int count)
-        => Change(id, name, mode, count, static (topic, count) =>
-        {
-            topic.PersistenceError = false;
-            Recover(topic, "persist");
-            topic.LastProgressAt = DateTimeOffset.UtcNow;
-            topic.Persisted += count;
-            topic.LastPersistedAt = DateTimeOffset.UtcNow;
-            Bucket(topic, topic.LastPersistedAt.Value).Records += count;
-        });
+        => Change(id, name, mode, count, static (topic, count) => RecordPersisted(topic, count, DateTimeOffset.UtcNow));
+
+    private static void RecordPersisted(TopicEntry topic, int count, DateTimeOffset now)
+    {
+        topic.PersistenceError = false;
+        Recover(topic, "persist", now);
+        topic.LastProgressAt = now;
+        topic.Persisted += count;
+        topic.LastPersistedAt = now;
+        Bucket(topic, now).Records += count;
+    }
 
     public static void Persisted(long id, int count)
     {
@@ -303,12 +316,14 @@ public static class MqRuntime
         });
 
     public static void ConfirmationPending(long id, string name, string mode, int delta)
-        => Change(id, name, mode, delta, static (topic, delta) =>
-        {
-            if (delta > 0 && topic.PendingConfirmation == 0) topic.ConfirmationSince = DateTimeOffset.UtcNow;
-            topic.PendingConfirmation = Math.Max(0, topic.PendingConfirmation + delta);
-            if (topic.PendingConfirmation == 0) topic.ConfirmationSince = null;
-        });
+        => Change(id, name, mode, delta, static (topic, delta) => UpdatePendingConfirmation(topic, delta));
+
+    private static void UpdatePendingConfirmation(TopicEntry topic, int delta, DateTimeOffset? now = null)
+    {
+        if (delta > 0 && topic.PendingConfirmation == 0) topic.ConfirmationSince = now ?? DateTimeOffset.UtcNow;
+        topic.PendingConfirmation = Math.Max(0, topic.PendingConfirmation + delta);
+        if (topic.PendingConfirmation == 0) topic.ConfirmationSince = null;
+    }
 
     internal static Dictionary<long, MqRuntimeItem> SnapshotFor(IReadOnlySet<long> instanceIds, bool includeTopics = true)
     {
@@ -429,10 +444,10 @@ public static class MqRuntime
         };
     }
 
-    private static void Recover(TopicEntry topic, string stage)
+    private static void Recover(TopicEntry topic, string stage, DateTimeOffset? now = null)
     {
         if (topic.Failures.TryGetValue(stage, out var failure) && failure.RecoveredAt == null)
-            failure.RecoveredAt = DateTimeOffset.UtcNow;
+            failure.RecoveredAt = now ?? DateTimeOffset.UtcNow;
     }
 
     private static void Change<TState>(long id, string name, string mode, TState state, Action<TopicEntry, TState> action)
