@@ -75,7 +75,7 @@ public class QueryDslExecutorService : IQueryDslExecutor
         }
 
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-        var compiled = QueryDslCompiler.Compile(model, domain, resolved);
+        var compiled = QueryDslCompiler.Compile(model, domain, resolved, _connectionManager.FindHotResourceTables);
         var columnar = model.Columnar;
         var response = await _connectionManager.QueryAsync(compiled.Sql, compiled.Parameters, async reader =>
         {
@@ -104,10 +104,10 @@ public class QueryDslExecutorService : IQueryDslExecutor
             {
                 while (await reader.ReadAsync(cancellationToken))
                 {
-                    var row = new Dictionary<string, object?>(StringComparer.Ordinal);
+                    var row = new Dictionary<string, object?>(fieldCount, StringComparer.Ordinal);
                     for (var i = 0; i < fieldCount; i++)
                     {
-                        row[reader.GetName(i)] = ConvertValue(reader.GetValue(i));
+                        row[result.Columns[i]] = ConvertValue(reader.GetValue(i));
                     }
 
                     result.Rows.Add(row);
@@ -155,7 +155,7 @@ public class QueryDslExecutorService : IQueryDslExecutor
     {
         return value switch
         {
-            null => null,
+            null or DBNull => null,
             DateTime dateTime => dateTime.Kind == DateTimeKind.Utc ? new DateTimeOffset(dateTime, TimeSpan.Zero) : new DateTimeOffset(DateTime.SpecifyKind(dateTime, DateTimeKind.Utc), TimeSpan.Zero),
             short or int or long => Convert.ToInt64(value),
             float or double => Convert.ToDouble(value, CultureInfo.InvariantCulture),

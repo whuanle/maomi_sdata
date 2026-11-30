@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 
 namespace SData.Metrics.Promql;
@@ -129,33 +130,11 @@ public static class PromqlLexer
                 continue;
             }
 
-            // 字符串（'..' 或 ".."，支持 \" \\ 转义）
-            if (c is '"' or '\'')
+            if (c is '"' or '\'' or '`')
             {
                 var start = i;
-                var quote = c;
-                i++;
-                var sb = new StringBuilder();
-                while (i < input.Length && input[i] != quote)
-                {
-                    if (input[i] == '\\' && i + 1 < input.Length)
-                    {
-                        sb.Append(input[i + 1]);
-                        i += 2;
-                        continue;
-                    }
-
-                    sb.Append(input[i]);
-                    i++;
-                }
-
-                if (i >= input.Length)
-                {
-                    throw new PromqlParseException(start, "字符串未闭合");
-                }
-
-                i++;
-                tokens.Add(new PromqlToken(PromqlTokenKind.String, sb.ToString(), start));
+                var value = ReadString(input, ref i);
+                tokens.Add(new PromqlToken(PromqlTokenKind.String, value, start));
                 continue;
             }
 
@@ -212,5 +191,181 @@ public static class PromqlLexer
 
         tokens.Add(new PromqlToken(PromqlTokenKind.Eof, string.Empty, input.Length));
         return tokens;
+    }
+
+    private static string ReadString(string input, ref int i)
+    {
+        var start = i;
+        var quote = input[i++];
+        if (quote == '`')
+        {
+            var end = input.IndexOf(quote, i);
+            if (end < 0)
+            {
+                throw new PromqlParseException(start, "字符串未闭合");
+            }
+
+            i = end + 1;
+            return input[(start + 1)..end];
+        }
+
+        StringBuilder? decoded = null;
+        while (true)
+        {
+            var offset = input.AsSpan(i).IndexOfAny(quote, '\\', '\n');
+            if (offset < 0)
+            {
+                throw new PromqlParseException(start, "字符串未闭合");
+            }
+
+            var end = i + offset;
+            if (input[end] == quote)
+            {
+                var value = decoded is null ? input[i..end] : decoded.Append(input, i, offset).ToString();
+                i = end + 1;
+                return value;
+            }
+
+            if (input[end] == '\n')
+            {
+                throw new PromqlParseException(end, "字符串未闭合");
+            }
+
+            decoded ??= new StringBuilder();
+            decoded.Append(input, i, offset);
+            i = end;
+            AppendEscape(input, quote, decoded, ref i);
+        }
+    }
+
+    private static void AppendEscape(string input, char quote, StringBuilder decoded, ref int i)
+    {
+        var start = i++;
+        if (i == input.Length)
+        {
+            throw new PromqlParseException(start, "字符串转义不完整");
+        }
+
+        var kind = input[i];
+        if (IsByteEscape(kind))
+        {
+            AppendUtf8Escape(input, decoded, start, ref i);
+            return;
+        }
+
+        i++;
+        if (kind is 'u' or 'U')
+        {
+            var scalar = ReadEscapeNumber(input, kind == 'u' ? 4 : 8, 16, start, ref i);
+            if (scalar > 0x10FFFF || !Rune.TryCreate((int)scalar, out var rune))
+            {
+                throw new PromqlParseException(start, "Unicode 转义不是有效码点");
+            }
+
+            AppendRune(decoded, rune);
+            return;
+        }
+
+        decoded.Append(kind switch
+        {
+            'a' => '\a',
+            'b' => '\b',
+            'f' => '\f',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => '\v',
+            '\\' => '\\',
+            _ when kind == quote => quote,
+            _ => throw new PromqlParseException(start, $"未知的字符串转义 \\{kind}"),
+        });
+    }
+
+    private static bool IsByteEscape(char kind) => kind is 'x' or (>= '0' and <= '7');
+
+    private static void AppendUtf8Escape(string input, StringBuilder decoded, int start, ref int i)
+    {
+        var first = ReadEscapedByte(input, start, ref i);
+        if (first < 0x80)
+        {
+            decoded.Append((char)first);
+            return;
+        }
+
+        Span<byte> bytes = stackalloc byte[4];
+        bytes[0] = first;
+        for (var length = 1; length <= bytes.Length; length++)
+        {
+            var status = Rune.DecodeFromUtf8(bytes[..length], out var rune, out _);
+            if (status == OperationStatus.Done)
+            {
+                AppendRune(decoded, rune);
+                return;
+            }
+
+            if (status != OperationStatus.NeedMoreData || length == bytes.Length
+                || i + 1 >= input.Length || input[i] != '\\' || !IsByteEscape(input[i + 1]))
+            {
+                break;
+            }
+
+            var nextEscape = i++;
+            bytes[length] = ReadEscapedByte(input, nextEscape, ref i);
+        }
+
+        throw new PromqlParseException(start, "字节转义不是有效的 UTF-8");
+    }
+
+    private static byte ReadEscapedByte(string input, int start, ref int i)
+    {
+        var hex = input[i] == 'x';
+        if (hex)
+        {
+            i++;
+        }
+
+        var value = ReadEscapeNumber(input, hex ? 2 : 3, hex ? 16u : 8u, start, ref i);
+        if (value > byte.MaxValue)
+        {
+            throw new PromqlParseException(start, "字节转义超出单字节范围");
+        }
+
+        return (byte)value;
+    }
+
+    private static uint ReadEscapeNumber(string input, int digits, uint radix, int start, ref int i)
+    {
+        if (input.Length - i < digits)
+        {
+            throw new PromqlParseException(start, "数字转义格式无效或不完整");
+        }
+
+        uint value = 0;
+        for (var j = 0; j < digits; j++)
+        {
+            var c = input[i++];
+            var digit = c switch
+            {
+                >= '0' and <= '9' => (uint)(c - '0'),
+                >= 'a' and <= 'f' => (uint)(c - 'a' + 10),
+                >= 'A' and <= 'F' => (uint)(c - 'A' + 10),
+                _ => uint.MaxValue,
+            };
+            if (digit >= radix)
+            {
+                throw new PromqlParseException(start, "数字转义格式无效或不完整");
+            }
+
+            value = (value * radix) + digit;
+        }
+
+        return value;
+    }
+
+    private static void AppendRune(StringBuilder decoded, Rune rune)
+    {
+        Span<char> chars = stackalloc char[2];
+        var length = rune.EncodeToUtf16(chars);
+        decoded.Append(chars[..length]);
     }
 }

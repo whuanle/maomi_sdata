@@ -139,7 +139,7 @@ public class RollupTests
         var options = new SystemOptions();
         options.DuckDb.Path = path;
         await using var restartedManager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-        await restartedManager.InitializeAsync();
+        await restartedManager.InitializeAsync(threads: 2);
         await new DuckDbSchemaBootstrapper(restartedManager, NullLogger<DuckDbSchemaBootstrapper>.Instance).ApplyAsync();
         using var restarted = new RollupService(restartedManager, NullLogger<RollupService>.Instance);
         await restarted.BackfillAsync(harness.Token);
@@ -207,7 +207,7 @@ public class RollupTests
         var options = new SystemOptions();
         options.DuckDb.Path = path;
         await using var restartedManager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-        await restartedManager.InitializeAsync();
+        await restartedManager.InitializeAsync(threads: 2);
         await new DuckDbSchemaBootstrapper(restartedManager, NullLogger<DuckDbSchemaBootstrapper>.Instance).ApplyAsync();
 
         var persistedWatermark = await restartedManager.QueryAsync(
@@ -435,7 +435,7 @@ public class RollupTests
         var options = new SystemOptions();
         options.DuckDb.Path = path;
         await using var restarted = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-        await restarted.InitializeAsync();
+        await restarted.InitializeAsync(threads: 2);
         var bootstrapper = new DuckDbSchemaBootstrapper(restarted, NullLogger<DuckDbSchemaBootstrapper>.Instance);
         await bootstrapper.ApplyAsync();
         await bootstrapper.ApplyAsync();
@@ -480,13 +480,14 @@ public class RollupTests
 
             var options = new SystemOptions();
             options.DuckDb.Path = Path.Combine(TempDirectory, "rollup-test.duckdb");
-            options.DuckDb.Threads = 2;
+
 
             Manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-            Manager.InitializeAsync().GetAwaiter().GetResult();
+            Manager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
             Bootstrapper = new DuckDbSchemaBootstrapper(Manager, NullLogger<DuckDbSchemaBootstrapper>.Instance);
             Bootstrapper.ApplyAsync().GetAwaiter().GetResult();
-            Writer = new IngestWriterService(new IngestBuffer(options), Manager, SystemSettingsProvider.FileOnly(options), new SData.Infra.Services.DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+            var tuning = new StoreTestTuning();
+            Writer = tuning.CreateWriter(new IngestBuffer(tuning), Manager);
             Service = new RollupService(Manager, NullLogger<RollupService>.Instance);
             MetricStore = new MetricStore(Manager, options);
         }
