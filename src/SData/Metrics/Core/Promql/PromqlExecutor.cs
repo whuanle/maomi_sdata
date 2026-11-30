@@ -11,7 +11,7 @@ namespace SData.Metrics.Promql;
 
 /// <summary>
 /// PromQL 查询执行（T711）：解析 → 表解析（区间一次 ResolveAsync）→ 翻译 → 参数化执行 → Prometheus 形状序列.
-/// 即时查询取区间末端；范围选择器、直接排名及直接 rate 支持批量分桶.
+/// 即时查询取区间末端；范围选择器、rate 及其直接聚合支持批量分桶.
 /// 跨度校验与 QueryDsl 同规则（MaxQueryDays；含冷层放宽至 ColdMaxQueryDays，均为运行参数）.
 /// </summary>
 public class PromqlExecutor : IPromqlExecutor
@@ -76,11 +76,12 @@ public class PromqlExecutor : IPromqlExecutor
         }
 
         var safeStep = step.Value <= TimeSpan.Zero ? TimeSpan.FromSeconds(1) : step.Value;
-        var alignedRate = node is PromqlCall { Function: "rate", Argument: PromqlVectorSelector { Range: { } window } }
+        var rangeInput = (node as PromqlAggregate)?.Argument ?? node;
+        var alignedRate = rangeInput is PromqlCall { Function: "rate", Argument: PromqlVectorSelector { Range: { } window } }
             && window > TimeSpan.Zero && window.Ticks % TimeSpan.TicksPerMicrosecond == 0
             && to.Ticks % TimeSpan.TicksPerMicrosecond == 0;
-        var supportsBatch = alignedRate || node is PromqlVectorSelector
-            or PromqlAggregate { Operator: "topk" or "bottomk", Argument: PromqlVectorSelector, Param: >= 0 };
+        var supportsBatch = (alignedRate || rangeInput is PromqlVectorSelector)
+            && node is not PromqlAggregate { Operator: "topk" or "bottomk", Param: null or < 0 };
         if (supportsBatch && to - from > safeStep
             && from.Ticks % TimeSpan.TicksPerMicrosecond == 0 && safeStep.Ticks % TimeSpan.TicksPerMicrosecond == 0)
         {
@@ -88,7 +89,7 @@ public class PromqlExecutor : IPromqlExecutor
             return result;
         }
 
-        // 嵌套表达式及无法按存储精度分批的窗口沿用逐桶求值。
+        // 多层聚合及无法按存储精度分批的窗口沿用逐桶求值。
         var rateLookback = RateLookback(node);
         var seriesByMetric = new Dictionary<Dictionary<string, string>, PromqlSeries>(MetricLabelSetComparer.Instance);
         for (var bucket = from; bucket < to; bucket = bucket.Add(safeStep))
@@ -130,9 +131,7 @@ public class PromqlExecutor : IPromqlExecutor
         for (var batchFrom = from; batchFrom < to;)
         {
             var batchTo = (to - batchFrom).Ticks <= batchTicks ? to : batchFrom.AddTicks(batchTicks);
-            var plan = node is PromqlCall { Argument: PromqlVectorSelector { Range: { } lookback } selector }
-                ? PromqlSqlTranslator.BuildRateRange(selector, from, batchFrom, batchTo, step, lookback, tables)
-                : PromqlSqlTranslator.BuildRange(node, batchFrom, batchTo, tables, step);
+            var plan = PromqlSqlTranslator.BuildRange(node, from, batchFrom, batchTo, tables, step);
             if (plan == null)
             {
                 return;

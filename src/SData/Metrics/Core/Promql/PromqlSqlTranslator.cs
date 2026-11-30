@@ -42,17 +42,19 @@ public static class PromqlSqlTranslator
         };
     }
 
-    internal static PromqlSqlPlan? BuildRange(PromqlNode node, DateTimeOffset from, DateTimeOffset to, ResolvedTables tables, TimeSpan step)
+    internal static PromqlSqlPlan? BuildRange(PromqlNode node, DateTimeOffset requestFrom, DateTimeOffset batchFrom, DateTimeOffset batchTo, ResolvedTables tables, TimeSpan step)
     {
         var aggregate = node as PromqlAggregate;
-        var selector = (PromqlVectorSelector)(aggregate?.Argument ?? node);
-        var inner = BuildSelector(selector, null, from, to, tables, step.Ticks / TimeSpan.TicksPerMicrosecond, sortBuckets: aggregate == null);
+        var input = aggregate?.Argument ?? node;
+        var inner = input is PromqlCall { Argument: PromqlVectorSelector { Range: { } lookback } rateSelector }
+            ? BuildRateRange(rateSelector, requestFrom, batchFrom, batchTo, step, lookback, tables, sortBuckets: aggregate == null)
+            : BuildSelector((PromqlVectorSelector)input, null, batchFrom, batchTo, tables, step.Ticks / TimeSpan.TicksPerMicrosecond, sortBuckets: aggregate == null);
         return aggregate == null
             ? inner
-            : BuildAggregate(aggregate, inner ?? throw new PromqlParseException(aggregate.Position, "查询区间内无数据表"), rankByBucket: true);
+            : BuildAggregate(aggregate, inner ?? throw new PromqlParseException(aggregate.Position, "查询区间内无数据表"), byBucket: true);
     }
 
-    internal static PromqlSqlPlan? BuildRateRange(PromqlVectorSelector selector, DateTimeOffset requestFrom, DateTimeOffset batchFrom, DateTimeOffset batchTo, TimeSpan step, TimeSpan lookback, ResolvedTables tables)
+    private static PromqlSqlPlan? BuildRateRange(PromqlVectorSelector selector, DateTimeOffset requestFrom, DateTimeOffset batchFrom, DateTimeOffset batchTo, TimeSpan step, TimeSpan lookback, ResolvedTables tables, bool sortBuckets)
     {
         var sqlTables = BuildTableUnion(tables);
         if (sqlTables.Length == 0)
@@ -94,7 +96,7 @@ public static class PromqlSqlTranslator
             SELECT bucket, name, labels, (max(high) - min(low)) / $range_seconds AS value
             FROM (SELECT unnest(range(first_bucket, end_bucket)) AS bucket, name, labels, low, high FROM fragments)
             GROUP BY bucket, name, labels
-            ORDER BY bucket
+            {(sortBuckets ? "ORDER BY bucket" : string.Empty)}
             """;
         return new PromqlSqlPlan(sql, parameters, tables);
     }
@@ -200,32 +202,30 @@ public static class PromqlSqlTranslator
     /// <summary>
     /// 聚合层（sum/avg/min/max/count 单行；topk/bottomk 排序截断；by 分组）.
     /// </summary>
-    private static PromqlSqlPlan BuildAggregate(PromqlAggregate aggregate, PromqlSqlPlan inner, bool rankByBucket = false)
+    private static PromqlSqlPlan BuildAggregate(PromqlAggregate aggregate, PromqlSqlPlan inner, bool byBucket = false)
     {
         var parameters = new List<DuckDBParameter>(inner.Parameters);
         var op = aggregate.Operator;
-        var hasGrouping = aggregate.GroupingLabels is { Count: > 0 };
+        var projectsLabels = aggregate.GroupingLabels is { Count: > 0 } && !aggregate.Without;
 
-        // 分组键（by）或序列键（without/无分组时按序列）
-        var keys = hasGrouping && !aggregate.Without
+        var keys = projectsLabels
             ? aggregate.GroupingLabels!.Select((label, i) =>
             {
                 parameters.Add(new DuckDBParameter($"group_path{i}", $"$.{label}"));
                 return $"json_extract_string(labels, $group_path{i})";
             }).ToArray()
-            : ["labels"];
-        var groupClause = $"GROUP BY {string.Join(", ", keys)}";
+            : [];
 
         string outerSql;
         if (op is "topk" or "bottomk")
         {
             parameters.Add(new DuckDBParameter("topn", aggregate.Param ?? 10));
             var direction = op == "topk" ? "DESC" : "ASC";
-            var keyOut = hasGrouping && !aggregate.Without
+            var keyOut = projectsLabels
                 ? KeyProjections(aggregate.GroupingLabels!, keys)
                 : "ranked.labels";
             // 按源样本值排序，避免按投影出的同名 value 标签排序。
-            outerSql = rankByBucket
+            outerSql = byBucket
                 ? $"""
                     SELECT ranked.bucket, {keyOut}, ranked.value
                     FROM (
@@ -240,18 +240,31 @@ public static class PromqlSqlTranslator
         {
             var func = op switch
             {
-                "sum" => "sum(value)",
-                "avg" => "avg(value)",
-                "min" => "min(value)",
-                "max" => "max(value)",
-                "count" => "count(value)",
+                "sum" => "sum(samples.value)",
+                "avg" => "avg(samples.value)",
+                "min" => "min(samples.value)",
+                "max" => "max(samples.value)",
+                "count" => "count(samples.value)",
                 _ => throw new PromqlParseException(aggregate.Position, $"未知聚合 {op}"),
             };
-            // 无 by/without：单序列（labels 列恒 NULL）；by：分组键以原标签名输出（列名 = 标签名）
-            var labelOut = hasGrouping && !aggregate.Without
-                ? KeyProjections(aggregate.GroupingLabels!, keys)
-                : "NULL AS labels";
-            outerSql = $"SELECT {labelOut}, {func} AS value FROM ({inner.Sql}) {groupClause}";
+            // without 沿用原标签分组。无分组参数时合并全部序列，并跳过空输入。
+            var groups = new List<string>(keys.Length + 1);
+            if (byBucket)
+            {
+                groups.Add("samples.bucket");
+            }
+
+            groups.AddRange(keys);
+            if (aggregate.Without)
+            {
+                groups.Add("samples.labels");
+            }
+
+            var groupClause = groups.Count > 0 ? $"GROUP BY {string.Join(", ", groups)}" : "HAVING count(*) > 0";
+            var labelOut = projectsLabels ? KeyProjections(aggregate.GroupingLabels!, keys) : "NULL AS labels";
+            var bucketOut = byBucket ? "samples.bucket, " : string.Empty;
+            var orderBy = byBucket ? "ORDER BY samples.bucket" : string.Empty;
+            outerSql = $"SELECT {bucketOut}{labelOut}, {func} AS value FROM ({inner.Sql}) AS samples {groupClause} {orderBy}";
         }
 
         return new PromqlSqlPlan(outerSql, parameters, inner.Tables);
