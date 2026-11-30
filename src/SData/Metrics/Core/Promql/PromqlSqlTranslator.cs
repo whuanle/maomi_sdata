@@ -179,18 +179,55 @@ public static class PromqlSqlTranslator
             conditions.Add("name = $metric_name");
         }
 
-        for (var i = 0; i < selector.Matchers.Count; i++)
+        if (selector.Matchers.Count > 0)
         {
-            conditions.Add(BuildLabelCondition(selector.Matchers[i], i, parameters));
+            var useDirectFilter = selector.Matchers.All(IsNonemptyLiteralMatcher)
+                || (selector.Matchers.Count == 2
+                    && selector.Matchers.Any(matcher => matcher.Operator == "=" && IsNonemptyLiteralMatcher(matcher))
+                    && selector.Matchers.Any(matcher => (matcher.Operator is "=~" or "!~")
+                        && matcher.Label != "__name__" && matcher.Value.AsSpan().ContainsAny(RegexSyntax)));
+            if (useDirectFilter)
+            {
+                for (var i = 0; i < selector.Matchers.Count; i++)
+                {
+                    conditions.Add(BuildDirectLabelCondition(selector.Matchers[i], i, parameters));
+                }
+            }
+            else
+            {
+                var labels = selector.Matchers.Select(matcher => matcher.Label).ToArray();
+                var labelValues = RawLabelValues(labels, hasMetricName: true, parameters, sourceAlias: null);
+                var matchers = selector.Matchers.Select((matcher, i) => BuildLabelCondition(matcher, i, parameters, $"matcher_tags[{i + 1}]"));
+                conditions.Add($"(SELECT {string.Join(" AND ", matchers)} FROM (SELECT {labelValues} AS matcher_tags) AS matcher_input)");
+            }
         }
 
         return (parameters, string.Join(" AND ", conditions));
     }
 
-    private static string BuildLabelCondition(PromqlLabelMatcher matcher, int index, List<DuckDBParameter> parameters)
+    private static bool IsNonemptyLiteralMatcher(PromqlLabelMatcher matcher)
+        => (matcher.Operator is "=" or "!=") && matcher.Value.Length > 0 && matcher.Label != "__name__";
+
+    private static string BuildDirectLabelCondition(PromqlLabelMatcher matcher, int index, List<DuckDBParameter> parameters)
     {
-        parameters.Add(new DuckDBParameter($"label_path{index}", $"$.{matcher.Label}"));
-        var extracted = $"try(json_extract_string(labels, $label_path{index}))";
+        var path = $"label_path{index}";
+        parameters.Add(new DuckDBParameter(path, $"$.{matcher.Label}"));
+        var tag = $"json_extract(try_cast(labels AS JSON), ${path})";
+        if (matcher.Operator is "=~" or "!~")
+        {
+            var decoded = $"CASE WHEN starts_with({tag}::VARCHAR, '\"') THEN json_extract_string({tag}, '$') END";
+            return BuildLabelCondition(matcher, index, parameters, decoded);
+        }
+
+        var value = $"label_value{index}";
+        parameters.Add(new DuckDBParameter(value, matcher.Value));
+        // 字面量编码为 JSON 字符串，以保留类型并让 DuckDB 下推筛选。
+        var comparison = matcher.Operator == "=" ? "=" : "IS DISTINCT FROM";
+        return $"{tag}::VARCHAR {comparison} to_json(${value}::VARCHAR)::VARCHAR";
+    }
+
+    private static string BuildLabelCondition(PromqlLabelMatcher matcher, int index, List<DuckDBParameter> parameters, string extracted)
+    {
         var label = $"coalesce({extracted}, '')";
         var value = $"label_value{index}";
         var op = matcher.Operator;
@@ -237,7 +274,7 @@ public static class PromqlSqlTranslator
         {
             var input = inner.ProjectedLabelNames == null ? inner.Sql : PackProjectedLabels(inner, parameters, byBucket);
             var groupKey = aggregate.GroupingLabels is { Count: > 0 } labels
-                ? RawGroupingKey(labels, inner.HasMetricName, parameters)
+                ? RawLabelValues(labels, inner.HasMetricName, parameters)
                 : null;
             return BuildRanking(aggregate, inner, parameters, input, groupKey, byBucket, sortBuckets);
         }
@@ -263,7 +300,7 @@ public static class PromqlSqlTranslator
             source = $"({inner.Sql}) AS samples";
             if (projectedLabels != null)
             {
-                var groupKey = RawGroupingKey(projectedLabels, inner.HasMetricName, parameters, keepJson: true);
+                var groupKey = RawLabelValues(projectedLabels, inner.HasMetricName, parameters, keepJson: true);
                 // DuckDB 将相关子查询去相关，同一原标签集合的分组键只需计算一次。
                 source = $"(SELECT samples.*, (SELECT {groupKey}) AS group_tags FROM {source}) AS samples";
                 keys = Enumerable.Range(1, projectedLabels.Count)
@@ -297,19 +334,16 @@ public static class PromqlSqlTranslator
         };
     }
 
-    private static string RawGroupingKey(IReadOnlyList<string> labels, bool hasMetricName, List<DuckDBParameter> parameters, bool keepJson = false)
+    private static string RawLabelValues(IReadOnlyList<string> labels, bool hasMetricName, List<DuckDBParameter> parameters, bool keepJson = false, string? sourceAlias = "samples")
     {
-        var paths = $"group_paths{parameters.Count}";
-        var keys = labels.ToArray();
-        parameters.Add(new DuckDBParameter(paths, keys.Select(key => $"$.{key}").ToArray()));
+        var prefix = sourceAlias == null ? string.Empty : $"{sourceAlias}.";
+        var paths = $"label_paths{parameters.Count}";
+        parameters.Add(new DuckDBParameter(paths, labels.Select(key => $"$.{key}").ToArray()));
         var metricNameFallback = string.Empty;
-        var metricIndex = hasMetricName ? Array.IndexOf(keys, "__name__") : -1;
-        if (metricIndex >= 0)
+        if (hasMetricName && labels.Contains("__name__", StringComparer.Ordinal))
         {
-            var position = $"group_name_index{parameters.Count}";
-            parameters.Add(new DuckDBParameter(position, metricIndex + 1));
-            var metricName = keepJson ? "to_json(samples.name)" : "samples.name";
-            metricNameFallback = $"WHEN position = ${position} THEN {metricName}";
+            var metricName = keepJson ? $"to_json({prefix}name)" : $"{prefix}name";
+            metricNameFallback = $"WHEN list_extract(${paths}::VARCHAR[], position) = '$.__name__' THEN {metricName}";
         }
 
         var value = keepJson ? "tag" : "json_extract_string(tag, '$')";
@@ -317,7 +351,7 @@ public static class PromqlSqlTranslator
         // 普通聚合可以在分组后再解码，排名则保留字符串排序。
         return $"""
             list_transform(
-                coalesce(json_extract(try_cast(samples.labels AS JSON), ${paths}::VARCHAR[]),
+                coalesce(json_extract(try_cast({prefix}labels AS JSON), ${paths}::VARCHAR[]),
                          list_resize([]::JSON[], len(${paths}::VARCHAR[]))),
                 lambda tag, position: CASE WHEN starts_with(tag::VARCHAR, '"') THEN {value}
                                            {metricNameFallback} END

@@ -31,7 +31,8 @@ metrics_{day}（name/ts/value/labels/kind）和 metrics_rollup_5m/1h（C6）。�
 
 ## 关键决策
 
-- .NET PromQL 标签比较先将缺失值统一为空字符串，历史无效 JSON 或非对象当作无标签处理。正则用 RE2 整值匹配，点号默认可匹配换行。纯字面量用等值比较，最多八个纯字面量的析取使用绑定列表判断。[Prometheus 选择器](https://prometheus.io/docs/prometheus/latest/querying/basics/#time-series-selectors) · [DuckDB 正则函数](https://duckdb.org/docs/1.5/sql/functions/regular_expressions)
+- .NET PromQL 的匹配器只比较字符串标签。历史无效 JSON、非对象及非字符串字段按缺失处理，匹配时等同于空字符串。`__name__` 缺失时回落到源指标名。正则用 RE2 整值匹配，点号默认可匹配换行。纯字面量用等值比较，最多八个纯字面量的析取使用绑定列表判断。[Prometheus 选择器](https://prometheus.io/docs/prometheus/latest/querying/basics/#time-series-selectors) · [DuckDB 正则函数](https://duckdb.org/docs/1.5/sql/functions/regular_expressions)
+- 只含非空 `=` 和 `!=` 且不匹配 `__name__` 时，直接比较规范 JSON 值。一个普通正则与一个非空等值组合时，也保留 DuckDB 的筛选下推。其他条件一次提取绑定路径，在不同原标签上复用匹配结果。
 - .NET PromQL 范围查询在单次请求内按完整标签键值集合索引响应序列。索引忽略属性枚举顺序，按序数比较名称及值。响应仍按序列第一次出现的顺序返回，点位继续按桶追加。
 - 批量读取原标签列时，单次请求最多以 4,096 个指标名和原标签字符串组合复用已注册的序列。其他原标签继续按完整标签集合注册，历史文本的等价标签组沿用同一个响应序列。独立分组投影按各自列读取。
 - 批量读取分组投影时，复用一个临时标签字典查找序列。首次出现的组接管字典并加入结果索引，命中已有组时清空临时字典供后续行使用。临时字典随请求释放，按标签全集的分组规则继续区分缺失、空字符串和大小写。
