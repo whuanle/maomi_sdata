@@ -68,6 +68,13 @@ Feature: 指标查询
     When 表达式非法（如 "sum("）
     Then 返回 status=error、errorType=bad_data、中文错误消息（Prometheus 形状）
 
+  @METRICS-PROM4 @auto:xunit
+  Scenario: PromQL 匹配器按完整标签值筛选
+    Given 指标包含缺失、显式空和多个带前缀或后缀的标签值
+    When 使用四种标签匹配器执行即时或区间查询
+    Then 缺失标签参与空字符串匹配，正则覆盖完整值
+    And 同名标签的多个条件同时生效，范围查询保留命中序列的每个桶
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列

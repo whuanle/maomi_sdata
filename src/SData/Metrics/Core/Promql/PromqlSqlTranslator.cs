@@ -1,3 +1,4 @@
+using System.Buffers;
 using DuckDB.NET.Data;
 using SData.Metrics.Promql;
 using SData.Store;
@@ -12,6 +13,11 @@ namespace SData.Metrics.Promql;
 /// </summary>
 public static class PromqlSqlTranslator
 {
+    private const int MaxLiteralAlternatives = 8;
+
+    // 析取符可分隔字面量，其他正则元字符由 RE2 处理。
+    private static readonly SearchValues<char> RegexSyntax = SearchValues.Create(@"\.^$?*+()[]{}");
+
     /// <summary>
     /// 由 AST 生成完整查询计划（调用层：Call→内层+rate 语义；Aggregate→内层+聚合层）.
     /// </summary>
@@ -61,17 +67,7 @@ public static class PromqlSqlTranslator
 
         for (var i = 0; i < selector.Matchers.Count; i++)
         {
-            var matcher = selector.Matchers[i];
-            parameters.Add(new DuckDBParameter($"label_path{i}", $"$.{matcher.Label}"));
-            parameters.Add(new DuckDBParameter($"label_value{i}", matcher.Value));
-            conditions.Add(matcher.Operator switch
-            {
-                "=" => $"json_extract_string(labels, $label_path{i}) = $label_value{i}",
-                "!=" => $"(labels IS NULL OR json_extract_string(labels, $label_path{i}) != $label_value{i})",
-                "=~" => $"regexp_matches(coalesce(json_extract_string(labels, $label_path{i}), ''), $label_value{i})",
-                "!~" => $"(labels IS NULL OR NOT regexp_matches(coalesce(json_extract_string(labels, $label_path{i}), ''), $label_value{i}))",
-                _ => throw new PromqlParseException(0, $"未知标签操作符 {matcher.Operator}"),
-            });
+            conditions.Add(BuildLabelCondition(selector.Matchers[i], i, parameters));
         }
 
         string valueExpr;
@@ -93,6 +89,41 @@ public static class PromqlSqlTranslator
             GROUP BY name, labels
             """;
         return new PromqlSqlPlan(sql, parameters, tables);
+    }
+
+    private static string BuildLabelCondition(PromqlLabelMatcher matcher, int index, List<DuckDBParameter> parameters)
+    {
+        parameters.Add(new DuckDBParameter($"label_path{index}", $"$.{matcher.Label}"));
+        var extracted = $"try(json_extract_string(labels, $label_path{index}))";
+        var label = $"coalesce({extracted}, '')";
+        var value = $"label_value{index}";
+        var op = matcher.Operator;
+        if ((op is "=~" or "!~") && !matcher.Value.AsSpan().ContainsAny(RegexSyntax))
+        {
+            var alternatives = matcher.Value.Split('|', MaxLiteralAlternatives + 1);
+            if (alternatives.Length == 1)
+            {
+                op = op == "=~" ? "=" : "!=";
+            }
+            else if (alternatives.Length <= MaxLiteralAlternatives)
+            {
+                parameters.Add(new DuckDBParameter(value, alternatives));
+                var contains = $"list_contains(${value}::VARCHAR[], {label})";
+                return op == "=~" ? contains : $"NOT {contains}";
+            }
+        }
+
+        parameters.Add(new DuckDBParameter(value, matcher.Value));
+        return op switch
+        {
+            "=" when matcher.Value.Length > 0 => $"{extracted} = ${value}",
+            "!=" when matcher.Value.Length > 0 => $"{extracted} IS DISTINCT FROM ${value}",
+            "=" => $"{label} = ${value}",
+            "!=" => $"{label} != ${value}",
+            "=~" => $"regexp_full_match({label}, ${value}, 's')",
+            "!~" => $"NOT regexp_full_match({label}, ${value}, 's')",
+            _ => throw new PromqlParseException(0, $"未知标签操作符 {matcher.Operator}"),
+        };
     }
 
     /// <summary>
