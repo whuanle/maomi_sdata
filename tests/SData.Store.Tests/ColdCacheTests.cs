@@ -40,7 +40,7 @@ public class ColdCacheTests
             cache.Warm(keyA);
             var pathA = AwaitHit(cache, keyA);
             Assert.NotNull(pathA);
-            Assert.Contains(Path.Combine("data", "cache", "cold", "logs"), pathA);
+            Assert.Contains(Path.Combine("data", "cache", "cold", "by-key"), pathA);
 
             // Warm B 后把容量压到 B 的体积：LRU 淘汰最久未访问的 A，B 存活
             tuning.ColdCacheMaxBytes = new FileInfo(Path.Combine(temp, keyB.Replace('/', Path.DirectorySeparatorChar))).Length;
