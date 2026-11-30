@@ -30,6 +30,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     private readonly IMqLogDecoder _decoder;
     private readonly ILogger<MqConsumerManagerService> _logger;
     private readonly Dictionary<long, ConsumerHandle> _running = new();
+    private readonly Dictionary<long, (MqInstanceOptions Instance, byte[] Fingerprint)> _fileDesired = new();
     private readonly HashSet<long> _retainedRuntimeIds = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, byte> _retryRequests = new();
     private readonly SemaphoreSlim _wake = new(0, 1);
@@ -141,7 +142,11 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     {
         await _reconcileGate.WaitAsync();
         try { await ReconcileCoreAsync(); }
-        finally { _reconcileGate.Release(); }
+        finally
+        {
+            _fileDesired.Clear();
+            _reconcileGate.Release();
+        }
     }
 
     private async Task ReconcileCoreAsync()
@@ -160,7 +165,9 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             else
             {
                 configured = instances;
-                desired = ComputeDesiredWithUtf8Fingerprints(configured);
+                // File fallback uses the map protected by the gate. Retry readers share the saved snapshot.
+                desired = revision is null ? _fileDesired : new();
+                PopulateDesiredWithUtf8Fingerprints(configured, desired);
                 _savedConfiguration = revision is null ? null : new(revision, configured, desired);
             }
         }
@@ -213,12 +220,15 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     /// <param name="instances">实例列表.</param>
     /// <returns>期望运行集.</returns>
     public static Dictionary<long, (MqInstanceOptions Instance, string Fingerprint)> ComputeDesired(List<MqInstanceOptions> instances)
-        => ComputeDesired(instances, static instance => JsonSerializer.Serialize(instance, JsonOptions));
-
-    private static Dictionary<long, (MqInstanceOptions Instance, TFingerprint Fingerprint)> ComputeDesired<TFingerprint>(
-        List<MqInstanceOptions> instances, Func<MqInstanceOptions, TFingerprint> fingerprint)
     {
-        var desired = new Dictionary<long, (MqInstanceOptions, TFingerprint)>();
+        var desired = new Dictionary<long, (MqInstanceOptions Instance, string Fingerprint)>();
+        PopulateDesired(instances, desired, static instance => JsonSerializer.Serialize(instance, JsonOptions));
+        return desired;
+    }
+
+    private static void PopulateDesired<TFingerprint>(List<MqInstanceOptions> instances,
+        Dictionary<long, (MqInstanceOptions Instance, TFingerprint Fingerprint)> desired, Func<MqInstanceOptions, TFingerprint> fingerprint)
+    {
         foreach (var instance in instances)
         {
             if (!IsRunnable(instance))
@@ -228,23 +238,21 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
 
             desired[instance.Id] = (instance, fingerprint(instance));
         }
-
-        return desired;
     }
 
-    private Dictionary<long, (MqInstanceOptions Instance, byte[] Fingerprint)> ComputeDesiredWithUtf8Fingerprints(
-        List<MqInstanceOptions> instances)
+    private void PopulateDesiredWithUtf8Fingerprints(List<MqInstanceOptions> instances,
+        Dictionary<long, (MqInstanceOptions Instance, byte[] Fingerprint)> desired)
     {
         if (instances.Count == 0)
         {
-            return [];
+            return;
         }
 
         var buffer = _fingerprintBuffer;
         try
         {
             using var writer = new Utf8JsonWriter(buffer);
-            return ComputeDesired(instances, instance =>
+            PopulateDesired(instances, desired, instance =>
             {
                 buffer.ResetWrittenCount();
                 writer.Reset();
