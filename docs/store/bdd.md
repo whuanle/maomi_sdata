@@ -198,6 +198,12 @@ Feature: DuckDB 观测数据存储
     When 缓冲已满或日志尚未落库
     Then 满载写入不会被误报成功，持久化回执仅在事务提交后完成
 
+  @STORE-MQ6 @auto:xunit
+  Scenario: 低流量凑批期间收到待确认的消息
+    Given 普通日志正在等待凑批
+    When MQ 消费者提交日志并等待落库回执
+    Then 已排队的日志和新日志提前刷写，提交成功后才完成回执
+
   @STORE-MQ2 @auto:xunit
   Scenario: 旧日志表升级后继续追加
     Given 旧日志表已补齐来源和记录标识

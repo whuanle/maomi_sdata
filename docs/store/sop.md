@@ -54,6 +54,7 @@
 
 1. `dotnet test tests/SData.Store.Tests` 全绿；本地 DLL 被占用时加 `-p:OutputPath=bin/MqVerify/`，不要停止他人实例。
    MQ 等待落库回执：writer 出错会保留批次重试，确认前故障由 broker 重投，可能重复；保留策略/队列 TTL 到期仍可能淘汰积压，不能承诺无限离线不丢。
+   验证混合写入时，先让一条普通日志进入低水位凑批，再提交一条待回执的 MQ 日志。核对回执完成后两条均可查，并对比普通日志单独入队时的凑批延迟。
 2. 启动服务 → 接入样例数据 → `/api/logs`、`/api/traces/{id}`、`/api/metrics/query`、`/api/analytics/query` 均返回数据。
 
 - 小时归档分别用单小时、跨整点和全天的窗口比较行数与首尾时间。检查预热日志，确认已被关键词裁剪的 S3 分片没有下载请求。

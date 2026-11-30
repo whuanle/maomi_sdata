@@ -63,9 +63,9 @@ public class IngestWriterService : BackgroundService
                 {
                     // 低水位凑批改为有界等待：凑够半批立即出发，等满 FlushIntervalMs 兜底。
                     // 固定睡满间隔会让高吞吐下批次欠满、循环空转（压测实测损失 ~10% 排水占空比）；
-                    // 5ms 轮询粒度对低流量延迟无感（每批最多多等一个轮询步长）。
+                    // 每个轮询步都检查是否有新的持久化等待者，避免回执等满整个窗口。
                     var waitedMs = 0;
-                    while (_buffer.Reader.Count < batchSize / 2 && waitedMs < _tuning.FlushIntervalMs)
+                    while (_buffer.Reader.Count < batchSize / 2 && !_buffer.HasPersistWaiters && waitedMs < _tuning.FlushIntervalMs)
                     {
                         var step = Math.Min(5, _tuning.FlushIntervalMs - waitedMs);
                         await Task.Delay(step, stoppingToken);
