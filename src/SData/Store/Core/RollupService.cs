@@ -63,17 +63,18 @@ public class RollupService : BackgroundService
     /// 单轮回填（5m 与 1h 各一个窗口；内部方法供测试直调）.
     /// </summary>
     /// <param name="cancellationToken">取消.</param>
+    /// <param name="asOf">指定回填时刻，默认为获得维护锁后的当前 UTC 时间.</param>
     /// <returns>Task.</returns>
-    internal async Task BackfillAsync(CancellationToken cancellationToken)
+    internal async Task BackfillAsync(CancellationToken cancellationToken, DateTimeOffset? asOf = null)
     {
         var started = Stopwatch.GetTimestamp();
         try
         {
             using var maintenanceLease = await _connectionManager.LockMaintenanceAsync(cancellationToken);
             using var sourceLease = await _connectionManager.ReadSourcesAsync(cancellationToken);
-            var now = DateTimeOffset.UtcNow;
-            await BackfillWindowAsync(TimeTables.Rollup5mTable, TimeSpan.FromMinutes(5), "5 minutes", Window5m, now, cancellationToken);
-            await BackfillWindowAsync(TimeTables.Rollup1hTable, TimeSpan.FromHours(1), "1 hour", Window1h, now, cancellationToken);
+            var now = asOf ?? DateTimeOffset.UtcNow;
+            await BackfillWindowAsync(TimeTables.Rollup5mTable, TimeSpan.FromMinutes(5), Window5m, now, cancellationToken);
+            await BackfillWindowAsync(TimeTables.Rollup1hTable, TimeSpan.FromHours(1), Window1h, now, cancellationToken);
         }
         finally
         {
@@ -81,7 +82,7 @@ public class RollupService : BackgroundService
         }
     }
 
-    private async Task BackfillWindowAsync(string table, TimeSpan step, string stepSql, TimeSpan window, DateTimeOffset now, CancellationToken cancellationToken)
+    private async Task BackfillWindowAsync(string table, TimeSpan step, TimeSpan window, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var to = FloorToStep(now, step);
         var from = to - window;
@@ -90,7 +91,7 @@ public class RollupService : BackgroundService
         var watermark = await LoadWatermarkAsync(table, cancellationToken);
         if (watermark.HasValue)
         {
-            from = Max(from, watermark.Value - LateWindow);
+            from = Max(from, FloorToStep(watermark.Value - LateWindow, step));
         }
 
         var tables = _connectionManager.GetDayTables(TimeTables.MetricsPrefix, from, to);
@@ -103,22 +104,24 @@ public class RollupService : BackgroundService
         for (var bucket = from; bucket < to; bucket += step)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var end = bucket + step;
+            var lastBucket = end == to;
             using var queryLease = await _connectionManager.LockQueryAsync(cancellationToken);
             using var connection = _connectionManager.CloneConnection();
             using var command = connection.CreateCommand();
             command.Parameters.Add(new DuckDBParameter("from", LogStore.ToDb(bucket)));
-            command.Parameters.Add(new DuckDBParameter("to", LogStore.ToDb(bucket + step)));
+            command.Parameters.Add(new DuckDBParameter("to", LogStore.ToDb(end)));
             var union = string.Join(" UNION ALL ", tables.Select(t => $"SELECT name, labels, ts, value FROM {t} WHERE ts >= $from AND ts < $to"));
 
-            // 先按 (name, labels, bucket) 聚合，再对分组结果算 md5，避免逐行哈希
+            // 查询区间恰好覆盖一个桶，直接使用区间起点，再按分组结果算 md5。
             command.CommandText = $"""
                 CREATE TEMP TABLE sdata_rollup_stage AS
-                SELECT name, md5(coalesce(labels, '')) AS labels_hash, labels, bucket_ts, min, max, sum, count
+                SELECT name, md5(coalesce(labels, '')) AS labels_hash, labels, $from AS bucket_ts, min, max, sum, count
                 FROM (
-                    SELECT name, labels, time_bucket(INTERVAL '{stepSql}', ts) AS bucket_ts,
+                    SELECT name, labels,
                            min(value) AS min, max(value) AS max, sum(value) AS sum, count(*) AS count
                     FROM ({union})
-                    GROUP BY name, labels, bucket_ts
+                    GROUP BY name, labels
                 )
                 """;
             await using var timer = new Timer(_ =>
@@ -130,13 +133,15 @@ public class RollupService : BackgroundService
             await command.ExecuteNonQueryAsync(cancellationToken);
             using var writeLease = await _connectionManager.LockWriteAsync(cancellationToken);
             using var transaction = connection.BeginTransaction();
-            command.CommandText = $"DELETE FROM {table} WHERE bucket_ts >= $from AND bucket_ts < $to";
+            // 旧版可能写入当前未关闭的小时，一并在最后一个闭桶事务内清除。
+            var upperBound = lastBucket && table == TimeTables.Rollup1hTable ? "<=" : "<";
+            command.CommandText = $"DELETE FROM {table} WHERE bucket_ts >= $from AND bucket_ts {upperBound} $to";
             await command.ExecuteNonQueryAsync(cancellationToken);
             command.Parameters.Clear();
             command.CommandText = $"INSERT INTO {table} SELECT * FROM sdata_rollup_stage";
             var insertedRows = await command.ExecuteNonQueryAsync(cancellationToken);
 
-            if (bucket + step >= to)
+            if (lastBucket)
             {
                 command.Parameters.Clear();
                 command.CommandText = """
