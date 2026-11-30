@@ -37,8 +37,16 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     {
         if (!_settingsProvider.GetMqInstances().Any(x => x.Id == instanceId && IsRunnable(x))) return false;
         _retryRequests.TryAdd(instanceId, 0);
-        try { _wake.Release(); } catch (SemaphoreFullException) { }
+        SignalReconcile();
         return true;
+    }
+
+    private void SignalReconcile()
+    {
+        if (!_stoppingToken.IsCancellationRequested)
+        {
+            try { _wake.Release(); } catch (SemaphoreFullException) { }
+        }
     }
 
     /// <summary>
@@ -270,8 +278,14 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
                 continue;
             }
 
+            var completion = handle.RequestStop();
+            if (handle.StopWaitExpired && !completion.IsCompleted)
+            {
+                continue;
+            }
+
             var reason = retry ? "管理员立即重试" : configured ? "配置变更或任务结束" : "实例已删除或停用";
-            (stopping ??= []).Add(handle.RequestStop(), new(id, handle, reason, retry));
+            (stopping ??= []).Add(completion, new(id, handle, reason, retry));
         }
 
         return stopping;
@@ -307,8 +321,15 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             timer.Cancel();
         }
 
-        foreach (var stop in stopping.Values)
+        foreach (var (completion, stop) in stopping)
         {
+            if (_stoppingToken.CanBeCanceled && !_stoppingToken.IsCancellationRequested)
+            {
+                stop.Handle.StopWaitExpired = true;
+                _ = completion.ContinueWith(static (_, state) => ((MqConsumerManagerService)state!).SignalReconcile(),
+                    this, _stoppingToken, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+
             _logger.LogWarning("MQ 消费者尚未退出，延后重建（实例={InstanceId}，{Reason}）", stop.Id, stop.Reason);
         }
     }
@@ -367,6 +388,8 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
         public Task ConsumerTask { get; } = task;
 
         public CancellationTokenSource Cts { get; } = cts;
+
+        public bool StopWaitExpired { get; set; }
 
         public Task RequestStop() => _stop ??= Task.WhenAll(ConsumerTask, Cts.CancelAsync());
     }

@@ -320,6 +320,13 @@ Feature: 数据接入
     Then 本轮发出全部取消请求，按一轮共享期限等待
     And 新实例和已经退出的实例及时启动，未退出的实例在后续轮次退出后才重建
 
+  @INGEST-MQ-SHUTDOWN-WAKE @auto:xunit
+  Scenario: 超时的旧消费者退出后立即协调
+    Given 后台管理器的旧消费者已超出共享退出窗口，期间它仍未退出
+    When 管理器再次协调，随后旧消费者退出
+    Then 再次协调直接保留旧句柄，退出前没有替代消费者
+    And 退出后主动协调，并按最新配置启动替代消费者
+
   @INGEST-MQ-SAVED-CONFIG @auto:xunit
   Scenario: 复用未变的已保存配置并按实例更新消费者
     Given SQLite 已保存两个运行中的消费实例和它们的主题解析规则
