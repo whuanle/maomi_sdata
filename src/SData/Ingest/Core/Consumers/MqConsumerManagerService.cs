@@ -31,15 +31,32 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
     private CancellationToken _stoppingToken;
-    private SavedConfiguration? _savedConfiguration;
+    private volatile SavedConfiguration? _savedConfiguration;
 
     public bool RequestRetry(long instanceId)
     {
-        if (!_settingsProvider.GetMqInstances().Any(x => x.Id == instanceId && IsRunnable(x))) return false;
+        if (!IsRetryTargetRunnable(instanceId)) return false;
         _retryRequests.TryAdd(instanceId, 0);
         SignalReconcile();
         return true;
     }
+
+    private bool IsRetryTargetRunnable(long instanceId)
+    {
+        var saved = _savedConfiguration;
+        if (saved is null)
+        {
+            return ContainsRunnableInstance(_settingsProvider.GetMqInstances(), instanceId);
+        }
+
+        var (configured, _) = _settingsProvider.ReadMqInstances(saved.Revision);
+        return configured is null
+            ? saved.Desired.ContainsKey(instanceId)
+            : ContainsRunnableInstance(configured, instanceId);
+    }
+
+    private static bool ContainsRunnableInstance(List<MqInstanceOptions> configured, long instanceId)
+        => configured.Any(instance => instance.Id == instanceId && IsRunnable(instance));
 
     private void SignalReconcile()
     {
@@ -112,11 +129,12 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
         List<MqInstanceOptions> configured;
         try
         {
-            var (instances, revision) = _settingsProvider.ReadMqInstances(_savedConfiguration?.Revision);
+            var saved = _savedConfiguration;
+            var (instances, revision) = _settingsProvider.ReadMqInstances(saved?.Revision);
             if (instances is null)
             {
-                configured = _savedConfiguration!.Configured;
-                desired = _savedConfiguration.Desired;
+                configured = saved!.Configured;
+                desired = saved.Desired;
             }
             else
             {

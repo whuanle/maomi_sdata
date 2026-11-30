@@ -327,6 +327,13 @@ Feature: 数据接入
     Then 再次协调直接保留旧句柄，退出前没有替代消费者
     And 退出后主动协调，并按最新配置启动替代消费者
 
+  @INGEST-MQ-RETRY-CONFIG @auto:xunit
+  Scenario: 立即重试按已生效的配置校验实例
+    Given 后台已校验一版保存的配置，管理员随后保存启用、停用或新增实例
+    When 管理员在下一次协调前请求立即重试
+    Then 按刚保存的配置接受可运行实例，拒绝停用或不存在的实例
+    And 保存的配置无法读取时按当前文件回退校验
+
   @INGEST-MQ-SAVED-CONFIG @auto:xunit
   Scenario: 复用未变的已保存配置并按实例更新消费者
     Given SQLite 已保存两个运行中的消费实例和它们的主题解析规则
