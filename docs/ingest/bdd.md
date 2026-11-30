@@ -334,6 +334,13 @@ Feature: 数据接入
     Then 按刚保存的配置接受可运行实例，拒绝停用或不存在的实例
     And 保存的配置无法读取时按当前文件回退校验
 
+  @INGEST-MQ-RETRY-WAKE @auto:xunit
+  Scenario: 重试突发请求合并唤醒并在后续轮次继续处理
+    Given 后台正在等待第一个实例退出，两个实例同时收到重复的立即重试
+    When 允许第一个实例退出并等待突发请求处理完成，再向第二个实例发出一条新请求
+    Then 两个实例在处理这批请求时各完成一次重建
+    And 最后的新请求再次唤醒后台并重建第二个实例
+
   @INGEST-MQ-SAVED-CONFIG @auto:xunit
   Scenario: 复用未变的已保存配置并按实例更新消费者
     Given SQLite 已保存两个运行中的消费实例和它们的主题解析规则

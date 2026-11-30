@@ -30,6 +30,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, byte> _retryRequests = new();
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
+    private int _wakePending;
     private CancellationToken _stoppingToken;
     private volatile SavedConfiguration? _savedConfiguration;
 
@@ -60,9 +61,9 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
 
     private void SignalReconcile()
     {
-        if (!_stoppingToken.IsCancellationRequested)
+        if (!_stoppingToken.IsCancellationRequested && Interlocked.CompareExchange(ref _wakePending, 1, 0) == 0)
         {
-            try { _wake.Release(); } catch (SemaphoreFullException) { }
+            _wake.Release();
         }
     }
 
@@ -102,7 +103,11 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             while (!stoppingToken.IsCancellationRequested)
             {
                 await ReconcileAsync();
-                await _wake.WaitAsync(TimeSpan.FromSeconds(PollIntervalSeconds), stoppingToken);
+                if (await _wake.WaitAsync(TimeSpan.FromSeconds(PollIntervalSeconds), stoppingToken))
+                {
+                    // Clear before the next round reads the work covered by this signal.
+                    Interlocked.Exchange(ref _wakePending, 0);
+                }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
