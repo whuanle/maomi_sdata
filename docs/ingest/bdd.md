@@ -342,6 +342,13 @@ Feature: 数据接入
     Then 两个实例在处理这批请求时各完成一次重建
     And 最后的新请求再次唤醒后台并重建第二个实例
 
+  @INGEST-MQ-RETRY-PRUNE @auto:xunit
+  Scenario: 启动或停用期间清理失去目标的重试
+    Given MQ 实例配置已启用，但暂未建立消费会话
+    When 实例收到重复重试并完成启动，随后再次重试时被停用
+    Then 首次启动和以后恢复启用都只建立一次会话
+    And 实例运行期间的重复重试合并为一次重建
+
   @INGEST-MQ-SAVED-CONFIG @auto:xunit
   Scenario: 复用未变的已保存配置并按实例更新消费者
     Given SQLite 已保存两个运行中的消费实例和它们的主题解析规则

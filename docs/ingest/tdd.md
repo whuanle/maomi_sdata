@@ -48,6 +48,7 @@
 | @INGEST-MQ-SHUTDOWN-WAKE | `MqRetryNotificationTests.TimedOutConsumerExitWakesTheManagerAndUsesLatestConfiguration` | 2026-11-30 使用真实后台循环，覆盖超时后再次协调、完成即唤醒、按最新配置启动一次 |
 | @INGEST-MQ-RETRY-CONFIG | `MqRetryNotificationTests.ImmediateRetryReadsSavedChangesBeforeTheNextReconciliation` | 2026-11-30 真实 SQLite 覆盖首次协调前、版本命中、保存启停和新增配置，以及文件回退主题变更后的重试资格 |
 | @INGEST-MQ-RETRY-WAKE | `MqRetryNotificationTests.ConcurrentRetrySignalsCarryPendingWorkIntoEachNextRound` | 2026-11-30 真实后台循环覆盖协调轮次内的并发重试，以及处理完成后下一条请求再次唤醒 |
+| @INGEST-MQ-RETRY-PRUNE | `MqRetryNotificationTests.ImmediateRetryCoalescesRequestsAndNeverOverlapsConsumers` | 2026-11-30 覆盖首次启动、停用再启用、并发重复重试和同一实例会话互斥 |
 | @INGEST-MQ-SAVED-CONFIG | `MqRetryNotificationTests.ReconcileReusesSavedConfigurationAndRestartsOnlyTheChangedInstance` | 2026-11-30 真实 SQLite 核对版本复用、原样保存、单实例重建，以及文件回退恢复后的会话与重试资格 |
 | @INGEST-MQ-FILE-FINGERPRINT | `MqRetryNotificationTests.ReconcileDetectsInPlaceFileRuleChangesWithReusableFingerprints` | 2026-11-30 核对重复协调、等长 Unicode 变更、异常后清除已移除候选实例，以及大配置扩缩 |
 | @INGEST-MQ-RUNTIME-PRUNE | `MqRetryNotificationTests.ReconcilePrunesStaleRuntimeWhileAnActiveTopicIsLocked` | 2026-11-30 协调可在主题锁释放前清理孤立实例。核对活跃会话和主题更新、退出前后运行态，以及删除禁用实例后的清理 |
