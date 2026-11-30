@@ -5,6 +5,7 @@
 ## 配置
 
 - 搜索告警的预算、热数据限制和超时处置见 [Alerts 运维](../alerts/sop.md)。不要用返回行数推断扫描成本；按生产近似数据复测搜索 P95 与摄取吞吐。
+- 对比 DSL 大结果集时，分别采集对象行和列式行的接口延迟与响应中的 `took`。使用包含可空列的数据并核对列序和响应内容。
 
 - `SData:DuckDb`：Path / MemoryLimit（默认 512MB）/ Threads（默认 2，0=自动）/ MaxConcurrentQueries（默认 1，钳位 1–32）/ QueryTimeoutSeconds（默认30秒，1–300）/ MaxQueryDays / Retention.{Logs,Traces,Metrics,Iot}。
 - 内存限制可在管理员系统设置的 DuckDB 页签手动调大，保存立即生效、重启恢复；容量格式、资源余量及失败处置见 [Settings运维](../settings/sop.md)。文件 MemoryLimit 仅作未保存时的回退。
