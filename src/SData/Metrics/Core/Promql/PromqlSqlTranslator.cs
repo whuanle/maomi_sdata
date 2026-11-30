@@ -42,10 +42,15 @@ public static class PromqlSqlTranslator
         };
     }
 
+    internal static PromqlSqlPlan? BuildRangeSelector(PromqlVectorSelector selector, DateTimeOffset from, DateTimeOffset to, ResolvedTables tables, TimeSpan step)
+    {
+        return BuildSelector(selector, null, from, to, tables, step.Ticks / TimeSpan.TicksPerMicrosecond);
+    }
+
     /// <summary>
-    /// 选择器（即时/范围）→ 每序列一行值.
+    /// 选择器输出每个序列的值，范围批次另外输出所在的时间桶.
     /// </summary>
-    private static PromqlSqlPlan? BuildSelector(PromqlVectorSelector selector, TimeSpan? rateRange, DateTimeOffset from, DateTimeOffset to, ResolvedTables tables)
+    private static PromqlSqlPlan? BuildSelector(PromqlVectorSelector selector, TimeSpan? rateRange, DateTimeOffset from, DateTimeOffset to, ResolvedTables tables, long? bucketMicroseconds = null)
     {
         var sqlTables = BuildTableUnion(tables);
         if (sqlTables.Length == 0)
@@ -82,11 +87,23 @@ public static class PromqlSqlTranslator
             valueExpr = "arg_max(value, ts)";
         }
 
+        var bucketProjection = string.Empty;
+        var bucketGroup = string.Empty;
+        var orderBy = string.Empty;
+        if (bucketMicroseconds.HasValue)
+        {
+            parameters.Add(new DuckDBParameter("bucket_us", bucketMicroseconds.Value));
+            bucketProjection = "((epoch_us(ts) - epoch_us($from::TIMESTAMP)) // $bucket_us) AS bucket, ";
+            bucketGroup = ", bucket";
+            orderBy = "ORDER BY bucket";
+        }
+
         var sql = $"""
-            SELECT name, labels, {valueExpr} AS value
+            SELECT {bucketProjection}name, labels, {valueExpr} AS value
             FROM {sqlTables}
             WHERE {string.Join(" AND ", conditions)}
-            GROUP BY name, labels
+            GROUP BY name, labels{bucketGroup}
+            {orderBy}
             """;
         return new PromqlSqlPlan(sql, parameters, tables);
     }
