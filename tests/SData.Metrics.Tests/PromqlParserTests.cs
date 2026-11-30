@@ -17,6 +17,7 @@ public class PromqlParserTests
     [InlineData("node_cpu_seconds_total")]
     [InlineData("_private:rate5m")]
     [InlineData("up{job=\"node\"}")]
+    [InlineData(" up{job=\"node\"} \t\n")]
     [InlineData("up{job=\"node\",instance!=\"localhost:9100\"}")]
     [InlineData("up{job=~\"node|gateway\",env!~\"prod.*\"}")]
     [InlineData("rate(http_requests_total[5m])")]
@@ -124,6 +125,39 @@ public class PromqlParserTests
 
         Assert.Equal(position, error.Position);
         Assert.Contains("时长", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("topk(1.9,up)", 1)]
+    [InlineData("bottomk(2e0,up)", 2)]
+    [InlineData("topk(2147483647.125,up)", int.MaxValue)]
+    [InlineData("bottomk(0,up)", 0)]
+    public void Parse_RankingCount_PreservesTruncation(string expression, int expected)
+    {
+        var aggregate = Assert.IsType<PromqlAggregate>(Parse(expression));
+
+        Assert.Equal(expected, aggregate.Param);
+    }
+
+    [Theory]
+    [InlineData("up extra", 3, "多余内容")]
+    [InlineData("up,other", 2, "多余内容")]
+    [InlineData("up)", 2, "多余内容")]
+    [InlineData("up offset 1s offset 2s", 13, "多余内容")]
+    [InlineData("rate(up[5m]) extra", 13, "多余内容")]
+    [InlineData("topk(2147483648,up)", 5, "数量参数无效")]
+    [InlineData("bottomk(1e400,up)", 8, "数量参数无效")]
+    [InlineData("topk(3..5,up)", 5, "数量参数无效")]
+    [InlineData("sum(2,up)", 4, "仅 topk/bottomk 支持数量参数")]
+    [InlineData("max by (host)(2,up)", 14, "仅 topk/bottomk 支持数量参数")]
+    [InlineData("1..2", 0, "数值无效")]
+    [InlineData("1e400", 0, "数值无效")]
+    public void Parse_InvalidTailOrNumericArgument_ReturnsLocatedError(string expression, int position, string message)
+    {
+        var error = Assert.Throws<PromqlParseException>(() => Parse(expression));
+
+        Assert.Equal(position, error.Position);
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
     }
 
     // ---------- 非法表达式拒绝 ----------

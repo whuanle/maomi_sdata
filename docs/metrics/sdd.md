@@ -38,6 +38,7 @@ metrics_{day}（name/ts/value/labels/kind）和 metrics_rollup_5m/1h（C6）。�
 - 批量读取分组投影时，复用一个临时标签字典查找序列。首次出现的组接管字典并加入结果索引，命中已有组时清空临时字典供后续行使用。临时字典随请求释放，按标签全集的分组规则继续区分缺失、空字符串和大小写。
 - .NET PromQL 将选择器已解析的非负 `offset` 用于采样窗口。冷热表解析和 SQL 均以偏移后的 UTC 区间为准，返回时间戳沿用请求的求值区间和步长。rate 回看左边界截到偏移后的采样起点，分批条件按采样边界精度判断。[PromQL 时间偏移规则](https://prometheus.io/docs/prometheus/latest/querying/basics/#offset-modifier)
 - .NET 表达式时长和 HTTP step 共用十进制转换。乘法前检查整单位上界，乘法后核对 TimeSpan 的 tick 范围，转换时截去不足一个 tick 的部分。表达式错误报告字符位置，步长无效返回 bad_data。逐桶路径先比较剩余跨度再推进，末桶终点截到请求终点。
+- .NET PromQL 解析完整表达式后要求到达末尾。数值必须有效且有限，只有 topk 和 bottomk 支持数量参数，截去小数部分后须落在 Int32 非负范围。解析失败时报告字符位置，执行器在解析成功后才访问存储。
 - .NET 嵌套 by 根据内层计划声明的标签名按列序号分组。标签名按序数匹配，缺失投影使用 NULL。响应按计划声明恢复标签名，与数值列、分桶列和大小写不同的标签各自独立。内层返回原始标签 JSON 时，使用绑定路径提取分组键。[PromQL 聚合运算](https://prometheus.io/docs/prometheus/latest/querying/operators/#aggregation-operators)
 - 外层无分组或空 by 的归约同样按列序号给内层投影命名。聚合表达式引用独立的数值列，标签缺失或标签名与 value、bucket 相同均不影响。
 - 普通 by 和 by 排名从原始标签一次提取绑定的路径列表，只保留字符串标签。损坏的 JSON、非对象、JSON null 及其他类型按缺失处理。指定 `__name__` 时，缺失的字符串标签可回落到源指标名。普通 by 按不同原标签复用分组键，聚合后再将规范 JSON 字符串解码为标签值。[DuckDB JSON 函数](https://duckdb.org/docs/1.5/data/json/json_functions)

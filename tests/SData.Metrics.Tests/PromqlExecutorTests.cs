@@ -188,6 +188,29 @@ public class PromqlExecutorTests : IDisposable
         Assert.Equal(1, QueryCount() - before);
     }
 
+    [Theory]
+    [InlineData("parse_fixture leftover", false)]
+    [InlineData("parse_fixture offset 1s offset 2s", true)]
+    [InlineData("sum(2,parse_fixture)", false)]
+    [InlineData("topk(2147483648,parse_fixture)", true)]
+    public async Task InvalidTailOrNumericArgument_ReturnsBadDataBeforeQueryingDuckDb(string expression, bool range)
+    {
+        var controller = new PromController(_executor);
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(2);
+        Insert("parse_fixture", from, 5d, "{}");
+        var before = QueryCount();
+
+        var result = range
+            ? await controller.QueryRange(expression, UnixTime(from), UnixTime(to), "1s", CancellationToken.None)
+            : await controller.Query(expression, UnixTime(to), CancellationToken.None);
+
+        var response = JsonSerializer.SerializeToElement(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.Equal("error", response.GetProperty("status").GetString());
+        Assert.Equal("bad_data", response.GetProperty("errorType").GetString());
+        Assert.Equal(before, QueryCount());
+    }
+
     private static string UnixTime(DateTimeOffset value) => value.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
 
     [Theory]
