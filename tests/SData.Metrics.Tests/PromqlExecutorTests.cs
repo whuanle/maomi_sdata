@@ -949,6 +949,91 @@ public class PromqlExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task NestedBy_KeepsExactLabelsEvenWhenTheirNamesMatchSqlColumns()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        const string labels = """{"name":"named","labels":"{\"region\":\"west\"}","value":"tag","bucket":"west","Host":"Upper","host":"lower"}""";
+        Insert("nested_by", from, 2, labels);
+        Insert("nested_by", from.AddSeconds(1), 5, labels);
+        const string expression =
+            "max by (host, Host, bucket, value, labels, name)(sum by (name, labels, value, bucket, Host, host)(nested_by))";
+
+        var vector = await _executor.ExecuteAsync(expression, from, from.AddSeconds(2), null);
+        var matrix = await _executor.ExecuteAsync(expression, from, from.AddSeconds(2), TimeSpan.FromSeconds(1));
+
+        Assert.Equal((from.AddMilliseconds(1999), 5d), Assert.Single(vector.Result).Value);
+        var series = Assert.Single(matrix.Result);
+        Assert.Equal([(from.AddMilliseconds(999), 2d), (from.AddMilliseconds(1999), 5d)], series.Values);
+        foreach (var projected in new[] { Assert.Single(vector.Result), series })
+        {
+            Assert.Equal(6, projected.Metric.Count);
+            Assert.Equal("named", projected.Metric["name"]);
+            Assert.Equal("""{"region":"west"}""", projected.Metric["labels"]);
+            Assert.Equal("tag", projected.Metric["value"]);
+            Assert.Equal("west", projected.Metric["bucket"]);
+            Assert.Equal("Upper", projected.Metric["Host"]);
+            Assert.Equal("lower", projected.Metric["host"]);
+        }
+    }
+
+    [Theory]
+    [InlineData("sum", 10d, 14d)]
+    [InlineData("avg", 5d, 7d)]
+    [InlineData("min", 3d, 5d)]
+    [InlineData("max", 7d, 9d)]
+    [InlineData("count", 2d, 2d)]
+    public async Task NestedBy_AggregatesOnlyLabelsRetainedByTheInnerExpression(string operation, double first, double last)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("nested_by", from, 3, """{"service":"edge","host":"a","discarded":"red"}""");
+        Insert("nested_by", from, 7, """{"service":"edge","host":"b","discarded":"green"}""");
+        Insert("nested_by", from.AddSeconds(1), 5, """{"service":"edge","host":"a","discarded":"red"}""");
+        Insert("nested_by", from.AddSeconds(1), 9, """{"service":"edge","host":"b","discarded":"green"}""");
+        Insert("nested_by", from.AddSeconds(1), 21, """{"host":"c","discarded":"blue"}""");
+        var to = from.AddMilliseconds(1500);
+        var expression = $"{operation} by (discarded, service)(sum by (host, service)(nested_by))";
+
+        var result = await _executor.ExecuteAsync(expression, from, to, TimeSpan.FromSeconds(1));
+
+        Assert.Equal(2, result.Result.Count);
+        var edge = Assert.Single(result.Result, item => item.Metric.ContainsKey("service"));
+        Assert.Equal("edge", edge.Metric["service"]);
+        Assert.Single(edge.Metric);
+        Assert.Equal([(from.AddMilliseconds(999), first), (to.AddMilliseconds(-1), last)], edge.Values);
+        var missing = Assert.Single(result.Result, item => item.Metric.Count == 0);
+        Assert.Equal((to.AddMilliseconds(-1), operation == "count" ? 1d : 21d), Assert.Single(missing.Values));
+    }
+
+    [Theory]
+    [InlineData("max by (service)(sum without (host)(sum by (service, host)(nested_by)))", "service", 8d)]
+    [InlineData("max by (service)(topk by (service)(1, sum by (service, host)(nested_by)))", "service", 5d)]
+    [InlineData("count by (discarded)(max by (service)(sum by (service, host)(nested_by)))", null, 1d)]
+    public async Task NestedBy_ComposesAcrossProjectedAndRawLabelPlans(string expression, string? outputLabel, double value)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("nested_by", from, 3, """{"service":"edge","host":"a","discarded":"red"}""");
+        Insert("nested_by", from, 5, """{"service":"edge","host":"b","discarded":"green"}""");
+        var to = from.AddSeconds(1);
+
+        var result = await _executor.ExecuteAsync(expression, from, to, null);
+        var empty = await _executor.ExecuteAsync(expression, to, to.AddSeconds(1), null);
+
+        var point = Assert.Single(result.Result);
+        Assert.Equal((to.AddMilliseconds(-1), value), point.Value);
+        if (outputLabel == null)
+        {
+            Assert.Empty(point.Metric);
+        }
+        else
+        {
+            Assert.Equal("edge", point.Metric[outputLabel]);
+            Assert.Single(point.Metric);
+        }
+
+        Assert.Empty(empty.Result);
+    }
+
+    [Fact]
     public async Task RankedBy_KeepsNestedProjectedLabels()
     {
         var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);

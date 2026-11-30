@@ -179,6 +179,13 @@ Feature: 指标查询
     Then 按偏移后的样本区间解析存储和读取半开窗口，返回点使用原请求的时间轴
     And 亚微秒边界走逐桶求值，偏移越过支持的日期下界返回 bad_data 对应错误
 
+  @METRICS-PROM22 @auto:xunit
+  Scenario: PromQL 嵌套 by 按内层保留的标签聚合
+    Given 内层聚合投影标签列，其中可包含与 SQL 列同名的标签及大小写不同的标签名
+    When 外层 sum、avg、min、max 或 count 按这些标签执行聚合
+    Then 外层使用内层输出的标签和值，已丢弃和缺失的标签不再出现在响应
+    And 即时和范围查询保留标签原名，空窗不返回虚构的序列
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列

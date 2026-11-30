@@ -255,19 +255,19 @@ public class PromqlExecutor : IPromqlExecutor
     private static (Dictionary<string, string> Metric, double Value) ReadSample(DbDataReader reader, PromqlSqlPlan plan, int firstLabelColumn = 0)
     {
         var valueColumn = reader.FieldCount - 1;
-        if (!plan.ProjectsLabels)
+        if (plan.ProjectedLabelNames is not { } projectedLabels)
         {
             return (DecodeRawMetric(ReadRawSeriesKey(reader, plan.HasMetricName, firstLabelColumn)),
                 Convert.ToDouble(reader.GetValue(valueColumn)));
         }
 
-        // 分组列使用查询指定的标签名。
+        // 读取计划中的标签名，保留大小写和与物理列同名的标签。
         var metric = new Dictionary<string, string>();
-        for (var column = firstLabelColumn; column < valueColumn; column++)
+        for (var i = 0; i < projectedLabels.Count; i++)
         {
-            if (reader.GetValue(column) is string labelValue)
+            if (reader.GetValue(firstLabelColumn + i) is string labelValue)
             {
-                metric[reader.GetName(column)] = labelValue;
+                metric[projectedLabels[i]] = labelValue;
             }
         }
 

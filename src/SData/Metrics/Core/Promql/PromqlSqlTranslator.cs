@@ -239,15 +239,35 @@ public static class PromqlSqlTranslator
             return BuildRanking(aggregate, inner, parameters, input, groupKey, byBucket);
         }
 
-        var projectsLabels = aggregate.GroupingLabels is { Count: > 0 };
-
-        var keys = projectsLabels
-            ? aggregate.GroupingLabels!.Select((label, i) =>
+        var projectedLabels = aggregate.GroupingLabels is { Count: > 0 } ? aggregate.GroupingLabels : null;
+        string source;
+        string[] keys = [];
+        if (projectedLabels != null && inner.ProjectedLabelNames is { } innerLabels)
+        {
+            source = AliasProjectedColumns(inner, "samples", byBucket);
+            var positions = new Dictionary<string, int>(innerLabels.Count, StringComparer.Ordinal);
+            for (var i = 0; i < innerLabels.Count; i++)
             {
-                parameters.Add(new DuckDBParameter($"group_path{i}", $"$.{label}"));
-                return $"json_extract_string(labels, $group_path{i})";
-            }).ToArray()
-            : [];
+                positions.TryAdd(innerLabels[i], i);
+            }
+
+            keys = projectedLabels.Select(label => positions.TryGetValue(label, out var position)
+                ? $"samples.tag{position}"
+                : "CAST(NULL AS VARCHAR)").ToArray();
+        }
+        else
+        {
+            source = $"({inner.Sql}) AS samples";
+            if (projectedLabels != null)
+            {
+                keys = projectedLabels.Select(label =>
+                {
+                    var path = $"group_path{parameters.Count}";
+                    parameters.Add(new DuckDBParameter(path, $"$.{label}"));
+                    return $"json_extract_string(samples.labels, ${path})";
+                }).ToArray();
+            }
+        }
 
         var groups = new List<string>(keys.Length + 1);
         if (byBucket)
@@ -257,13 +277,13 @@ public static class PromqlSqlTranslator
 
         groups.AddRange(keys);
         var groupClause = groups.Count > 0 ? $"GROUP BY {string.Join(", ", groups)}" : "HAVING count(*) > 0";
-        var labelOut = projectsLabels ? KeyProjections(aggregate.GroupingLabels!, keys) : "NULL AS labels";
+        var labelOut = projectedLabels != null ? KeyProjections(projectedLabels, keys) : "NULL AS labels";
         var bucketOut = byBucket ? "samples.bucket, " : string.Empty;
         var orderBy = byBucket ? "ORDER BY samples.bucket" : string.Empty;
-        var outerSql = $"SELECT {bucketOut}{labelOut}, {AggregateValue(aggregate)} AS value FROM ({inner.Sql}) AS samples {groupClause} {orderBy}";
+        var outerSql = $"SELECT {bucketOut}{labelOut}, {AggregateValue(aggregate)} AS value FROM {source} {groupClause} {orderBy}";
         return new PromqlSqlPlan(outerSql, parameters, inner.Tables)
         {
-            ProjectedLabelNames = projectsLabels ? aggregate.GroupingLabels : null,
+            ProjectedLabelNames = projectedLabels,
         };
     }
 
@@ -370,26 +390,25 @@ public static class PromqlSqlTranslator
 
     private static string PackProjectedLabels(PromqlSqlPlan inner, List<DuckDBParameter> parameters, bool byBucket)
     {
-        var columns = new List<string>();
-        if (byBucket)
-        {
-            columns.Add("bucket");
-        }
-
-        // 按列序号命名，避免名为 value 或 bucket 的分组标签与输出列冲突。
         var arguments = new List<string>();
-        foreach (var label in inner.ProjectedLabelNames!)
+        var labels = inner.ProjectedLabelNames!;
+        for (var i = 0; i < labels.Count; i++)
         {
             var key = $"packed_label{parameters.Count}";
-            parameters.Add(new DuckDBParameter(key, label));
-            var column = $"tag{columns.Count}";
-            columns.Add(column);
-            arguments.Add($"${key}, projected.{column}");
+            parameters.Add(new DuckDBParameter(key, labels[i]));
+            arguments.Add($"${key}, projected.tag{i}");
         }
 
-        columns.Add("value");
         var bucket = byBucket ? "projected.bucket, " : string.Empty;
-        return $"SELECT {bucket}json_object({string.Join(", ", arguments)})::VARCHAR AS labels, projected.value FROM ({inner.Sql}) AS projected({string.Join(", ", columns)})";
+        return $"SELECT {bucket}json_object({string.Join(", ", arguments)})::VARCHAR AS labels, projected.value FROM {AliasProjectedColumns(inner, "projected", byBucket)}";
+    }
+
+    private static string AliasProjectedColumns(PromqlSqlPlan inner, string alias, bool byBucket)
+    {
+        // 按列序号命名，使用户标签与 SQL 列名及大小写变体彼此独立。
+        var labels = Enumerable.Range(0, inner.ProjectedLabelNames!.Count).Select(i => $"tag{i}");
+        var bucket = byBucket ? "bucket, " : string.Empty;
+        return $"({inner.Sql}) AS {alias}({bucket}{string.Join(", ", labels)}, value)";
     }
 
     private static string AggregateValue(PromqlAggregate aggregate)

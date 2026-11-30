@@ -35,6 +35,7 @@ metrics_{day}（name/ts/value/labels/kind）和 metrics_rollup_5m/1h（C6）。�
 - .NET PromQL 范围查询在单次请求内按完整标签键值集合索引响应序列。索引忽略属性枚举顺序，按序数比较名称及值。响应仍按序列第一次出现的顺序返回，点位继续按桶追加。
 - 批量读取原标签列时，单次请求最多以 4,096 个指标名和原标签字符串组合复用已注册的序列。其他原标签继续按完整标签集合注册，历史文本的等价标签组沿用同一个响应序列。独立分组投影按各自列读取。
 - .NET PromQL 将选择器已解析的非负 `offset` 用于采样窗口。冷热表解析和 SQL 均以偏移后的 UTC 区间为准，返回时间戳沿用请求的求值区间和步长。rate 回看左边界截到偏移后的采样起点，分批条件按采样边界精度判断。[PromQL 时间偏移规则](https://prometheus.io/docs/prometheus/latest/querying/basics/#offset-modifier)
+- .NET 嵌套 by 根据内层计划声明的标签名按列序号分组。标签名按序数匹配，缺失投影使用 NULL。响应按计划声明恢复标签名，与数值列、分桶列和大小写不同的标签各自独立。内层返回原始标签 JSON 时，使用绑定路径提取分组键。[PromQL 聚合运算](https://prometheus.io/docs/prometheus/latest/querying/operators/#aggregation-operators)
 - 普通范围选择器在起点和步长与 DuckDB 微秒精度对齐时批量读取，每次最多 128 桶。SQL 按相对起点的桶号及原始标签分组，取样范围为半开区间。部分末桶使用实际结束时间。单桶和亚微秒边界沿用逐桶求值。[DuckDB 时间戳函数](https://duckdb.org/docs/1.5/sql/functions/timestamp#epoch_ustimestamp)
 - .NET PromQL 先按原标签文本压缩样本，再按规范化的顶层标签对象归并序列。选择器保留最新非空样本的时间，用它比较不同原标签组。rate 保留各组极值，在窗口计算前合并等价标签。历史无效 JSON、非对象、重复键及 NULL 标签保留原先的分组身份。[DuckDB 聚合函数](https://duckdb.org/docs/1.5/sql/functions/aggregates)
 - 显式正回看时长的 rate 在边界、步长和回看时长对齐到微秒时，每批计算最多 128 个窗口。SQL 按样本覆盖的桶号区间和原始标签预聚合最小值、最大值，再按桶合并极值。回看左边界截到请求起点，右边界排除，末桶使用实际结束时间。速率沿用 (最大值 − 最小值) / max(1, 回看时长的整数秒)。单桶、未指定正回看时长和亚微秒精度沿用逐桶求值。[DuckDB range 函数](https://duckdb.org/docs/1.5/sql/functions/list#range-functions) · [DuckDB UNNEST](https://duckdb.org/docs/1.5/sql/query_syntax/unnest)
