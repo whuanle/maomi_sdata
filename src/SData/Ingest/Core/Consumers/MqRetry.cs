@@ -13,7 +13,7 @@ public static class MqRetry
 
     public static void Progress(long id, DateTimeOffset? observedAt = null)
     {
-        if (!Entries.TryGetValue(id, out var entry)) return;
+        if (!Entries.TryGetValue(id, out var entry) || entry.Attempt == 0) return;
         if (!MqRuntime.IsHealthy(id))
         {
             lock (entry) entry.HealthySince = null;
@@ -47,7 +47,7 @@ public static class MqRetry
 
     private sealed class RetryEntry
     {
-        public int Attempt;
+        public volatile int Attempt;
         public DateTimeOffset? HealthySince;
     }
 }

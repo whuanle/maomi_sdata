@@ -93,6 +93,87 @@ public class MqRetryNotificationTests
     }
 
     [Fact]
+    public async Task CrossTopicFailureRestartsTheRecoveryWindowAndNewRetriesCountAgain()
+    {
+        const long id = 8_700_000_000_000_000_521;
+        var logs = new MqTopicOptions { Name = "logs" };
+        var other = new MqTopicOptions { Name = "other" };
+        var instance = new MqInstanceOptions { Id = id, Topics = [logs, other] };
+        var now = DateTimeOffset.UtcNow;
+        MqRuntime.Start(id, [(logs.Name, logs.MatchMode), (other.Name, other.MatchMode)]);
+        MqRuntime.Connected(id);
+        try
+        {
+            Assert.Equal(1, await RetryOnce());
+            MqRetry.Progress(id, now);
+
+            MqRuntime.ConfirmationPending(id, other.Name, other.MatchMode, 1);
+            MqRuntime.ConfirmationFailed(id, other.Name, other.MatchMode);
+            MqConsumerSupport.Confirmed(instance, logs);
+            Assert.False(MqRuntime.IsHealthy(id));
+            MqRuntime.Confirmed(id, other.Name, other.MatchMode, 1);
+
+            MqRetry.Progress(id, now.AddMinutes(1));
+            Assert.Equal(2, await RetryOnce());
+
+            MqRetry.Progress(id, now.AddMinutes(2));
+            MqRetry.Progress(id, now.AddMinutes(3));
+            MqConsumerSupport.Confirmed(instance, logs);
+            Assert.Equal(1, await RetryOnce());
+
+            MqRetry.Progress(id, now.AddMinutes(4));
+            MqRetry.Progress(id, now.AddMinutes(4).AddSeconds(59));
+            Assert.Equal(2, await RetryOnce());
+        }
+        finally
+        {
+            MqRetry.Remove(id);
+            MqRuntime.Remove(id);
+        }
+
+        async Task<int> RetryOnce()
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => MqRetry.WaitAsync(instance, new CancellationToken(true)));
+            var status = MqRuntime.Snapshot().Single(item => item.InstanceId == id);
+            Assert.Null(status.NextRetryAt);
+            return status.RetryAttempt;
+        }
+    }
+
+    [Fact]
+    public void RetryHealthChecksAllTopicsAndUnrecoveredFailures()
+    {
+        const long id = 8_700_000_000_000_000_522;
+        var blocked = Guid.NewGuid();
+        MqRuntime.Start(id, [("logs", "exact"), ("other-", "prefix")]);
+        try
+        {
+            Assert.False(MqRuntime.IsHealthy(id));
+            MqRuntime.Connected(id);
+            MqRuntime.TopicState(id, "other-", "prefix", "other-a", "starting");
+            MqRuntime.TopicState(id, "other-", "prefix", "other-b", "connected");
+            Assert.False(MqRuntime.IsHealthy(id));
+            MqRuntime.TopicState(id, "other-", "prefix", "other-a", "connected");
+            Assert.True(MqRuntime.IsHealthy(id));
+
+            MqRuntime.ParseFailed(id, "other-", "prefix", "invalid", "invalid", "other-a");
+            Assert.False(MqRuntime.IsHealthy(id));
+            MqRuntime.Decoded(id, "other-", "prefix", failed: false);
+            Assert.True(MqRuntime.IsHealthy(id));
+            MqRuntime.Blocked(id, "logs", "exact", blocked);
+            Assert.False(MqRuntime.IsHealthy(id));
+            MqRuntime.Unblocked(id, "logs", "exact", blocked);
+            Assert.True(MqRuntime.IsHealthy(id));
+
+            MqRuntime.RetryScheduled(id, 1, DateTimeOffset.UtcNow.AddSeconds(5));
+            Assert.False(MqRuntime.IsHealthy(id));
+            MqRuntime.RetryFinished(id);
+            Assert.True(MqRuntime.IsHealthy(id));
+        }
+        finally { MqRuntime.Remove(id); }
+    }
+
+    [Fact]
     public void ReserveCountsEveryFailureWithinWindow()
     {
         var now = DateTimeOffset.UtcNow;

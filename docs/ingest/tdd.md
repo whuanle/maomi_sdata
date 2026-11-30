@@ -79,4 +79,5 @@
 | @INGEST-MQ13 / @INGEST-MQ14 | `MqRuntimeTests`（未知 JSON、并发/窗口、回执失败与取消） | 通过（2026-11-19，Ingest 73/73）；真实 broker 故障注入未执行 |
 | @INGEST-MQ15 | `MqRuntimeTests.DiagnosticsPreserveFailureUntilParsingRecovers` | 通过（2026-11-19，Ingest 74/74）；真实 broker 故障注入未执行 |
 | @INGEST-MQ16 / @INGEST-MQ17 | `MqRetryNotificationTests`、`MqRuntimeTests`：封顶退避、取消/稳定恢复、重复立即重试不并发、SQLite冷却跨工作器重建、发送失败/渠道停用 | 通过（2026-11-20）；本轮最终结果见 [Monitor验证](../monitor/tdd.md)，无真实通知外发或broker故障注入 |
+| @INGEST-MQ-RETRY-RECOVERY | `MqRetryNotificationTests.CrossTopicFailureRestartsTheRecoveryWindowAndNewRetriesCountAgain`、`RetryHealthChecksAllTopicsAndUnrecoveredFailures` | 2026-11-30 覆盖主题健康条件、其他主题失败中断计时、满一分钟归零和新一轮不足一分钟继续退避 |
 | MQ 回归 | Ingest 69/69；前端全量 189/189、消费页 5/5；tsc + vite + Linux publish | 通过；浏览器已登录并确认三类实例、精确/前缀规则、实时落库计数及凭据脱敏；全角色/双主题交互未验收（2026-11-18） |
