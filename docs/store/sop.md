@@ -46,7 +46,7 @@
 | 切换 S3 端点后首次查询回源 | S3 使用 `data/cache/cold/by-endpoint`，原端点缓存不会用于新端点。旧布局中缺少端点的 S3 缓存保留原文件，待回退窗口结束再按空间情况维护清理。切回原端点时可命中该端点已有缓存 |
 | S3 连接测试报 Could not resolve hostname 且 URL 含 `bucket.http//` | 端点带了协议头进 ENDPOINT 的历史版本缺陷（已修复）；现版本端点可带/不带 `http(s)://` 前缀（自动剥离归一化），确认升级后再测 |
 | 验存/连接测试报 `NoSuchBucket: The specified bucket does not exist` | 两种成因：① Bucket 在端点上不存在（S3 协议不自动建桶）——用 MinIO 控制台（:9001）或 `mc mb` 先建桶，或核对设置页 Bucket 名（示例里 `sdata` 是 AccessKey，示例桶名是 `sdata-cold`）；② 历史版本重启后 DuckDB SECRET 丢失，请求走了默认 AWS 端点（日志特征 `in region ''`）——现版本启动即按设置页持久化值重建 SECRET（@STORE-COLD5），升级重启即可。查询不受影响（fail-open + 探测熔断 @STORE-COLD6，每个窗口每域最多一次验存延迟，其余查询零开销走本地热数据） |
-| 配置了 S3 后搜索页变慢 | 历史版本验存探测逐查询同步打 S3（端点故障时一次探测拖住整次查询）；现版本探测结果按窗口缓存（@STORE-COLD6：命中 60s/零命中 30s/异常熔断 5min）。仍慢请先看启动日志有无 `S3 SECRET created`（无则 SECRET 未建，升级重启）；再测端点连通性（MinIO 控制台 :9001 可打开即端点正常） |
+| 配置了 S3 后搜索页变慢 | 台账为空时，同域并发查询共享一次验存。自探测完成起缓存结果，命中 60 秒、零命中 30 秒、异常熔断 5 分钟。S3 路由变更后重新探测（@STORE-COLD6/COLD16）。排查时核对启动日志中的 `S3 SECRET created`，再测端点连通性 |
 | S3 连接/冷读报无法解析 `bucket.192.168.x.x` 类域名 | IP 端点不能走虚主机寻址；本服务 DuckDB SECRET 固定 `URL_STYLE 'path'`（与 AWSSDK 通道 ForcePathStyle 一致），若自改 SECRET 去掉该项即复现 |
 | 桶里只有连接测试对象，没有业务数据 | 确认已部署修复版；S3 页本地保留设 1 天并保存，数据保留页核对冷存>0（两页分别编辑本地与冷存天数）。UTC 零点后昨天的天表进入下一轮十分钟扫描；查看 `Archive sweep failed` 与 `Archived` 日志，核对业务目录 Parquet/索引和台账；连接成功不等于正式归档成功。归档恒写本地 data/cold/（本地冷备与桶内结构同构），配置 S3 后同时写桶（@STORE-ARCH13）；升级前仅写 S3 的历史对象无本地副本，查询走 S3 通道，不会自动迁移 |
 | 归档后天表消失、数据变慢 | 该天表已转冷层 parquet（台账 `cold_archive` 可查对象键）；长区间走 `metrics_rollup_1h`（T312），冷层 parquet 经 read_parquet UNION 查询（T510） |

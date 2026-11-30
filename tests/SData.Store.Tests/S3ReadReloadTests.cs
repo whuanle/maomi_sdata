@@ -30,6 +30,30 @@ public sealed class S3ReadReloadTests
 {
     private const string ObjectKey = "s3://fixture-bucket/logs/sample.parquet";
 
+    [Theory]
+    [InlineData(200, true)]
+    [InlineData(200, false)]
+    [InlineData(403, false)]
+    public async Task ConcurrentGlobQueriesShareProbeResult(int statusCode, bool hasFiles)
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.VerifyConcurrentGlobAsync(statusCode, hasFiles);
+    }
+
+    [Fact]
+    public async Task CancellingGlobWaiterKeepsProbeAndSwitchRechecksEndpoint()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.VerifyGlobWaiterAndEndpointSwitchAsync();
+    }
+
+    [Fact]
+    public async Task CancellingProbeLeaderLetsWaitingQueryRetry()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.VerifyCancelledGlobLeaderAsync();
+    }
+
     [Fact]
     public async Task SaveCancelledWhileWaitingForQueriesKeepsPreviousSettings()
     {
@@ -327,6 +351,115 @@ public sealed class S3ReadReloadTests
             using var scope = _services.CreateScope();
             return await scope.ServiceProvider.GetRequiredService<DatabaseContext>().ColdArchives
                 .OrderBy(x => x.ObjectKey).Select(x => x.ObjectKey).ToArrayAsync(Token);
+        }
+
+        public async Task VerifyConcurrentGlobAsync(int statusCode, bool hasFiles)
+        {
+            await using var manager = CreateSettingsManager();
+            await manager.InitializeAsync(Token, threads: 2, maxConcurrentQueries: 8);
+            using var cache = CreateCache();
+            var resolver = CreateResolver(manager, cache);
+            Previous.ListStatusCode = statusCode;
+            Previous.ListHasFiles = hasFiles;
+            Previous.HoldListings = true;
+
+            var leader = Task.Run(() => ResolveGlobAsync(manager, resolver, Token), Token);
+            Task<ResolvedTables>[] followers = [];
+            try
+            {
+                await Previous.ListStarted.Task.WaitAsync(Token);
+                followers = Enumerable.Range(0, 7)
+                    .Select(_ => Task.Run(() => ResolveGlobAsync(manager, resolver, Token), Token))
+                    .ToArray();
+                await Task.WhenAny(Previous.ParallelListStarted.Task, Task.Delay(350, Token));
+            }
+            finally
+            {
+                Previous.ReleaseList.TrySetResult();
+            }
+
+            var results = await Task.WhenAll(followers.Prepend(leader));
+            Assert.All(results, tables => Assert.Equal(hasFiles, tables.ColdParquetGlobs.Count == 1));
+            Assert.Equal(hasFiles, (await ResolveGlobAsync(manager, resolver, Token)).ColdParquetGlobs.Count == 1);
+            Assert.Equal(1, Previous.ListCount);
+        }
+
+        public async Task VerifyGlobWaiterAndEndpointSwitchAsync()
+        {
+            await using var manager = CreateSettingsManager();
+            await manager.InitializeAsync(Token, threads: 2, maxConcurrentQueries: 1);
+            using var cache = CreateCache();
+            var resolver = CreateResolver(manager, cache);
+            Previous.HoldListings = true;
+            var leader = Task.Run(() => ResolveGlobAsync(manager, resolver, Token), Token);
+            try
+            {
+                await Previous.ListStarted.Task.WaitAsync(Token);
+                using var waiterCancellation = CancellationTokenSource.CreateLinkedTokenSource(Token);
+                var waiting = ResolveGlobAsync(manager, resolver, waiterCancellation.Token);
+                Assert.False(waiting.IsCompleted);
+                waiterCancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+                Assert.False(leader.IsCompleted);
+            }
+            finally
+            {
+                Previous.ReleaseList.TrySetResult();
+            }
+
+            Assert.Single((await leader).ColdParquetGlobs);
+            Assert.Single((await ResolveGlobAsync(manager, resolver, Token)).ColdParquetGlobs);
+            Assert.Equal(1, Previous.ListCount);
+
+            var settings = _services.GetRequiredService<ISystemSettingsProvider>();
+            var handler = new SaveS3SettingsCommandHandler(settings, new S3SecretManager(manager, NullLogger<S3SecretManager>.Instance));
+            Replacement.ListHasFiles = false;
+            await handler.Handle(CreateSaveCommand(Replacement.Endpoint), Token);
+            Assert.Empty((await ResolveGlobAsync(manager, resolver, Token)).ColdParquetGlobs);
+            Assert.Equal(1, Replacement.ListCount);
+            Assert.Equal(1, Previous.ListCount);
+
+            await handler.Handle(CreateSaveCommand(Previous.Endpoint), Token);
+            Assert.Single((await ResolveGlobAsync(manager, resolver, Token)).ColdParquetGlobs);
+            Assert.Equal(2, Previous.ListCount);
+        }
+
+        public async Task VerifyCancelledGlobLeaderAsync()
+        {
+            await using var manager = CreateSettingsManager();
+            await manager.InitializeAsync(Token, threads: 2, maxConcurrentQueries: 1);
+            using var cache = CreateCache();
+            var resolver = CreateResolver(manager, cache);
+
+            Task<ResolvedTables> waiting;
+            using (await manager.LockQueryAsync(Token))
+            using (var leaderCancellation = CancellationTokenSource.CreateLinkedTokenSource(Token))
+            {
+                var leader = ResolveGlobAsync(manager, resolver, leaderCancellation.Token);
+                waiting = ResolveGlobAsync(manager, resolver, Token);
+                Assert.False(leader.IsCompleted);
+                Assert.False(waiting.IsCompleted);
+                leaderCancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leader);
+                Assert.Equal(0, Previous.ListCount);
+            }
+
+            Assert.Single((await waiting).ColdParquetGlobs);
+            Assert.Single((await ResolveGlobAsync(manager, resolver, Token)).ColdParquetGlobs);
+            Assert.Equal(1, Previous.ListCount);
+        }
+
+        private TableResolver CreateResolver(DuckDbConnectionManager manager, ColdCacheService cache)
+        {
+            var ledger = new ColdLedgerCache(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<ColdLedgerCache>.Instance);
+            return new TableResolver(manager, ledger, cache, NullLogger<TableResolver>.Instance);
+        }
+
+        private static async Task<ResolvedTables> ResolveGlobAsync(DuckDbConnectionManager manager, TableResolver resolver, CancellationToken token)
+        {
+            var day = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            using var lease = await manager.ReadSourcesAsync(token);
+            return await resolver.ResolveAsync(DataDomain.Logs, day, day.AddDays(1), cancellationToken: token);
         }
 
         public async Task VerifyCancelledSaveAsync()
@@ -642,6 +775,7 @@ public sealed class S3ReadReloadTests
         private int _heads;
         private int _deletes;
         private int _rotatedKey;
+        private int _lists;
 
         public EndpointServer(string payload, bool blockFirstGet)
         {
@@ -652,6 +786,32 @@ public sealed class S3ReadReloadTests
             _app.MapMethods("/fixture-bucket/{**file}", ["GET", "HEAD", "DELETE", "POST", "PUT"], async context =>
             {
                 var key = context.Request.Path.Value!;
+                if (HttpMethods.IsGet(context.Request.Method) && key.TrimEnd('/') == "/fixture-bucket")
+                {
+                    if (Interlocked.Increment(ref _lists) > 1)
+                    {
+                        ParallelListStarted.TrySetResult();
+                    }
+
+                    ListStarted.TrySetResult();
+                    if (HoldListings)
+                    {
+                        await ReleaseList.Task.WaitAsync(context.RequestAborted);
+                    }
+
+                    context.Response.StatusCode = ListStatusCode;
+                    if (ListStatusCode == StatusCodes.Status200OK)
+                    {
+                        context.Response.ContentType = "application/xml";
+                        var contents = ListHasFiles ? "<Contents><Key>logs/20200101.parquet</Key><Size>1024</Size></Contents>" : string.Empty;
+                        await context.Response.WriteAsync(
+                            $"<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>",
+                            context.RequestAborted);
+                    }
+
+                    return;
+                }
+
                 if (HttpMethods.IsPost(context.Request.Method))
                 {
                     context.Response.ContentType = "application/xml";
@@ -740,9 +900,16 @@ public sealed class S3ReadReloadTests
         public int GetCount => Volatile.Read(ref _gets);
         public int HeadCount => Volatile.Read(ref _heads);
         public int DeleteCount => Volatile.Read(ref _deletes);
+        public int ListCount => Volatile.Read(ref _lists);
         public int ArchivedFiles => _objects.Count;
         public bool UsedRotatedKey => Volatile.Read(ref _rotatedKey) == 1;
         public bool HoldUpload { get; set; }
+        public bool HoldListings { get; set; }
+        public bool ListHasFiles { get; set; } = true;
+        public int ListStatusCode { get; set; } = StatusCodes.Status200OK;
+        public TaskCompletionSource ListStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ParallelListStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseList { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource UploadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseUpload { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -764,6 +931,7 @@ public sealed class S3ReadReloadTests
 
         public async ValueTask DisposeAsync()
         {
+            ReleaseList.TrySetResult();
             await _app.StopAsync();
             await _app.DisposeAsync();
         }

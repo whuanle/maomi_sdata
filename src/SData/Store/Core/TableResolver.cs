@@ -13,7 +13,7 @@ namespace SData.Store.Core;
 /// 双写并存分片（本地+S3 两行台账）本地优先收录、S3 副本跳过（按 ShardName 去重，防重复扫描）；
 /// 台账为空时兜底：S3 配置存在先经 glob() 验存、命中才输出域级通配（手工放置对象场景；
 /// 零命中/验存失败 fail-open 跳过冷层——read_parquet 对零命中通配在 prepare 阶段抛 IO Error，
-/// 会把本地天表可查的搜索整体打成 500；探测按配置指纹+域缓存并熔断，S3 故障不逐查询拖慢搜索），
+/// 会把本地天表可查的搜索整体打成 500；同域、同生效路由版本合并探测并缓存结果），
 /// 未配 S3 输出本地冷存目录通配（data/cold 存在 parquet 时）.
 /// ColdFiles 与 ColdParquetGlobs 互斥（防同一对象重复扫描出重复行）.
 /// 带关键词时经词项索引本地镜像做候选分片裁剪：只扫查询窗内有镜像分片的 idx 文件（显式列表，不全域 glob），
@@ -39,12 +39,20 @@ public sealed class TableResolver : ITableResolver
     private readonly ILogger<TableResolver> _logger;
 
     /// <summary>
-    /// 兜底通配验存缓存（键 = 数据域，结果仅在当前 S3 路由版本有效）：
-    /// HasFiles true=有对象 / false=零命中 / null=验存异常（熔断）。
-    /// 探测发生在查询请求路径上，S3 故障时一次探测可能拖住整次查询——
-    /// 按窗口缓存探测结果，每个窗口每域最多触碰一次 S3.
+    /// 兜底通配验存按域合并；缓存只在当前 S3 路由版本有效.
     /// </summary>
-    private readonly ConcurrentDictionary<DataDomain, (long Generation, bool? HasFiles, DateTimeOffset ExpiresAt)> _globProbes = new();
+    private readonly ConcurrentDictionary<DataDomain, GlobProbe> _globProbes = new();
+
+    private sealed class GlobProbe
+    {
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public volatile GlobProbeResult? Result;
+    }
+
+    private sealed record GlobProbeResult(long Generation, string? Path, DateTimeOffset ExpiresAt)
+    {
+        public bool IsCurrent(long generation) => Generation == generation && ExpiresAt > DateTimeOffset.UtcNow;
+    }
 
     /// <summary>
     /// 本地冷存目录"无归档对象"判定缓存（键 = 目录路径）：无冷层部署下省掉每查询 2 次目录 syscall；
@@ -218,42 +226,13 @@ public sealed class TableResolver : ITableResolver
     /// </summary>
     private async Task<List<string>> ResolveFallbackGlobsAsync(DataDomain domain, DuckDbConnectionManager.S3Route? s3Route, CancellationToken cancellationToken)
     {
-        var globs = new List<string>();
         if (s3Route is not null)
         {
-            var prefixPath = string.IsNullOrWhiteSpace(s3Route.Prefix) ? string.Empty : s3Route.Prefix.TrimEnd('/') + "/";
-            var glob = $"s3://{s3Route.Bucket}/{prefixPath}{DomainFolder(domain)}/*[0-9].parquet";
-            var generation = _connectionManager.S3SourceGeneration;
-            var now = DateTimeOffset.UtcNow;
-            if (_globProbes.TryGetValue(domain, out var probe) && probe.Generation == generation && probe.ExpiresAt > now)
-            {
-                // 缓存窗口内不再触碰 S3：命中=带通配；零命中/熔断=直接跳过冷层（S3 故障每次窗口最多探测一次，不逐查询付延迟）
-                if (probe.HasFiles == true)
-                {
-                    globs.Add(glob);
-                }
-
-                return globs;
-            }
-
-            var hasFiles = await ProbeGlobAsync(glob, cancellationToken);
-            if (hasFiles == true)
-            {
-                _globProbes[domain] = (generation, true, now + ProbeHitTtl);
-                globs.Add(glob);
-            }
-            else if (hasFiles == false)
-            {
-                _globProbes[domain] = (generation, false, now + ProbeEmptyTtl);
-            }
-            else
-            {
-                _globProbes[domain] = (generation, null, now + ProbeBrokenTtl);
-            }
-
-            return globs;
+            var glob = await GetS3GlobAsync(domain, s3Route, cancellationToken);
+            return glob is null ? [] : [glob];
         }
 
+        var globs = new List<string>();
         // 未配置 S3（含本地冷存部署）：本地冷存目录存在归档对象时输出目录通配（T512 本地归档可查）
         var coldDir = Path.Combine(AppConst.GetPath(), "data", "cold", DomainFolder(domain));
         var utcNow = DateTimeOffset.UtcNow;
@@ -272,6 +251,40 @@ public sealed class TableResolver : ITableResolver
         }
 
         return globs;
+    }
+
+    private async ValueTask<string?> GetS3GlobAsync(DataDomain domain, DuckDbConnectionManager.S3Route s3Route, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var generation = _connectionManager.S3SourceGeneration;
+        var probe = _globProbes.GetOrAdd(domain, static _ => new GlobProbe());
+        if (probe.Result is { } cached && cached.IsCurrent(generation))
+        {
+            return cached.Path;
+        }
+
+        // 首次探测占用当前查询的源读锁，等待者可独立取消。探测被取消时由下一个请求继续。
+        await probe.Gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (probe.Result is { } completed && completed.IsCurrent(generation))
+            {
+                return completed.Path;
+            }
+
+            var prefix = string.IsNullOrWhiteSpace(s3Route.Prefix) ? string.Empty : s3Route.Prefix.TrimEnd('/') + "/";
+            var glob = $"s3://{s3Route.Bucket}/{prefix}{DomainFolder(domain)}/*[0-9].parquet";
+            var hasFiles = await ProbeGlobAsync(glob, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            var ttl = hasFiles switch { true => ProbeHitTtl, false => ProbeEmptyTtl, null => ProbeBrokenTtl };
+            var path = hasFiles == true ? glob : null;
+            probe.Result = new GlobProbeResult(generation, path, DateTimeOffset.UtcNow + ttl);
+            return path;
+        }
+        finally
+        {
+            probe.Gate.Release();
+        }
     }
 
     /// <summary>
@@ -307,6 +320,7 @@ public sealed class TableResolver : ITableResolver
         }
         catch (Exception exception)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             _logger.LogWarning(exception, "S3 冷层兜底通配验存失败（端点不可达、鉴权错误或存储桶不存在？），跳过冷层分支以保证本地查询可用：{Glob}", glob);
             return null;
         }
