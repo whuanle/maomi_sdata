@@ -316,6 +316,7 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
             return null;
         }
 
+        using var writeLease = await LockWriteAsync(token);
         if (TimeTables.IsViewBacked(prefix) && _views.ContainsKey(table))
         {
             // 视图门面天：伴生物理表整体改名为快照 + 视图重建为宽列快照（归档 COPY/词项索引零改动）。
@@ -323,7 +324,6 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
             var (snapshot, dataSnapshot, resSnapshot) = SnapshotNames(prefix, day);
             var dataTable = TimeTables.DataTableName(prefix, day);
             var resTable = TimeTables.ResTableName(prefix, day);
-            using var writeLease = await LockWriteAsync(token);
             using var connection = CloneConnection();
             using var transaction = connection.BeginTransaction();
             await ExecuteInTransactionAsync(connection, transaction, $"DROP VIEW {table}", token);
@@ -351,12 +351,22 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
         }
 
         var snapshotName = TimeTables.ArchiveName(prefix, day);
+        var rename = $"ALTER TABLE {table} RENAME TO {snapshotName}";
         if (prefix == TimeTables.TracesPrefix)
         {
-            await ExecuteWriteAsync($"DROP INDEX IF EXISTS {table}_tid_idx", cancellationToken: token);
+            // 旧物理表的改名也可能被其他依赖拒绝，标准索引与改名一起提交。
+            using var connection = CloneConnection();
+            using var transaction = connection.BeginTransaction();
+            await ExecuteInTransactionAsync(connection, transaction, $"DROP INDEX IF EXISTS {table}_tid_idx", token);
+            await ExecuteInTransactionAsync(connection, transaction, rename, token);
+            token.ThrowIfCancellationRequested();
+            transaction.Commit();
+        }
+        else
+        {
+            await ExecuteUnsafeAsync(rename, cancellationToken: token);
         }
 
-        await ExecuteWriteAsync($"ALTER TABLE {table} RENAME TO {snapshotName}", cancellationToken: token);
         ForgetTable(table);
         InvalidateLogColumns(table);
         TrackTable(snapshotName);
