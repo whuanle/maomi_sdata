@@ -285,14 +285,16 @@ public class MqLogDecoder : IMqLogDecoder
     /// </summary>
     internal static string? GetParseError(LogRecord? record)
     {
-        if (record == null || string.IsNullOrEmpty(record.AttributesJson))
+        var attributes = record?.AttributesJson;
+        if (string.IsNullOrEmpty(attributes)
+            || (!attributes.Contains("_parse_error", StringComparison.Ordinal) && !attributes.Contains('\\')))
         {
             return null;
         }
 
         try
         {
-            using var document = JsonDocument.Parse(record.AttributesJson);
+            using var document = JsonDocument.Parse(attributes);
             return document.RootElement.ValueKind == JsonValueKind.Object
                 && document.RootElement.TryGetProperty("_parse_error", out var element)
                 && element.ValueKind == JsonValueKind.String

@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using SData.Infra.Configuration;
 using SData.Store;
 using SData.Store.Models;
@@ -47,7 +48,7 @@ public static class MqConsumerSupport
                 RecordDecode(instance, topic, rule, false, null);
                 try
                 {
-                    await PersistAsync(instance, topic, rule, records, buffer, cancellationToken);
+                    await PersistAsync(instance, topic, rule, records, buffer, cancellationToken, validateRecords: false);
                     return;
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
@@ -74,23 +75,22 @@ public static class MqConsumerSupport
 
     /// <summary>附加受信任来源属性并等待日志持久化.</summary>
     public static Task PersistAsync(MqInstanceOptions instance, MqTopicOptions topic, List<LogRecord> records, IIngestBuffer buffer, CancellationToken cancellationToken)
-        => PersistAsync(instance, topic, null, records, buffer, cancellationToken);
+        => PersistAsync(instance, topic, null, records, buffer, cancellationToken, validateRecords: true);
 
     private static async Task PersistAsync(MqInstanceOptions instance, MqTopicOptions topic, MqTopicOptions? rule,
-        List<LogRecord> records, IIngestBuffer buffer, CancellationToken cancellationToken)
+        List<LogRecord> records, IIngestBuffer buffer, CancellationToken cancellationToken, bool validateRecords)
     {
-        if (records.Count == 0 || records.Any(record => MqLogDecoder.GetParseError(record) != null))
+        if (validateRecords && (records.Count == 0 || records.Any(record => MqLogDecoder.GetParseError(record) != null)))
             throw new InvalidOperationException("消息未完整解析，禁止持久化后确认");
         rule ??= MqTopicMatcher.Match(instance.Topics, topic.Name) ?? topic;
+        string? sourceOnlyAttributes = null;
         foreach (var record in records)
         {
-            var attributes = string.IsNullOrEmpty(record.AttributesJson)
-                ? new System.Text.Json.Nodes.JsonObject()
-                : System.Text.Json.Nodes.JsonNode.Parse(record.AttributesJson) as System.Text.Json.Nodes.JsonObject ?? new();
-            attributes["_mq_instance"] = instance.Name;
-            attributes["_mq_rule"] = rule.Name;
-            attributes["_mq_topic"] = topic.Name;
-            record.AttributesJson = attributes.ToJsonString();
+            var json = record.AttributesJson;
+            var attributes = string.IsNullOrEmpty(json) || json == "{}" ? null : JsonNode.Parse(json) as JsonObject;
+            record.AttributesJson = attributes is null
+                ? sourceOnlyAttributes ??= WriteSourceAttributes(new JsonObject(), instance.Name, rule.Name, topic.Name)
+                : WriteSourceAttributes(attributes, instance.Name, rule.Name, topic.Name);
         }
 
         var name = rule.Name;
@@ -115,6 +115,14 @@ public static class MqConsumerSupport
         {
             MqRuntime.EndPersistence(instance.Id, name, mode, persistenceToken);
         }
+    }
+
+    private static string WriteSourceAttributes(JsonObject attributes, string instance, string rule, string topic)
+    {
+        attributes["_mq_instance"] = instance;
+        attributes["_mq_rule"] = rule;
+        attributes["_mq_topic"] = topic;
+        return attributes.ToJsonString();
     }
 
     /// <summary>按配置规则记录接收，不展开实际队列.</summary>

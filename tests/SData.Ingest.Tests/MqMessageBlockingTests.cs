@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using SData.Infra.Configuration;
 using SData.Ingest.Consumers;
@@ -109,6 +110,84 @@ public class MqMessageBlockingTests
         Id = Random.Shared.NextInt64(1_000_000, long.MaxValue), RetryInitialSeconds = 1, RetryMaxSeconds = 1,
         Topics = [new() { Name = "logs", Format = format }],
     };
+
+    [Fact]
+    public async Task EscapedParseErrorBlocksTheWholeMessage()
+    {
+        var instance = Instance("json");
+        var topic = instance.Topics[0];
+        var buffer = new Buffer();
+        var plain = new LogRecord { Body = "valid" };
+        var invalid = new LogRecord { AttributesJson = """{"\u005fparse_error":"invalid"}""" };
+        var records = new List<LogRecord> { plain, invalid };
+        MqRuntime.Start(instance.Id, [(topic.Name, "exact")]);
+        using var stop = new CancellationTokenSource();
+        try
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                MqConsumerSupport.PersistAsync(instance, topic, records, buffer, stop.Token));
+            var processing = MqConsumerSupport.ProcessMessageAsync(instance, topic, [1], "test:logs",
+                buffer, new FixedDecoder(records), NullLogger.Instance, stop.Token);
+            Assert.False(processing.IsCompleted);
+            Assert.Equal(0, buffer.Writes);
+            Assert.Null(plain.AttributesJson);
+            Assert.Equal(1, Assert.Single(MqRuntime.Snapshot().Single(x => x.InstanceId == instance.Id).Topics).BlockedMessages);
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => processing);
+        }
+        finally
+        {
+            stop.Cancel();
+            MqRuntime.Remove(instance.Id);
+            MqRetry.Remove(instance.Id);
+        }
+    }
+
+    [Fact]
+    public async Task PublishedSourceAttributesOverrideOnlyRootKeys()
+    {
+        var instance = Instance("json");
+        instance.Name = "trusted";
+        instance.Topics[0].MatchMode = "prefix";
+        var actual = new MqTopicOptions { Name = "logs-service", Format = "json" };
+        var records = new List<LogRecord>
+        {
+            new(),
+            new() { AttributesJson = "{}" },
+            new() { AttributesJson = "[1,2]" },
+            new() { AttributesJson = """{"_mq_instance":"spoof","_mq_rule":"spoof","_mq_topic":"spoof","nested":{"_mq_topic":"keep","_parse_error":"keep"},"count":7}""" },
+        };
+        var buffer = new Buffer();
+        await MqConsumerSupport.ProcessMessageAsync(instance, actual, [1], "test:logs",
+            buffer, new FixedDecoder(records), NullLogger.Instance, CancellationToken.None);
+
+        Assert.Equal(1, buffer.Writes);
+        Assert.Equal(records[0].AttributesJson, records[1].AttributesJson);
+        Assert.Equal(records[0].AttributesJson, records[2].AttributesJson);
+        foreach (var record in records)
+        {
+            using var json = JsonDocument.Parse(record.AttributesJson!);
+            Assert.Equal("trusted", json.RootElement.GetProperty("_mq_instance").GetString());
+            Assert.Equal("logs", json.RootElement.GetProperty("_mq_rule").GetString());
+            Assert.Equal("logs-service", json.RootElement.GetProperty("_mq_topic").GetString());
+        }
+
+        using var enriched = JsonDocument.Parse(records[3].AttributesJson!);
+        Assert.Equal(7, enriched.RootElement.GetProperty("count").GetInt32());
+        var nested = enriched.RootElement.GetProperty("nested");
+        Assert.Equal("keep", nested.GetProperty("_mq_topic").GetString());
+        Assert.Equal("keep", nested.GetProperty("_parse_error").GetString());
+    }
+
+    private sealed class FixedDecoder(List<LogRecord> decoded) : IMqLogDecoder
+    {
+        public bool TryDecode(byte[] payload, MqTopicOptions topic, string source, out List<LogRecord> records, out string? error)
+        {
+            records = decoded;
+            error = null;
+            return true;
+        }
+    }
 
     private sealed class RecoveringDecoder : IMqLogDecoder
     {
