@@ -11,7 +11,7 @@ namespace SData.Store.Core;
 
 /// <summary>
 /// 冷存档台账内存镜像（统一查询管线的表解析真相源）：
-/// 首次全量加载 ColdArchives，归档发布已提交的批次，保留清理后刷新，TTL 兜底重载（防外部改库）；
+/// 首次全量加载 ColdArchives，归档与保留按 SQLite 已提交结果更新，TTL 兜底重载（防外部改库）；
 /// 查询路径只读内存，消除每次搜索的 SQLite 往返（表解析固定开销 &lt; 1ms）.
 /// 条目按域分组、按 UTC 天升序，查询以二分定位候选区间；冻结批次的可见性使用同一域快照.
 /// </summary>
@@ -23,6 +23,8 @@ public sealed class ColdLedgerCache
     /// <summary>单域台账条目（day = 过期桶；shardName = 分片名；rowCount = 归档行数，0 = 空表无对象）.</summary>
     public sealed record ShardEntry(DateTimeOffset Day, string ShardName, string ObjectKey, long RowCount, string? S3EndpointKey = null)
     {
+        internal long LedgerId { get; init; }
+
         internal DateTimeOffset? HourStart { get; init; }
 
         internal bool Overlaps(DateTimeOffset from, DateTimeOffset to)
@@ -40,6 +42,9 @@ public sealed class ColdLedgerCache
     private volatile Snapshot? _snapshot;
 
     internal sealed record DomainLedger(ShardEntry[] Entries, ImmutableDictionary<string, ImmutableList<string>> ArchiveKeys);
+    internal sealed record RetainedObject(long Id, string Domain, string ObjectKey);
+
+    private static readonly DomainLedger EmptyDomain = new([], ImmutableDictionary.Create<string, ImmutableList<string>>(StringComparer.Ordinal));
 
     private sealed record Snapshot(Dictionary<string, DomainLedger> Domains, DateTimeOffset LoadedAt);
 
@@ -107,22 +112,29 @@ public sealed class ColdLedgerCache
 
     /// <summary>保留删除开始前隐藏对象，防止锁外删除时新查询解析到即将过期的对象.</summary>
     /// <param name="objectKeys">需要隐藏的对象键.</param>
-    internal void Suppress(IEnumerable<string> objectKeys)
+    /// <returns>本轮新隐藏的对象键.</returns>
+    internal HashSet<string> Suppress(IEnumerable<string> objectKeys)
     {
+        var added = new HashSet<string>(StringComparer.Ordinal);
         foreach (var objectKey in objectKeys)
         {
-            _suppressedObjectKeys.TryAdd(objectKey, 0);
+            if (_suppressedObjectKeys.TryAdd(objectKey, 0))
+            {
+                added.Add(objectKey);
+            }
         }
+
+        return added;
     }
 
     /// <summary>对象删除失败时恢复查询可见性；成功对象等待台账刷新后由缺失项自动解除隐藏.</summary>
     /// <param name="objectKey">需要恢复的对象键.</param>
     internal void Restore(string objectKey) => _suppressedObjectKeys.TryRemove(objectKey, out _);
 
-    internal bool HasSuppressedObjects => !_suppressedObjectKeys.IsEmpty;
+    internal string[] GetSuppressedKeys() => _suppressedObjectKeys.Keys.ToArray();
 
     /// <summary>
-    /// 强制重载快照（保留任务删除台账后调用）.
+    /// 强制重载快照，并收敛不存在的隐藏对象.
     /// </summary>
     /// <param name="cancellationToken">取消.</param>
     /// <returns>Task.</returns>
@@ -148,7 +160,7 @@ public sealed class ColdLedgerCache
             var addedKeys = new Dictionary<string, List<string>>(StringComparer.Ordinal);
             foreach (var row in rows)
             {
-                var entry = CreateEntry(row.Day, row.ObjectKey, row.RowCount, row.S3EndpointKey, out var parts);
+                var entry = CreateEntry(row.Id, row.Day, row.ObjectKey, row.RowCount, row.S3EndpointKey, out var parts);
                 if (entry is null || ContainsEntry(existing, entry))
                 {
                     continue;
@@ -194,6 +206,91 @@ public sealed class ColdLedgerCache
         }
     }
 
+    // 调用方持有源切换锁。只移除已在 SQLite 核实缺失的行，仍有台账引用的对象继续隐藏。
+    internal async Task ReconcileExpiredObjectsAsync(string[] checkedKeys, IReadOnlyList<RetainedObject> retained, CancellationToken cancellationToken)
+    {
+        var keys = checkedKeys.ToHashSet(StringComparer.Ordinal);
+        var retainedIds = retained.Select(row => row.Id).ToHashSet();
+        var retainedKeys = retained.Select(row => row.ObjectKey).ToHashSet(StringComparer.Ordinal);
+        var retainedDomains = retained.Select(row => row.Domain).ToHashSet(StringComparer.Ordinal);
+        await _loadLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (_snapshot is { } snapshot)
+            {
+                var domains = new Dictionary<string, DomainLedger>(snapshot.Domains, StringComparer.Ordinal);
+                foreach (var (name, domain) in snapshot.Domains)
+                {
+                    var first = Array.FindIndex(domain.Entries, IsRemoved);
+                    var remaining = first < 0 ? domain : RemoveExpiredEntries(domain, first, IsRemoved);
+                    if (remaining.Entries.Length == 0 && !retainedDomains.Contains(name))
+                    {
+                        domains.Remove(name);
+                    }
+                    else
+                    {
+                        domains[name] = remaining;
+                    }
+                }
+
+                // 外部写入的引用可能尚未加载。其数据域仍有台账，不能回退到通配。
+                foreach (var name in retainedDomains)
+                {
+                    domains.TryAdd(name, EmptyDomain);
+                }
+
+                _snapshot = new Snapshot(domains, snapshot.LoadedAt);
+            }
+
+            foreach (var key in checkedKeys)
+            {
+                if (!retainedKeys.Contains(key))
+                {
+                    Restore(key);
+                }
+            }
+        }
+        finally
+        {
+            _loadLock.Release();
+        }
+
+        bool IsRemoved(ShardEntry entry) => keys.Contains(entry.ObjectKey) && !retainedIds.Contains(entry.LedgerId);
+    }
+
+    private static DomainLedger RemoveExpiredEntries(DomainLedger domain, int first, Predicate<ShardEntry> isRemoved)
+    {
+        var old = domain.Entries;
+        var remaining = new List<ShardEntry>(old.Length - 1);
+        for (var i = 0; i < first; i++)
+        {
+            remaining.Add(old[i]);
+        }
+
+        var removed = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        for (var i = first; i < old.Length; i++)
+        {
+            var entry = old[i];
+            if (isRemoved(entry))
+            {
+                IndexArchiveKeys(removed, entry.ObjectKey.Replace('\\', '/').Split('/'), entry.ObjectKey);
+            }
+            else
+            {
+                remaining.Add(entry);
+            }
+        }
+
+        var keys = domain.ArchiveKeys;
+        foreach (var (id, paths) in removed)
+        {
+            var kept = keys[id].RemoveRange(paths);
+            keys = kept.IsEmpty ? keys.Remove(id) : keys.SetItem(id, kept);
+        }
+
+        return new DomainLedger(remaining.ToArray(), keys);
+    }
+
     private static bool IsStale(Snapshot? snapshot) => snapshot is null || DateTimeOffset.UtcNow - snapshot.LoadedAt >= Ttl;
 
     private async Task ReloadAsync(CancellationToken cancellationToken, bool force = false)
@@ -210,13 +307,13 @@ public sealed class ColdLedgerCache
             await using var scope = _scopeFactory.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
             var rows = await db.ColdArchives
-                .Select(x => new { x.Domain, x.Day, x.ObjectKey, x.RowCount, x.S3EndpointKey })
+                .Select(x => new { x.Id, x.Domain, x.Day, x.ObjectKey, x.RowCount, x.S3EndpointKey })
                 .ToListAsync(cancellationToken);
 
             var domains = new Dictionary<string, (List<ShardEntry> Entries, Dictionary<string, List<string>> Archives)>(StringComparer.Ordinal);
             foreach (var row in rows)
             {
-                var entry = CreateEntry(row.Day, row.ObjectKey, row.RowCount, row.S3EndpointKey, out var parts);
+                var entry = CreateEntry(row.Id, row.Day, row.ObjectKey, row.RowCount, row.S3EndpointKey, out var parts);
                 if (entry is null)
                 {
                     continue;
@@ -240,7 +337,8 @@ public sealed class ColdLedgerCache
                 published.Add(name, new DomainLedger(domain.Entries.ToArray(), keys));
             }
 
-            if (!_suppressedObjectKeys.IsEmpty)
+            _snapshot = new Snapshot(published, DateTimeOffset.UtcNow);
+            if (force && !_suppressedObjectKeys.IsEmpty)
             {
                 var retainedKeys = published.Values
                     .SelectMany(domain => domain.Entries)
@@ -255,7 +353,6 @@ public sealed class ColdLedgerCache
                 }
             }
 
-            _snapshot = new Snapshot(published, DateTimeOffset.UtcNow);
             _logger.LogDebug("Cold ledger cache reloaded ({Domains} domains, {Rows} rows)", published.Count, rows.Count);
         }
         finally
@@ -297,7 +394,7 @@ public sealed class ColdLedgerCache
     {
         for (var i = LowerBound(existing, entry.Day, 0); i < existing.Length && existing[i].Day == entry.Day; i++)
         {
-            if (existing[i].ObjectKey == entry.ObjectKey)
+            if (existing[i].LedgerId == entry.LedgerId)
             {
                 return true;
             }
@@ -306,7 +403,7 @@ public sealed class ColdLedgerCache
         return false;
     }
 
-    private static ShardEntry? CreateEntry(string dayString, string objectKey, long rowCount, string? s3EndpointKey, out string[] parts)
+    private static ShardEntry? CreateEntry(long id, string dayString, string objectKey, long rowCount, string? s3EndpointKey, out string[] parts)
     {
         parts = [];
         if (string.IsNullOrWhiteSpace(objectKey))
@@ -322,10 +419,7 @@ public sealed class ColdLedgerCache
         }
 
         var (shardName, fileStem) = shard.Value;
-        return new ShardEntry(day, shardName, objectKey, rowCount, s3EndpointKey)
-        {
-            HourStart = ParseHour(fileStem, day),
-        };
+        return new ShardEntry(day, shardName, objectKey, rowCount, s3EndpointKey) { LedgerId = id, HourStart = ParseHour(fileStem, day) };
     }
 
     private static void IndexArchiveKeys(Dictionary<string, List<string>> archives, string[] parts, string objectKey)

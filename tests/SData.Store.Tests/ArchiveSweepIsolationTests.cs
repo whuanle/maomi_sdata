@@ -283,19 +283,137 @@ public sealed class ArchiveSweepIsolationTests
 
         await fixture.RunRetentionAsync();
 
-        Assert.Equal(2, reads.FullReadCount);
+        Assert.Equal(1, reads.FullReadCount);
         Assert.Equal(1, reads.ExpiryReadCount);
+        Assert.Equal(1, reads.ObjectKeyReadCount);
         await fixture.AddLedgerRowAsync(Day, key);
         await fixture.Ledger.RefreshAsync();
         Assert.Equal(key, Assert.Single(await fixture.Ledger.GetAsync("metrics")).ObjectKey);
+    }
+
+    [Fact]
+    public async Task RetentionRemovesOnlyCommittedRowsAndTheirArchiveKeys()
+    {
+        var reads = new LedgerReads();
+        await using var fixture = new ArchiveFixture(reads);
+        var expired = Day.AddDays(-40);
+        var removedBatch = Guid.NewGuid().ToString("N");
+        var sharedBatch = Guid.NewGuid().ToString("N");
+        var removed = await fixture.AddLedgerRowAsync(expired, $"data/cold/metrics/{removedBatch}/{sharedBatch}/{expired:yyyyMMdd}.parquet");
+        var surviving = await fixture.AddLedgerRowAsync(Day, $"data/cold/metrics/{sharedBatch}/{Day:yyyyMMdd}.parquet");
+        await fixture.AddLedgerRowAsync(Day, domain: "iot");
+        await fixture.WriteColdObjectAsync(removed);
+        await fixture.Ledger.RefreshAsync();
+        var previous = await fixture.Ledger.GetSnapshotAsync("metrics", default);
+        var unrelated = await fixture.Ledger.GetSnapshotAsync("iot", default);
+
+        await fixture.RunRetentionAsync();
+
+        Assert.Equal(1, reads.FullReadCount);
+        Assert.Equal(1, reads.ObjectKeyReadCount);
+        Assert.Same(unrelated, await fixture.Ledger.GetSnapshotAsync("iot", default));
+        Assert.NotNull(previous);
+        Assert.Equal(2, previous.Entries.Length);
+        var latest = await fixture.Ledger.GetSnapshotAsync("metrics", default);
+        Assert.NotNull(latest);
+        Assert.Equal(surviving, Assert.Single(latest.Entries).ObjectKey);
+        Assert.False(fixture.Ledger.HasVisibleArchive(latest, removedBatch));
+        Assert.True(fixture.Ledger.HasVisibleArchive(latest, sharedBatch));
+        Assert.DoesNotContain(removed, await fixture.ReadPersistedKeysAsync());
+        Assert.False(await new LocalObjectStore().ExistsAsync(removed));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RetentionKeepsDuplicateKeyHiddenWhileAnotherDomainReferencesIt(bool cached)
+    {
+        var reads = new LedgerReads();
+        await using var fixture = new ArchiveFixture(reads);
+        var key = await fixture.AddLedgerRowAsync(Day.AddDays(-40));
+        await fixture.WriteColdObjectAsync(key);
+        if (cached)
+        {
+            await fixture.AddLedgerRowAsync(Day, key, "iot");
+        }
+
+        await fixture.Ledger.RefreshAsync();
+        if (!cached)
+        {
+            await fixture.AddLedgerRowAsync(Day, key, "iot");
+        }
+
+        await fixture.RunRetentionAsync();
+
+        Assert.Equal(1, reads.FullReadCount);
+        Assert.Equal(key, Assert.Single(await fixture.ReadPersistedKeysAsync()));
+        Assert.Null(await fixture.Ledger.GetSnapshotAsync("metrics", default));
+        Assert.NotNull(await fixture.Ledger.GetSnapshotAsync("iot", default));
+        Assert.Empty(await fixture.Ledger.GetAsync("iot"));
+        await fixture.DeleteLedgerRowAsync(key);
+        await fixture.RunRetentionAsync();
+        Assert.Null(await fixture.Ledger.GetSnapshotAsync("iot", default));
+        Assert.Equal(1, reads.FullReadCount);
+    }
+
+    [Fact]
+    public async Task RetentionDatabaseFailureKeepsDeletedObjectHiddenUntilRetryCommits()
+    {
+        var reads = new LedgerReads();
+        await using var fixture = new ArchiveFixture(reads);
+        var key = await fixture.AddLedgerRowAsync(Day.AddDays(-40));
+        await fixture.WriteColdObjectAsync(key);
+        await fixture.Ledger.RefreshAsync();
+        await fixture.SetLedgerDeleteFailureAsync(true);
+
+        await fixture.RunRetentionAsync();
+
+        Assert.Equal(key, Assert.Single(await fixture.ReadPersistedKeysAsync()));
+        Assert.NotNull(await fixture.Ledger.GetSnapshotAsync("metrics", default));
+        Assert.Empty(await fixture.Ledger.GetAsync("metrics"));
+        Assert.False(await new LocalObjectStore().ExistsAsync(key));
+        await fixture.SetLedgerDeleteFailureAsync(false);
+        await fixture.RunRetentionAsync();
+        Assert.Empty(await fixture.ReadPersistedKeysAsync());
+        Assert.Null(await fixture.Ledger.GetSnapshotAsync("metrics", default));
+        Assert.Equal(1, reads.FullReadCount);
+    }
+
+    [Fact]
+    public async Task RetentionCancellationKeepsCommittedRowsHiddenUntilNextSweep()
+    {
+        var reads = new LedgerReads();
+        await using var fixture = new ArchiveFixture(reads);
+        var keys = new[] { await fixture.AddLedgerRowAsync(Day.AddDays(-41)), await fixture.AddLedgerRowAsync(Day.AddDays(-40)) };
+        foreach (var key in keys)
+        {
+            await fixture.WriteColdObjectAsync(key);
+        }
+
+        await fixture.Ledger.RefreshAsync();
+        using var cancellation = new CancellationTokenSource();
+        var objects = new CancelSecondDelete(cancellation);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.RunRetentionAsync(objects, cancellation.Token));
+
+        var surviving = Assert.Single(await fixture.ReadPersistedKeysAsync());
+        Assert.True(await new LocalObjectStore().ExistsAsync(surviving));
+        Assert.Equal(surviving, Assert.Single(await fixture.Ledger.GetAsync("metrics")).ObjectKey);
+        fixture.Options.Retention.Metrics.ColdDays = 0;
+        await fixture.RunRetentionAsync();
+        var latest = await fixture.Ledger.GetSnapshotAsync("metrics", default);
+        Assert.NotNull(latest);
+        Assert.Equal(surviving, Assert.Single(latest.Entries).ObjectKey);
+        Assert.Equal(1, reads.FullReadCount);
     }
 
     private sealed class LedgerReads : DbCommandInterceptor
     {
         private int _fullReadCount;
         private int _expiryReadCount;
+        private int _objectKeyReadCount;
         public int FullReadCount => Volatile.Read(ref _fullReadCount);
         public int ExpiryReadCount => Volatile.Read(ref _expiryReadCount);
+        public int ObjectKeyReadCount => Volatile.Read(ref _objectKeyReadCount);
         public bool PauseFullRead { get; init; }
         public TaskCompletionSource FullReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ResumeFullRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -303,9 +421,14 @@ public sealed class ArchiveSweepIsolationTests
         public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
             DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
-            if (command.CommandText.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
-                && command.CommandText.Contains("\"ColdArchives\"", StringComparison.Ordinal)
-                && command.CommandText.Contains("\"s3_endpoint_key\"", StringComparison.Ordinal)
+            var readsLedger = command.CommandText.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains("\"ColdArchives\"", StringComparison.Ordinal);
+            if (readsLedger && (command.CommandText.Contains("\"ObjectKey\" IN", StringComparison.Ordinal)
+                || command.CommandText.Contains("\"ObjectKey\" = @", StringComparison.Ordinal)))
+            {
+                Interlocked.Increment(ref _objectKeyReadCount);
+            }
+            else if (readsLedger && command.CommandText.Contains("\"s3_endpoint_key\"", StringComparison.Ordinal)
                 && !command.CommandText.Contains("instr(", StringComparison.OrdinalIgnoreCase))
             {
                 if (command.CommandText.Contains("\"Day\" <", StringComparison.Ordinal))
@@ -323,6 +446,27 @@ public sealed class ArchiveSweepIsolationTests
             }
 
             return result;
+        }
+    }
+
+    private sealed class CancelSecondDelete(CancellationTokenSource cancellation) : IObjectStore
+    {
+        private readonly LocalObjectStore _inner = new();
+        private int _deletes;
+
+        public Task<bool> ExistsAsync(string key, CancellationToken token = default) => _inner.ExistsAsync(key, token);
+
+        public Task DownloadAsync(string key, string path, CancellationToken token = default) => _inner.DownloadAsync(key, path, token);
+
+        public async Task DeleteAsync(string key, CancellationToken token = default)
+        {
+            if (++_deletes == 2)
+            {
+                await cancellation.CancelAsync();
+                token.ThrowIfCancellationRequested();
+            }
+
+            await _inner.DeleteAsync(key, token);
         }
     }
 
@@ -398,15 +542,39 @@ public sealed class ArchiveSweepIsolationTests
             return key;
         }
 
-        public async Task RunRetentionAsync()
+        public async Task RunRetentionAsync(IObjectStore? objects = null, CancellationToken cancellationToken = default)
         {
-            await new DuckDbSchemaBootstrapper(Manager, NullLogger<DuckDbSchemaBootstrapper>.Instance).ApplyAsync();
+            await new DuckDbSchemaBootstrapper(Manager, NullLogger<DuckDbSchemaBootstrapper>.Instance).ApplyAsync(cancellationToken);
             var settings = SystemSettingsProvider.FileOnly(Options);
-            var objects = new LocalObjectStore();
+            objects ??= new LocalObjectStore();
             using var cache = new ColdCacheService(settings, new TuningState(), objects, NullLogger<ColdCacheService>.Instance);
             using var retention = new RetentionService(Manager, Options, settings, objects, cache, Ledger,
                 _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<RetentionService>.Instance);
-            await retention.RunOnceAsync(default);
+            await retention.RunOnceAsync(cancellationToken);
+        }
+
+        public Task WriteColdObjectAsync(string key)
+        {
+            var path = Path.Combine(_directory.FullName, key);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            return File.WriteAllTextAsync(path, "cold object fixture");
+        }
+
+        public async Task SetLedgerDeleteFailureAsync(bool enabled)
+        {
+            await using var scope = _services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            if (enabled)
+            {
+                await db.Database.ExecuteSqlRawAsync("""
+                    CREATE TRIGGER "fixture_block_archive_delete" BEFORE DELETE ON "ColdArchives"
+                    BEGIN SELECT RAISE(ABORT, 'fixture'); END
+                    """);
+            }
+            else
+            {
+                await db.Database.ExecuteSqlRawAsync("""DROP TRIGGER "fixture_block_archive_delete" """);
+            }
         }
 
         public async Task<List<string>> ReadPersistedKeysAsync()

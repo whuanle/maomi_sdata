@@ -127,6 +127,7 @@ public class RetentionService : BackgroundService
     private async Task DropAndExpireAsync(CancellationToken cancellationToken)
     {
         var expired = await LoadExpiredColdObjectsAsync(cancellationToken);
+        HashSet<string> newlyHidden;
         using (await _connectionManager.ChangeSourcesAsync(cancellationToken))
         {
             var (mqDays, _) = ArchiveService.ResolveRetention(DataDomain.Logs, _settingsProvider.GetRetention(), _systemOptions.DuckDb);
@@ -147,19 +148,42 @@ public class RetentionService : BackgroundService
             await DropExpiredAsync(DataDomain.RumSession, TimeTables.RumSessionPrefix, cancellationToken);
             await DropExpiredAsync(DataDomain.RumEvent, TimeTables.RumEventPrefix, cancellationToken);
             await DropExpiredAsync(DataDomain.RumReplay, TimeTables.RumReplayPrefix, cancellationToken);
-            _ledgerCache.Suppress(expired.Select(item => item.ObjectKey));
+            newlyHidden = _ledgerCache.Suppress(expired.Select(item => item.ObjectKey));
         }
 
         if (expired.Count != 0)
         {
-            await ExpireColdObjectsAsync(expired, cancellationToken);
+            await ExpireColdObjectsAsync(expired, newlyHidden, cancellationToken);
         }
 
-        // 消化本轮已提交删除和以往遗留的隐藏项。无隐藏对象时，台账由 TTL 按需全量刷新。
-        if (_ledgerCache.HasSuppressedObjects)
+        await ReconcileHiddenObjectsAsync(cancellationToken);
+    }
+
+    private async Task ReconcileHiddenObjectsAsync(CancellationToken cancellationToken)
+    {
+        var checkedKeys = _ledgerCache.GetSuppressedKeys();
+        if (checkedKeys.Length == 0)
         {
-            await _ledgerCache.RefreshAsync(CancellationToken.None);
+            return;
         }
+
+        var retained = new List<ColdLedgerCache.RetainedObject>();
+        await using (var scope = _scopeFactory.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            await db.Database.OpenConnectionAsync(cancellationToken);
+            foreach (var keys in checkedKeys.Chunk(512))
+            {
+                var rows = await db.ColdArchives.Where(row => keys.Contains(row.ObjectKey))
+                    .Select(row => new ColdLedgerCache.RetainedObject(row.Id, row.Domain, row.ObjectKey))
+                    .ToListAsync(cancellationToken);
+                retained.AddRange(rows);
+            }
+        }
+
+        // 对象存储和 SQLite 查询都已完成。仅在发布快照并解除隐藏时等待读者退出。
+        using var handoff = await _connectionManager.ChangeSourcesAsync(cancellationToken);
+        await _ledgerCache.ReconcileExpiredObjectsAsync(checkedKeys, retained, cancellationToken);
     }
 
     /// <summary>汇总表与指标总保留期一致；非正值表示永久保留.</summary>
@@ -242,75 +266,71 @@ public class RetentionService : BackgroundService
         return expired;
     }
 
-    private async Task ExpireColdObjectsAsync(IReadOnlyList<ArchivedObject> archived, CancellationToken cancellationToken)
+    private async Task ExpireColdObjectsAsync(IReadOnlyList<ArchivedObject> archived, HashSet<string> newlyHidden, CancellationToken cancellationToken)
     {
-        var pending = archived.Select(item => item.ObjectKey).ToHashSet(StringComparer.Ordinal);
-        foreach (var (id, domain, _, objectKey, s3EndpointKey) in archived)
+        try
         {
-            var deletedPrimary = false;
-            try
+            foreach (var (id, domain, _, objectKey, s3EndpointKey) in archived)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var parsed = ArchiveService.Domains
-                    .Select(x => x.Domain)
-                    .First(x => ArchiveService.DomainName(x) == domain);
-                var idxKey = ColdTermIndex.ToIdxKey(objectKey);
-                if (parsed == DataDomain.Logs && !string.Equals(idxKey, objectKey, StringComparison.Ordinal))
+                var deletedPrimary = false;
+                try
                 {
-                    await _objectStore.DeleteArchivedAsync(idxKey, s3EndpointKey, cancellationToken);
-                }
+                    var parsed = ArchiveService.Domains
+                        .Select(x => x.Domain)
+                        .First(x => ArchiveService.DomainName(x) == domain);
+                    var idxKey = ColdTermIndex.ToIdxKey(objectKey);
+                    if (parsed == DataDomain.Logs && !string.Equals(idxKey, objectKey, StringComparison.Ordinal))
+                    {
+                        await _objectStore.DeleteArchivedAsync(idxKey, s3EndpointKey, cancellationToken);
+                    }
 
-                var normalizedKey = objectKey.Replace("\\", "/");
-                var parent = normalizedKey.Split("/")[^2];
-                var shard = Path.GetFileNameWithoutExtension(normalizedKey);
-                if (Guid.TryParseExact(parent, "N", out _))
+                    var normalizedKey = objectKey.Replace("\\", "/");
+                    var parent = normalizedKey.Split("/")[^2];
+                    var shard = Path.GetFileNameWithoutExtension(normalizedKey);
+                    if (Guid.TryParseExact(parent, "N", out _))
+                    {
+                        shard = parent + "_" + shard;
+                    }
+
+                    var idxMirror = ColdTermIndex.LocalMirrorPath(ArchiveService.DomainName(parsed), shard);
+                    if (File.Exists(idxMirror))
+                    {
+                        File.Delete(idxMirror);
+                    }
+
+                    _coldCache.Invalidate(objectKey, s3EndpointKey);
+                    await _objectStore.DeleteArchivedAsync(objectKey, s3EndpointKey, cancellationToken);
+                    deletedPrimary = true;
+                    newlyHidden.Remove(objectKey);
+
+                    // 主对象已删除后提交台账不响应取消，缓存交接前保持隐藏。
+                    await using var scope = _scopeFactory.CreateAsyncScope();
+                    var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+                    var deleted = await db.ColdArchives.Where(x => x.Id == id).ExecuteDeleteAsync(CancellationToken.None);
+                    _connectionManager.RecordRetentionArchiveRecordsExpired(deleted);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
                 {
-                    shard = parent + "_" + shard;
+                    if (deletedPrimary)
+                    {
+                        _logger.LogError(exception, "冷存主对象已删除但台账提交失败，保持隐藏并待下轮修复：{ObjectKey}", objectKey);
+                    }
+                    else
+                    {
+                        _logger.LogWarning(exception, "冷存对象删除失败，保留台账待下轮重试：{ObjectKey}", objectKey);
+                    }
                 }
-
-                var idxMirror = ColdTermIndex.LocalMirrorPath(ArchiveService.DomainName(parsed), shard);
-                if (File.Exists(idxMirror))
-                {
-                    File.Delete(idxMirror);
-                }
-
-                _coldCache.Invalidate(objectKey, s3EndpointKey);
-                await _objectStore.DeleteArchivedAsync(objectKey, s3EndpointKey, cancellationToken);
-                deletedPrimary = true;
-
-                // 主对象已删除后不再响应取消；必须尽快提交台账删除，避免进程取消留下指向空对象的行。
-                await using var scope = _scopeFactory.CreateAsyncScope();
-                var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-                await db.ColdArchives.Where(x => x.Id == id).ExecuteDeleteAsync(CancellationToken.None);
-                _connectionManager.RecordRetentionArchiveRecordsExpired(1);
-                pending.Remove(objectKey);
-            }
-            catch (OperationCanceledException)
-            {
-                foreach (var pendingKey in pending)
-                {
-                    _ledgerCache.Restore(pendingKey);
-                }
-
-                throw;
-            }
-            catch (Exception exception)
-            {
-                if (deletedPrimary)
-                {
-                    _logger.LogError(exception, "冷存主对象已删除但台账提交失败，保持隐藏并待下轮修复：{ObjectKey}", objectKey);
-                }
-                else
-                {
-                    _ledgerCache.Restore(objectKey);
-                    _logger.LogWarning(exception, "冷存对象删除失败，恢复查询并保留台账待下轮重试：{ObjectKey}", objectKey);
-                }
-
-                pending.Remove(objectKey);
-                continue;
             }
         }
-
+        finally
+        {
+            // 只恢复本轮新隐藏且未删除主对象的键。同键的另一行可能已经提交删除。
+            foreach (var key in newlyHidden)
+            {
+                _ledgerCache.Restore(key);
+            }
+        }
     }
 
     private async Task DropExpiredAsync(DataDomain domain, string prefix, CancellationToken cancellationToken)
