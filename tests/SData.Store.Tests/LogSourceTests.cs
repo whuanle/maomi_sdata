@@ -57,7 +57,7 @@ namespace SData.Store.Tests;
         var objectStore = new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(_systemOptions, NullLogger<S3ObjectStore>.Instance));
         var coldCache = new ColdCacheService(settings, tuning, objectStore, NullLogger<ColdCacheService>.Instance);
         var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
-        _logStore = new LogStore(_connectionManager, _systemOptions, new TableResolver(_connectionManager, _systemOptions, settings, ledgerCache, coldCache, NullLogger<TableResolver>.Instance));
+        _logStore = new LogStore(_connectionManager, _systemOptions, new TableResolver(_connectionManager, ledgerCache, coldCache, NullLogger<TableResolver>.Instance));
     }
 
     /// <summary>单例 scope 工厂（台账上下文直供，与 ArchiveTests 同构）.</summary>

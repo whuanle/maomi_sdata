@@ -64,7 +64,7 @@ namespace SData.Store.Tests;
         var objectStore = new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(_systemOptions, NullLogger<S3ObjectStore>.Instance));
         var coldCache = new ColdCacheService(settings, tuning, objectStore, NullLogger<ColdCacheService>.Instance);
         var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
-        Resolver = new TableResolver(_connectionManager, _systemOptions, settings, ledgerCache, coldCache, NullLogger<TableResolver>.Instance);
+        Resolver = new TableResolver(_connectionManager, ledgerCache, coldCache, NullLogger<TableResolver>.Instance);
         _logStore = new LogStore(_connectionManager, _systemOptions, Resolver);
         _traceStore = new TraceStore(_connectionManager, settings);
         _metricStore = new MetricStore(_connectionManager, _systemOptions);

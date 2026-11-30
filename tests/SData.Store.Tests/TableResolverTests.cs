@@ -248,7 +248,11 @@ public class TableResolverTests
     [Fact]
     public async Task Resolve_S3OnlyShard_StillResolvesS3Path()
     {
-        using var harness = new ResolverHarness();
+        using var harness = new ResolverHarness(options =>
+        {
+            options.S3.Endpoint = "http://127.0.0.1:1";
+            options.S3.Bucket = "bkt";
+        });
         var d1 = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
         var s3OnlyBatch = Guid.NewGuid().ToString("N");
         harness.Ledger.ColdArchives.Add(
@@ -319,7 +323,13 @@ public class TableResolverTests
         const string hitKey = "s3://bkt/logs/20200102.parquet";
         const string lastKey = "s3://bkt/logs/20200103.parquet";
         var objects = new RecordingObjectStore(lastKey);
-        using var harness = new ResolverHarness(objectStore: objects);
+        // s3:// 台账条目要求已应用 S3 路由（端点隔离语义），InitializeAsync 会随 options 自动应用
+        using var harness = new ResolverHarness(
+            options =>
+            {
+                options.S3.Endpoint = "http://127.0.0.1:1";
+                options.S3.Bucket = "bkt";
+            }, objectStore: objects);
         var from = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
         harness.Ledger.ColdArchives.AddRange(
             new ColdArchiveEntity { Domain = "logs", Day = "20200101", ObjectKey = missKey, RowCount = 1 },
@@ -364,6 +374,13 @@ public class TableResolverTests
             {
                 LastDownload.SetResult();
             }
+        }
+
+        // 测试桩不建模端点来源；无论来源如何都按普通下载记录
+        public async Task<bool> DownloadForCacheAsync(string objectKey, string source, string localPath, CancellationToken cancellationToken = default)
+        {
+            await DownloadAsync(objectKey, localPath, cancellationToken);
+            return true;
         }
 
         public Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default) => Task.CompletedTask;
@@ -425,7 +442,7 @@ public class TableResolverTests
             objectStore ??= new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(options, NullLogger<S3ObjectStore>.Instance));
             ColdCache = new ColdCacheService(Settings, tuning, objectStore, NullLogger<ColdCacheService>.Instance);
             var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
-            Resolver = new TableResolver(Manager, options, Settings, ledgerCache, ColdCache, resolverLogger ?? NullLogger<TableResolver>.Instance);
+            Resolver = new TableResolver(Manager, ledgerCache, ColdCache, resolverLogger ?? NullLogger<TableResolver>.Instance);
         }
 
         /// <inheritdoc/>

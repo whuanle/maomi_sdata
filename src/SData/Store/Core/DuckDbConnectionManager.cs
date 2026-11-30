@@ -23,7 +23,8 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     private readonly SemaphoreSlim _alertQueryLock = new(1, 1);
     private readonly SemaphoreSlim _maintenanceLock = new(1, 1);
     private readonly SemaphoreSlim _s3SecretLock = new(1, 1);
-    private (string EndpointKey, string Bucket)? _appliedS3Route;
+    private S3Route? _appliedS3Route;
+    private long _s3SourceGeneration;
     private readonly ConcurrentDictionary<string, string[]> _logColumns = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _tables = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> _views = new(StringComparer.OrdinalIgnoreCase);
@@ -33,6 +34,17 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     private long _lastResourceDiagnosticTicks;
     private sealed record MemoryState(string Configured, string Effective);
     private MemoryState _memory = new(string.Empty, string.Empty);
+
+    internal sealed record S3Route(string EndpointKey, string Endpoint, string Bucket, string Prefix)
+    {
+        private string ObjectPrefix { get; } = "s3://" + Bucket + "/";
+
+        internal bool ContainsObject(string objectKey) => objectKey.StartsWith(ObjectPrefix, StringComparison.Ordinal);
+    }
+
+    internal S3Route? AppliedS3Route => Volatile.Read(ref _appliedS3Route);
+
+    internal long S3SourceGeneration => Interlocked.Read(ref _s3SourceGeneration);
 
     /// <summary>配置的内存限制.</summary>
     public string MemoryLimit => Volatile.Read(ref _memory).Configured;
@@ -139,7 +151,7 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     internal async Task<IDisposable> LockS3ArchiveRouteAsync(string? endpointKey, string bucket, CancellationToken cancellationToken)
     {
         var lease = await LockS3SecretsAsync(cancellationToken);
-        if (endpointKey is not null && _appliedS3Route == (endpointKey, bucket))
+        if (AppliedS3Route is { } route && route.EndpointKey == endpointKey && route.Bucket == bucket)
         {
             return lease;
         }
@@ -474,19 +486,24 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     {
         using var lease = await LockS3SecretsAsync(cancellationToken);
         var endpointKey = S3SecretBuilder.GetEndpointKey(s3.GetConfiguredEndpoint());
+        if (endpointKey is null && AppliedS3Route is null)
+        {
+            return;
+        }
+
+        // 冷查询从表解析到执行均持有源读锁，切换 SECRET 必须等当前查询结束。
+        using var sourceLease = await ChangeSourcesAsync(cancellationToken);
         if (endpointKey is null)
         {
-            if (_appliedS3Route is not null)
-            {
-                await ExecuteWriteAsync("DROP SECRET IF EXISTS sdata_s3", cancellationToken: cancellationToken);
-                _appliedS3Route = null;
-            }
-
+            await ExecuteWriteAsync("DROP SECRET IF EXISTS sdata_s3", cancellationToken: cancellationToken);
+            Volatile.Write(ref _appliedS3Route, null);
+            Interlocked.Increment(ref _s3SourceGeneration);
             return;
         }
 
         await ExecuteWriteAsync(S3SecretBuilder.BuildCreateSql("sdata_s3", s3), cancellationToken: cancellationToken);
-        _appliedS3Route = (endpointKey, s3.Bucket);
+        Volatile.Write(ref _appliedS3Route, new S3Route(endpointKey, s3.Endpoint, s3.Bucket, s3.Prefix));
+        Interlocked.Increment(ref _s3SourceGeneration);
         _logger.LogInformation("S3 SECRET created for cold storage (bucket={Bucket}, endpoint={Endpoint})", s3.Bucket, s3.Endpoint);
     }
 

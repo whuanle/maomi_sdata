@@ -1039,7 +1039,7 @@ public partial class AnalyticsSearchSqlTests(global::Xunit.Abstractions.ITestOut
             var coldCache = new ColdCacheService(settings, tuning, objectStore, NullLogger<ColdCacheService>.Instance);
             var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
             LedgerCache = ledgerCache;
-            Resolver = new TableResolver(Manager, options, settings, ledgerCache, coldCache, NullLogger<TableResolver>.Instance);
+            Resolver = new TableResolver(Manager, ledgerCache, coldCache, NullLogger<TableResolver>.Instance);
             Executor = new AnalyticsExecutor(Manager, options, settings, Resolver, NullLogger<AnalyticsExecutor>.Instance);
         }
 

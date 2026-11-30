@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using DuckDB.NET.Data;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -17,6 +18,7 @@ using SData.Settings.Handlers;
 using SData.Settings.Services;
 using SData.Store;
 using SData.Store.Core;
+using SData.Store.QueryDsl;
 using Xunit;
 
 namespace SData.Store.Tests;
@@ -26,6 +28,13 @@ namespace SData.Store.Tests;
 public sealed class S3ReadReloadTests
 {
     private const string ObjectKey = "s3://fixture-bucket/logs/sample.parquet";
+
+    [Fact]
+    public async Task ColdQueryKeepsAppliedRouteThroughExecutionAndExcludesPreviousLedger()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.VerifyColdQuerySwitchAsync();
+    }
 
     [Fact]
     public async Task NextRequestsUseSavedEndpointWhilePreviousDownloadFinishes()
@@ -291,6 +300,67 @@ public sealed class S3ReadReloadTests
                 .OrderBy(x => x.ObjectKey).Select(x => x.ObjectKey).ToArrayAsync(Token);
         }
 
+        public async Task VerifyColdQuerySwitchAsync()
+        {
+            const string legacyKey = "s3://fixture-bucket/logs/legacy.parquet";
+            var day = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            var settings = _services.GetRequiredService<ISystemSettingsProvider>();
+            var options = _services.GetRequiredService<SystemOptions>();
+            await AddExpiredArchiveAsync(ObjectKey, Previous.Endpoint);
+            await AddExpiredArchiveAsync(legacyKey);
+            options.DuckDb.Path = Path.Combine(Root.FullName, "query.duckdb");
+            await using var manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
+            await manager.InitializeAsync(Token);
+            using var cache = CreateCache();
+            var ledger = new ColdLedgerCache(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<ColdLedgerCache>.Instance);
+            var resolver = new TableResolver(manager, ledger, cache, NullLogger<TableResolver>.Instance);
+
+            var path = Path.Combine(Root.FullName, "marker.parquet").Replace("'", "''", StringComparison.Ordinal);
+            await manager.ExecuteWriteAsync($"COPY (SELECT 'old-source' AS marker) TO '{path}' (FORMAT PARQUET)", cancellationToken: Token);
+            var previousBytes = await File.ReadAllBytesAsync(Path.Combine(Root.FullName, "marker.parquet"), Token);
+            await manager.ExecuteWriteAsync($"COPY (SELECT 'new-source' AS marker) TO '{path}' (FORMAT PARQUET)", cancellationToken: Token);
+            var replacementBytes = await File.ReadAllBytesAsync(Path.Combine(Root.FullName, "marker.parquet"), Token);
+            Previous.AddParquet(ObjectKey, previousBytes);
+            Previous.AddParquet(legacyKey, previousBytes);
+            Replacement.AddParquet(ObjectKey, replacementBytes);
+            Replacement.AddParquet(legacyKey, replacementBytes);
+
+            Task applying;
+            using (await manager.ReadSourcesAsync(Token))
+            {
+                await SaveAsync(Replacement.Endpoint, "fixture-key");
+                applying = manager.ApplyS3SecretAsync(settings.GetS3(), Token);
+                Assert.False(applying.IsCompleted);
+                var original = await resolver.ResolveAsync(DataDomain.Logs, day, day.AddDays(1), cancellationToken: Token);
+                Assert.Contains(ObjectKey, original.ColdFiles);
+                Assert.Equal("old-source", await ReadMarkerAsync(ObjectKey));
+                Assert.Equal("old-source", await ReadMarkerAsync(legacyKey));
+            }
+
+            await applying;
+            using (await manager.ReadSourcesAsync(Token))
+            {
+                var switched = await resolver.ResolveAsync(DataDomain.Logs, day, day.AddDays(1), cancellationToken: Token);
+                Assert.Equal(legacyKey, Assert.Single(switched.ColdFiles));
+                Assert.Empty(switched.ColdParquetGlobs);
+                Assert.Equal("new-source", await ReadMarkerAsync(legacyKey));
+            }
+
+            await SaveAsync(string.Empty, string.Empty);
+            await manager.ApplyS3SecretAsync(settings.GetS3(), Token);
+            var disabled = await resolver.ResolveAsync(DataDomain.Logs, day, day.AddDays(1), cancellationToken: Token);
+            Assert.Empty(disabled.ColdFiles);
+            Assert.Empty(disabled.ColdParquetGlobs);
+
+            Task<string> ReadMarkerAsync(string objectKey) => manager.QueryAsync(
+                "SELECT marker FROM read_parquet($path)", [new DuckDBParameter("path", objectKey)],
+                async reader =>
+                {
+                    Assert.True(await reader.ReadAsync(Token));
+                    return reader.GetString(0);
+                }, Token);
+        }
+
         public async Task RunRetentionAfterRestartAsync()
         {
             var settings = _services.GetRequiredService<ISystemSettingsProvider>();
@@ -503,6 +573,9 @@ public sealed class S3ReadReloadTests
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task StartAsync(CancellationToken cancellationToken) => _app.StartAsync(cancellationToken);
+
+        public void AddParquet(string objectKey, byte[] bytes) =>
+            _objects[objectKey["s3:/".Length..]] = bytes;
 
         private async Task WaitForUploadReleaseAsync(CancellationToken cancellationToken)
         {

@@ -18,14 +18,21 @@ public class CachedQueryDslExecutor : IQueryDslExecutor
 
     private readonly IQueryDslExecutor _inner;
     private readonly MemoryCache _cache;
+    private readonly Func<long> _readS3Generation;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CachedQueryDslExecutor"/> class.
     /// </summary>
     /// <param name="inner">内层执行器.</param>
     public CachedQueryDslExecutor(IQueryDslExecutor inner)
+        : this(inner, static () => 0)
+    {
+    }
+
+    internal CachedQueryDslExecutor(IQueryDslExecutor inner, Func<long> readS3Generation)
     {
         _inner = inner;
+        _readS3Generation = readS3Generation;
         _cache = new MemoryCache(new MemoryCacheOptions
         {
             SizeLimit = CacheMaxEntries,
@@ -42,14 +49,16 @@ public class CachedQueryDslExecutor : IQueryDslExecutor
             return await _inner.ExecuteAsync(model, domain, cancellationToken);
         }
 
-        var key = JsonSerializer.Serialize(new { domain, model }, JsonOpts);
-        if (_cache.TryGetValue(key, out SearchDslResponse? cached) && cached != null)
+        var generation = _readS3Generation();
+        var queryKey = JsonSerializer.Serialize(new { domain, model }, JsonOpts);
+        var key = (generation, queryKey);
+        if (_cache.TryGetValue(key, out SearchDslResponse? cached) && cached != null && generation == _readS3Generation())
         {
             return cached;
         }
 
         var response = await _inner.ExecuteAsync(model, domain, cancellationToken);
-        if (TotalRows(response) <= CacheMaxRows)
+        if (TotalRows(response) <= CacheMaxRows && generation == _readS3Generation())
         {
             _cache.Set(key, response, new MemoryCacheEntryOptions
             {
