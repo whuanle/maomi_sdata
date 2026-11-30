@@ -101,11 +101,12 @@ public class PromqlExecutor : IPromqlExecutor
         // 无法按存储精度分批的窗口沿用逐桶求值。
         var rateLookback = RateLookback(node);
         var seriesByMetric = new Dictionary<Dictionary<string, string>, PromqlSeries>(MetricLabelSetComparer.Instance);
-        for (var bucket = from; bucket < to; bucket = bucket.Add(safeStep))
+        for (var bucket = from; bucket < to;)
         {
-            var bucketEnd = bucket.Add(safeStep) > to ? to : bucket.Add(safeStep);
+            var bucketEnd = to - bucket <= safeStep ? to : bucket.Add(safeStep);
             var dataFrom = sourceFrom.Add(bucket - from);
-            var dataTo = sourceFrom.Add(bucketEnd - from);
+            var dataTo = bucketEnd == to ? sourceTo : sourceFrom.Add(bucketEnd - from);
+            bucket = bucketEnd;
             if (rateLookback is { } lookback)
             {
                 // 回看起点不早于偏移后的采样起点。SQL 使用左闭右开区间。

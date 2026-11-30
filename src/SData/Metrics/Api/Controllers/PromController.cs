@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using SData.Metrics;
@@ -144,30 +145,15 @@ public class PromController : ControllerBase
         }
 
         // 纯数字按秒
-        if (double.TryParse(step, System.Globalization.CultureInfo.InvariantCulture, out var seconds))
+        if (PromqlDuration.TryParse(step, TimeSpan.TicksPerSecond, NumberStyles.Float | NumberStyles.AllowThousands, out span))
         {
-            span = TimeSpan.FromSeconds(seconds);
-            return true;
+            return span > TimeSpan.Zero;
         }
 
         // 数字+单位（ms/s/m/h/d/w）
         var match = System.Text.RegularExpressions.Regex.Match(step, """^(\d+(?:\.\d+)?)(ms|s|m|h|d|w)$""");
-        if (!match.Success)
-        {
-            return false;
-        }
-
-        var value = double.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
-        span = match.Groups[2].Value switch
-        {
-            "ms" => TimeSpan.FromMilliseconds(value),
-            "s" => TimeSpan.FromSeconds(value),
-            "m" => TimeSpan.FromMinutes(value),
-            "h" => TimeSpan.FromHours(value),
-            "d" => TimeSpan.FromDays(value),
-            "w" => TimeSpan.FromDays(value * 7),
-            _ => TimeSpan.Zero,
-        };
-        return span > TimeSpan.Zero;
+        return match.Success
+            && PromqlDuration.TryParse(match.Groups[1].ValueSpan, PromqlDuration.GetUnitTicks(match.Groups[2].ValueSpan), NumberStyles.AllowDecimalPoint, out span)
+            && span > TimeSpan.Zero;
     }
 }
