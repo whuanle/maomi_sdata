@@ -286,6 +286,14 @@ Feature: 数据接入
     Given 消息源配置了解析规则
     When 收到损坏载荷、未知格式、空载荷或部分记录解析失败的消息
     Then 整条原消息保持未确认并退避重试，不入库保底记录也不推进后续消费
+    And 转义写法的根级解析失败标记同样阻塞整条消息
+
+  @INGEST-MQ-SOURCE-ATTRIBUTES @auto:xunit
+  Scenario: 写入规则来源并保留业务属性
+    Given 一条消息包含无业务属性的记录和已有来源字段的记录
+    When 消费者收到原消息的持久化回执
+    Then 记录的根级来源由实例、配置规则和实际主题提供
+    And 嵌套业务字段与其他属性保留
 
   @INGEST-MQ3 @auto:xunit
   Scenario: 缓冲满退避重试不丢数据
