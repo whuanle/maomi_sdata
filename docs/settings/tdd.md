@@ -25,6 +25,7 @@
 | @SET-S28/S2 移除重复服务状态、默认成员及旧链接回落 | `SettingsPage.test.tsx`（无状态展示/监控请求、默认成员、旧及非法链接回落、非管理员权限）；设置/通知/概览相关 20/20，前端全量 607/607、lint | 通过（2026-11-19）；typecheck 被未改动的 `SqlEditor.tsx:25` 未使用参数 `parameters`（TS6133）阻塞；浏览器未复验 |
 | @SET-S27 移除顶部刷新与独立表格，实例按类型内嵌 | `SettingsPage.test.tsx` + `NotificationChannelsPanel.test.tsx`（紧凑列表分组/编辑/开关/无表格，列表不展示审计）；相关 12/12、typecheck/lint | 通过（2026-11-19）；浏览器外观未复验 |
 | @SET-S26 十一种渠道多实例、同类型重名拒绝及独立更新 | `NotificationTests.Management_AllTypesSupportMultipleNamedInstances`（11 类型）；通知后端 37/37、前端设置相关 11/11、typecheck | 通过（2026-11-19）；仅本地测试，无真实外发 |
+| @SET-S56 雪花 ID 节点隔离和序列复用 | `IdProviderTests` | 2026-11-29 通过 2/2，覆盖同进程不同节点编号及同节点多实例并发生成 ID |
 | @SET-S21/S22/S23/S24 通知配置、凭据、停用删除、草稿测试与目标限制 | `tests/SData.Store.Tests/NotificationTests.cs`（26 项，含 11 类型协议） | 通过（2026-11-19）；假传输，无真实外发 |
 | @SET-S25 通知类型、保存不发送、凭据保留 | `NotificationChannelsPanel.test.tsx`；设置相关 12/12、前端全量 603/603、typecheck/lint、宿主编译 | 通过（2026-11-19）；浏览器停在管理员登录页，登录后联调与真实渠道投递未执行 |
 | 通知表旧库增量修补幂等 | `tests/SData.Database.Tests/NotificationSchemaTests.cs` | 隔离项目 1/1 通过（2026-11-19）；原 Database.Tests 被既有 DeviceCredentialTests.cs:62 参数类型错误阻塞 |
