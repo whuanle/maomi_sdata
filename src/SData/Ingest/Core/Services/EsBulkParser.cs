@@ -18,11 +18,13 @@ public static class EsBulkParser
     public static EsBulkParseResult Parse(string ndjson, string? urlIndex = null)
     {
         var result = new EsBulkParseResult();
+        var payload = ndjson.AsMemory();
+        var lines = payload.Span.Split('\n');
         EsBulkItem? pending = null;
-        foreach (var rawLine in ndjson.Split('\n'))
+        while (lines.MoveNext())
         {
-            var line = rawLine.TrimEnd('\r');
-            if (string.IsNullOrWhiteSpace(line))
+            var line = payload[lines.Current].TrimEnd('\r');
+            if (line.Span.IsWhiteSpace())
             {
                 continue;
             }
@@ -46,26 +48,7 @@ public static class EsBulkParser
         return result;
     }
 
-    /// <summary>
-    /// 逐条入缓冲（控制器 429 背压决策的纯函数形态）.
-    /// </summary>
-    /// <param name="result">解析结果.</param>
-    /// <param name="enqueue">单条入缓冲委托（false = 缓冲满）.</param>
-    /// <returns>false = 任一条缓冲满，整批应拒绝（HTTP 429）.</returns>
-    public static bool EnqueueAll(EsBulkParseResult result, Func<SData.Store.Models.LogRecord, bool> enqueue)
-    {
-        foreach (var item in result.Items)
-        {
-            if (item.Success && !enqueue(item.Record!))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static EsBulkItem ParseActionLine(EsBulkParseResult result, string line, string? urlIndex)
+    private static EsBulkItem ParseActionLine(EsBulkParseResult result, ReadOnlyMemory<char> line, string? urlIndex)
     {
         var item = new EsBulkItem();
         result.Items.Add(item);
@@ -93,7 +76,9 @@ public static class EsBulkParser
             var hasKnownAction = false;
             foreach (var property in root.EnumerateObject())
             {
-                var action = property.Name.ToLowerInvariant();
+                var action = property.NameEquals("index"u8) ? "index"
+                    : property.NameEquals("create"u8) ? "create"
+                    : property.Name.ToLowerInvariant();
                 if (action is not ("index" or "create" or "update" or "delete"))
                 {
                     continue;
@@ -158,7 +143,7 @@ public static class EsBulkParser
         }
     }
 
-    private static void CompleteWithDocument(EsBulkItem item, string line)
+    private static void CompleteWithDocument(EsBulkItem item, ReadOnlyMemory<char> line)
     {
         if (!item.Success && item.ErrorType != null)
         {
@@ -195,10 +180,10 @@ public static class EsBulkParser
                 TraceId = TryGetString(root, "trace.id"),
                 SpanId = TryGetString(root, "span.id"),
                 Source = item.Index,
-                AttributesJson = JsonSerializer.Serialize(new Dictionary<string, object?>(StringComparer.Ordinal)
+                AttributesJson = JsonSerializer.Serialize(new
                 {
-                    ["_index"] = item.Index,
-                    ["_id"] = item.DocumentId ?? string.Empty,
+                    _index = item.Index,
+                    _id = item.DocumentId ?? string.Empty,
                 }),
                 ResourceJson = null,
             };
@@ -268,7 +253,4 @@ public class EsBulkParserService : IEsBulkParser
 {
     /// <inheritdoc/>
     public EsBulkParseResult Parse(string ndjson, string? urlIndex = null) => EsBulkParser.Parse(ndjson, urlIndex);
-
-    /// <inheritdoc/>
-    public bool EnqueueAll(EsBulkParseResult result, Func<SData.Store.Models.LogRecord, bool> enqueue) => EsBulkParser.EnqueueAll(result, enqueue);
 }

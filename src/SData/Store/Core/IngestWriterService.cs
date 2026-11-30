@@ -59,8 +59,12 @@ public class IngestWriterService : BackgroundService
                 // 批量参数每轮读取，AdaptiveTuningService 调整后下一批即生效
                 var batchSize = _tuning.BatchSize;
                 // 高吞吐时立即批量落库；低流量时短暂聚合更多条目，提升批量大小
-                if (_buffer.Reader.Count < batchSize / 2 && !_buffer.HasPersistWaiters)
+                var minimumCount = batchSize / 2;
+                if (!_buffer.HasPersistWaiters && _buffer.Reader.Count < minimumCount)
                 {
+<<<<<<< HEAD
+                    await _buffer.WaitForBatchAsync(minimumCount, _tuning.FlushIntervalMs, stoppingToken);
+=======
                     // 低水位凑批改为有界等待：凑够半批立即出发，等满 FlushIntervalMs 兜底。
                     // 固定睡满间隔会让高吞吐下批次欠满、循环空转（压测实测损失 ~10% 排水占空比）；
                     // 每个轮询步都检查是否有新的持久化等待者，避免回执等满整个窗口。
@@ -71,9 +75,9 @@ public class IngestWriterService : BackgroundService
                         await Task.Delay(step, stoppingToken);
                         waitedMs += step;
                     }
+>>>>>>> origin/main
                 }
 
-                batch.Clear();
                 var counted = 0;
                 while (batch.Count < batchSize && _buffer.Reader.TryRead(out var item))
                 {
@@ -85,7 +89,7 @@ public class IngestWriterService : BackgroundService
                     batch.Add(item);
                 }
 
-                // 已读出条目即刻释放条数闸门（内存占用仍由字节预算在 MarkProcessed 时释放）
+                // 已读出条目即刻释放条数闸门，字节预留留到提交成功。
                 _buffer.ReleaseSlots(counted);
 
                 if (batch.Count > 0)
@@ -125,6 +129,11 @@ public class IngestWriterService : BackgroundService
             {
                 _logger.LogError(exception, "Ingest writer flush failed");
                 await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
+            }
+            finally
+            {
+                // 保留列表容量，释放本轮记录引用后再等待新数据。失败重试仍持有原批次。
+                batch.Clear();
             }
         }
 
@@ -209,6 +218,7 @@ public class IngestWriterService : BackgroundService
                 resourceBatch.Commit();
             }
 
+            _buffer.ReleaseBufferedBytes(reservedBytes);
             foreach (var group in groups)
             {
                 _buffer.MarkProcessed(group.Key.Kind, group.Value.Count);

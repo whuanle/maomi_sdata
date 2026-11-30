@@ -1,8 +1,12 @@
+<<<<<<< HEAD
+using System.Diagnostics;
+using System.Text;
+=======
 using System.Buffers;
+>>>>>>> origin/main
 using System.Threading.Channels;
 using DuckDB.NET.Data;
 using SData.Store.Models;
-using System.Text;
 
 namespace SData.Store;
 
@@ -60,6 +64,7 @@ public readonly struct IngestItem
         ReservedBytes = reservedBytes;
         Kind = kind;
         Counted = counted;
+        ReservedBytes = reservedBytes;
     }
 
     /// <summary>记录.</summary>
@@ -75,6 +80,9 @@ public readonly struct IngestItem
 
     /// <summary>是否占用条数闸门（写入器读出后按此释放）.</summary>
     public bool Counted { get; }
+
+    /// <summary>该条目入队时占用的字节预算；未经过缓冲准入的条目为零.</summary>
+    internal long ReservedBytes { get; }
 }
 
 /// <summary>
@@ -86,10 +94,15 @@ public class IngestBuffer : IIngestBuffer
     private static readonly string[] KindNames = Enum.GetNames<IngestKind>().Select(name => name.ToLowerInvariant()).ToArray();
 
     private readonly Channel<IngestItem> _channel;
+    private readonly int _channelCapacity;
+    private readonly object _publishGate = new();
     private readonly int[] _buffered = new int[KindNames.Length];
+    private BatchWaiter? _batchWaiter;
     private int _capacity;
     private long _byteBudgetBytes;
     private long _estimatedBytes;
+    private ByteBudgetSignal? _byteBudgetSignal;
+    private readonly Dictionary<long, int> _waitingByteCounts = new();
     private int _count;
     private IngestWriterFailure? _writerFailure;
     private int _persistWaiters;
@@ -136,6 +149,7 @@ public class IngestBuffer : IIngestBuffer
         if (failure != null && failure.RecoveredAt == null)
             Interlocked.CompareExchange(ref _writerFailure, failure with { RecoveredAt = DateTimeOffset.UtcNow }, failure);
     }
+    private readonly long _byteBudgetCeiling;
     private readonly long[] _processed = new long[KindNames.Length];
     private readonly long[] _dropped = new long[KindNames.Length];
 
@@ -146,13 +160,15 @@ public class IngestBuffer : IIngestBuffer
     public IngestBuffer(ITuningState tuning)
     {
         // 安全网容量 = 条数硬顶 × 2：正常流量由动态闸门拒绝，通道满仅是极端兜底
-        _channel = Channel.CreateBounded<IngestItem>(new BoundedChannelOptions(Math.Max(1024, tuning.BufferCapacityCeiling * 2))
+        _channelCapacity = Math.Max(1024, tuning.BufferCapacityCeiling * 2);
+        _channel = Channel.CreateBounded<IngestItem>(new BoundedChannelOptions(_channelCapacity)
         {
             SingleReader = true,
             SingleWriter = false,
             FullMode = BoundedChannelFullMode.Wait,
         });
         Reader = new BufferedReader(_channel.Reader, _buffered);
+        _byteBudgetCeiling = Math.Max(1L, tuning.BufferByteBudgetCeilingBytes);
         Volatile.Write(ref _capacity, Math.Max(1, tuning.BufferCapacity));
         Volatile.Write(ref _byteBudgetBytes, Math.Max(1L, tuning.BufferByteBudgetBytes));
     }
@@ -184,7 +200,7 @@ public class IngestBuffer : IIngestBuffer
             return false;
         }
 
-        if (TryWriteBuffered(new IngestItem(kind, record)))
+        if (TryWriteBuffered(new IngestItem(kind, record, estimated)))
         {
             return true;
         }
@@ -203,6 +219,17 @@ public class IngestBuffer : IIngestBuffer
             return (0, 0, Array.Empty<T>());
         }
 
+<<<<<<< HEAD
+        if (count > Capacity)
+        {
+            return RejectBatch(kind, records);
+        }
+
+        // 在发布闸门外计算各条记录的预留值，成功入队后由对应条目持有。
+        var estimates = new long[count];
+        long totalEstimated = 0;
+        for (var i = 0; i < count; i++)
+=======
         if (count >= Capacity)
         {
             // 无法整批容纳的请求沿用逐条接收语义。
@@ -222,10 +249,59 @@ public class IngestBuffer : IIngestBuffer
 
         // 水位已放不下时先拒绝，避免扫描整批正文。CAS 仍负责最终准入。
         if (count > Capacity - ApproximateBufferedCount)
+>>>>>>> origin/main
         {
             return RejectBatch(kind, records, count);
         }
 
+<<<<<<< HEAD
+        if (!TryReserveSlots(count))
+        {
+            return RejectBatch(kind, records);
+        }
+
+        if (!TryReserveBytes(totalEstimated))
+        {
+            ReleaseSlots(count);
+            return RejectBatch(kind, records);
+        }
+
+        if (!TryWriteBatch(kind, records, estimates))
+        {
+            ReleaseSlots(count);
+            ReleaseBufferedBytes(totalEstimated);
+            return RejectBatch(kind, records);
+        }
+
+        return (count, 0, Array.Empty<T>());
+    }
+
+    private (long Accepted, long Dropped, IReadOnlyList<T> Rejected) RejectBatch<T>(IngestKind kind, IReadOnlyList<T> records)
+    {
+        Interlocked.Add(ref _dropped[(int)kind], records.Count);
+        return (0, records.Count, records.ToArray());
+    }
+
+    private bool TryWriteBatch<T>(IngestKind kind, IReadOnlyList<T> records, long[] estimates)
+    {
+        lock (_publishGate)
+        {
+            // MQ 不占动态条数预算，所以需要在所有生产者共用的发布闸门内再检查通道空间。
+            if (estimates.Length > _channelCapacity - _channel.Reader.Count)
+            {
+                return false;
+            }
+
+            // 通道由本类持有且不会关闭。预检后只有读者能够并发改变通道空间。
+            for (var i = 0; i < estimates.Length; i++)
+            {
+                var written = TryWriteBufferedCore(new IngestItem(kind, records[i]!, estimates[i]));
+                Debug.Assert(written, "A reserved ingest batch item must fit in the channel.");
+            }
+
+            return true;
+        }
+=======
         var estimates = ArrayPool<long>.Shared.Rent(count);
         try
         {
@@ -274,6 +350,7 @@ public class IngestBuffer : IIngestBuffer
     {
         Interlocked.Add(ref _dropped[(int)kind], count);
         return (0, count, new List<T>(records));
+>>>>>>> origin/main
     }
 
     /// <inheritdoc/>
@@ -285,18 +362,58 @@ public class IngestBuffer : IIngestBuffer
             return;
         }
 
+<<<<<<< HEAD
+        // 超硬上限的记录永远无法入队。先检查整条 MQ 消息，避免前面的记录已提交而消息无法确认。
+        cancellationToken.ThrowIfCancellationRequested();
+        var firstEstimate = EstimatePersistedLog(records[0]);
+        var remainingEstimates = records.Count == 1 ? null : new long[records.Count - 1];
+        if (remainingEstimates is not null)
+        {
+            for (var i = 0; i < remainingEstimates.Length; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                remainingEstimates[i] = EstimatePersistedLog(records[i + 1]);
+            }
+        }
+
+        Interlocked.Increment(ref _persistWaiters);
+=======
         cancellationToken.ThrowIfCancellationRequested();
         var budget = RecordAdmissionBudgetBytes;
         var estimates = ArrayPool<long>.Shared.Rent(count);
+>>>>>>> origin/main
         try
         {
             // 先逐条检查能否在空缓冲下容纳，避免前缀落库后被超限记录阻断。
             long requiredBudget = 0;
             for (var i = 0; i < count; i++)
             {
+<<<<<<< HEAD
+                var estimated = i == 0 ? firstEstimate : remainingEstimates![i - 1];
+                var reservation = WaitReserveBytesAsync(estimated, cancellationToken);
+                if (!reservation.IsCompleted)
+                {
+                    // 已有批次需先提交，等待字节的 MQ 才能入队。
+                    Volatile.Read(ref _batchWaiter)?.Complete();
+                }
+
+                await reservation;
+                var persisted = i == records.Count - 1 ? receipt : null;
+                var item = new IngestItem(IngestKind.Log, records[i], estimated, persisted, counted: false);
+                try
+                {
+                    await WriteBufferedAsync(item, cancellationToken);
+                }
+                catch
+                {
+                    ReleaseBufferedBytes(estimated);
+                    throw;
+                }
+=======
                 var estimated = EstimateRecord(records[i]);
                 estimates[i] = estimated;
                 requiredBudget = Math.Max(requiredBudget, estimated);
+>>>>>>> origin/main
             }
 
             if (requiredBudget > budget)
@@ -341,13 +458,39 @@ public class IngestBuffer : IIngestBuffer
         }
     }
 
+    private long EstimatePersistedLog(LogRecord record)
+    {
+        var estimated = EstimateRecord(record);
+        if (estimated > _byteBudgetCeiling)
+        {
+            throw new IngestRecordTooLargeException(estimated, _byteBudgetCeiling);
+        }
+
+        return estimated;
+    }
+
     private bool TryWriteBuffered(IngestItem item)
+    {
+        lock (_publishGate)
+        {
+            return TryWriteBufferedCore(item);
+        }
+    }
+
+    private bool TryWriteBufferedCore(IngestItem item)
     {
         // 先计数再发布，读者可能在 TryWrite 返回前取走条目。
         ref var buffered = ref _buffered[(int)item.Kind];
         Interlocked.Increment(ref buffered);
         if (_channel.Writer.TryWrite(item))
         {
+            var waiter = Volatile.Read(ref _batchWaiter);
+            if (waiter is not null && !waiter.Task.IsCompleted
+                && (!item.Counted || _channel.Reader.Count >= waiter.MinimumCount))
+            {
+                waiter.Complete();
+            }
+
             return true;
         }
 
@@ -361,6 +504,7 @@ public class IngestBuffer : IIngestBuffer
         cancellationToken.ThrowIfCancellationRequested();
         while (!TryWriteBuffered(item))
         {
+            Volatile.Read(ref _batchWaiter)?.Complete();
             if (!await _channel.Writer.WaitToWriteAsync(cancellationToken))
             {
                 throw new ChannelClosedException();
@@ -372,6 +516,32 @@ public class IngestBuffer : IIngestBuffer
 
     /// <summary>有调用方正在等待落库回执（写入器应立即刷写，不做低水位聚合等待）.</summary>
     public bool HasPersistWaiters => Volatile.Read(ref _persistWaiters) > 0;
+
+    /// <summary>单写入器在低水位等待半批、MQ 回执请求或本轮截止时间.</summary>
+    internal async Task WaitForBatchAsync(int minimumCount, int flushIntervalMs, CancellationToken stoppingToken)
+    {
+        var waiter = new BatchWaiter(minimumCount);
+        Volatile.Write(ref _batchWaiter, waiter);
+        try
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+            // 登记后再检查，覆盖写入器判断低水位时已经开始的入队或 MQ 请求。
+            if (HasPersistWaiters || _channel.Reader.Count >= minimumCount || flushIntervalMs <= 0)
+            {
+                return;
+            }
+
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            using var registration = deadline.Token.UnsafeRegister(static state => ((BatchWaiter)state!).Complete(), waiter);
+            deadline.CancelAfter(flushIntervalMs);
+            await waiter.Task;
+            stoppingToken.ThrowIfCancellationRequested();
+        }
+        finally
+        {
+            Volatile.Write(ref _batchWaiter, null);
+        }
+    }
 
     /// <inheritdoc/>
     public bool TryEnqueueLog(LogRecord record) => TryEnqueue(IngestKind.Log, record);
@@ -417,7 +587,11 @@ public class IngestBuffer : IIngestBuffer
     public void Resize(int capacityItems, long byteBudgetBytes)
     {
         Volatile.Write(ref _capacity, Math.Max(1, capacityItems));
-        Volatile.Write(ref _byteBudgetBytes, Math.Max(1L, byteBudgetBytes));
+        var budget = Math.Max(1L, byteBudgetBytes);
+        if (Interlocked.Exchange(ref _byteBudgetBytes, budget) < budget)
+        {
+            SignalByteBudgetAvailable();
+        }
     }
 
     /// <summary>写入器释放已读出条目的条数闸门（仅 TryEnqueue 路径占用的条目计数）.</summary>
@@ -479,7 +653,7 @@ public class IngestBuffer : IIngestBuffer
         while (true)
         {
             var current = Volatile.Read(ref _count);
-            if (current + count > Volatile.Read(ref _capacity))
+            if (count > Volatile.Read(ref _capacity) - current)
             {
                 return false;
             }
@@ -515,26 +689,112 @@ public class IngestBuffer : IIngestBuffer
         }
     }
 
-    private async Task WaitReserveBytesAsync(long bytes, CancellationToken cancellationToken)
+    private Task WaitReserveBytesAsync(long bytes, CancellationToken cancellationToken)
+        => TryReserveBytes(bytes) ? Task.CompletedTask : WaitForByteBudgetAsync(bytes, cancellationToken);
+
+    private async Task WaitForByteBudgetAsync(long bytes, CancellationToken cancellationToken)
     {
+<<<<<<< HEAD
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_waitingByteCounts)
+=======
         // 缩容只约束新准入。已经通过检查的较大记录在旧字节排空后仍能入队。
         while (!TryReserveBytes(bytes, minimumBudget: bytes))
+>>>>>>> origin/main
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(10), cancellationToken);
+            _waitingByteCounts.TryGetValue(bytes, out var count);
+            _waitingByteCounts[bytes] = count + 1;
+        }
+
+        try
+        {
+            do
+            {
+                var signal = Volatile.Read(ref _byteBudgetSignal);
+                if (signal is null)
+                {
+                    var next = new ByteBudgetSignal();
+                    signal = Interlocked.CompareExchange(ref _byteBudgetSignal, next, null) ?? next;
+                }
+
+                signal.Register(bytes);
+
+                // 注册后再检查，覆盖首次预留失败和登记等待之间发生的释放或扩容。
+                if (TryReserveBytes(bytes))
+                {
+                    return;
+                }
+
+                await signal.Task.WaitAsync(cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            while (!TryReserveBytes(bytes));
+        }
+        finally
+        {
+            lock (_waitingByteCounts)
+            {
+                var count = _waitingByteCounts[bytes];
+                if (count == 1)
+                {
+                    _waitingByteCounts.Remove(bytes);
+                }
+                else
+                {
+                    _waitingByteCounts[bytes] = count - 1;
+                }
+            }
         }
     }
 
+<<<<<<< HEAD
+    /// <summary>取仍在等待且超过当前总预算的最小记录估算值；无符合项时为零.</summary>
+    internal long MinimumWaitingBytesAbove(long budget)
+    {
+        lock (_waitingByteCounts)
+        {
+            var minimum = long.MaxValue;
+            foreach (var (bytes, _) in _waitingByteCounts)
+            {
+                if (bytes > budget)
+                {
+                    minimum = Math.Min(bytes, minimum);
+                }
+            }
+
+            return minimum == long.MaxValue ? 0 : minimum;
+        }
+    }
+
+    /// <summary>释放未成功入队或已成功提交的条目预留.</summary>
+=======
+>>>>>>> origin/main
     internal void ReleaseBufferedBytes(long bytes)
     {
         if (bytes > 0)
         {
             Interlocked.Add(ref _estimatedBytes, -bytes);
+            SignalByteBudgetAvailable();
+        }
+    }
+
+    private void SignalByteBudgetAvailable()
+    {
+        var signal = Volatile.Read(ref _byteBudgetSignal);
+        if (signal is not null && CanAcceptBytes(signal.MinimumBytes)
+            && Interlocked.CompareExchange(ref _byteBudgetSignal, null, signal) == signal)
+        {
+            signal.Complete();
         }
     }
 
     private static long EstimateRecord(object record)
     {
         const long fixedCost = 64;
+<<<<<<< HEAD
+        const long defaultFixedCost = fixedCost + 128;
+=======
+>>>>>>> origin/main
         return record switch
         {
             LogRecord log => fixedCost
@@ -549,7 +809,17 @@ public class IngestBuffer : IIngestBuffer
                 + Utf8(metric.LabelsJson) + Utf8(metric.Kind),
             TelemetryRecord telemetry => fixedCost + Utf8(telemetry.DeviceKey)
                 + Utf8(telemetry.Signal) + Utf8(telemetry.StrValue),
-            _ => fixedCost + 128,
+            RumEventRecord rumEvent => defaultFixedCost
+                + Utf8(rumEvent.ProjectKey) + Utf8(rumEvent.SessionId) + Utf8(rumEvent.EventType)
+                + Utf8(rumEvent.EventName) + Utf8(rumEvent.PagePath) + Utf8(rumEvent.PayloadJson),
+            RumSessionRecord rumSession => defaultFixedCost
+                + Utf8(rumSession.ProjectKey) + Utf8(rumSession.SessionId)
+                + Utf8(rumSession.UserAgent) + Utf8(rumSession.Domain),
+            RumReplayRecord rumReplay => defaultFixedCost
+                + Utf8(rumReplay.ProjectKey) + Utf8(rumReplay.SessionId) + Utf8(rumReplay.BlobBase64),
+            MqConsumptionRecord mq => defaultFixedCost
+                + Utf8(mq.SessionId) + Utf8(mq.Rule) + Utf8(mq.MatchMode) + Utf8(mq.State) + Utf8(mq.DiagnosticsJson),
+            _ => defaultFixedCost,
         };
     }
 
@@ -590,19 +860,43 @@ public class IngestBuffer : IIngestBuffer
         Interlocked.Add(ref _processed[(int)kind], count);
     }
 
-    /// <summary>
-    /// 写入器标记一批已成功落库，并释放对应载荷字节预算.
-    /// </summary>
-    public void MarkProcessed(IngestKind kind, IReadOnlyList<object> records)
+    private sealed class BatchWaiter(int minimumCount)
     {
-        long released = 0;
-        foreach (var record in records)
+        private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int MinimumCount { get; } = minimumCount;
+
+        public Task Task => _completion.Task;
+
+        public void Complete() => _completion.TrySetResult();
+    }
+
+    private sealed class ByteBudgetSignal
+    {
+        private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private long _minimumBytes = long.MaxValue;
+
+        public Task Task => _completion.Task;
+
+        // 取消可能留下偏小的阈值。它只会提前唤醒一次，随后由仍在等待的请求登记新阈值。
+        public long MinimumBytes => Volatile.Read(ref _minimumBytes);
+
+        public void Register(long bytes)
         {
-            released += EstimateRecord(record);
+            var minimum = MinimumBytes;
+            while (bytes < minimum)
+            {
+                var previous = Interlocked.CompareExchange(ref _minimumBytes, bytes, minimum);
+                if (previous == minimum)
+                {
+                    return;
+                }
+
+                minimum = previous;
+            }
         }
 
-        ReleaseBufferedBytes(released);
-        Interlocked.Add(ref _processed[(int)kind], records.Count);
+        public void Complete() => _completion.TrySetResult();
     }
 
     private sealed class BufferedReader(ChannelReader<IngestItem> inner, int[] buffered) : ChannelReader<IngestItem>

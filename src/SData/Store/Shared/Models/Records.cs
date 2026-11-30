@@ -1,6 +1,18 @@
 namespace SData.Store.Models;
 
 /// <summary>
+<<<<<<< HEAD
+/// 记录模型保留的字节估算字段；每次入队的预留值由缓冲条目持有.
+/// </summary>
+public interface IEstimatedBytes
+{
+    /// <summary>缓冲字节估算缓存；-1 = 未计算.</summary>
+    long EstimatedBytesCache { get; set; }
+}
+
+/// <summary>
+=======
+>>>>>>> origin/main
 /// 日志记录.
 /// </summary>
 public class LogRecord

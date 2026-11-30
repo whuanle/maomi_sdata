@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Compression;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -80,7 +81,7 @@ public class OtlpV1Controller : ControllerBase
     /// <param name="parseProto">proto 字节解析（已解压，缓冲区切片免整包拷贝）.</param>
     /// <param name="parseJson">JSON 文本解析.</param>
     /// <param name="enqueueBatch">批量入缓冲（返回接受/丢弃条数）.</param>
-    /// <param name="canAcceptBytes">解析前字节预算预检（null 跳过）.</param>
+    /// <param name="canAcceptBytes">读取期间与解析前的字节预算检查（null 跳过）.</param>
     /// <returns>OTLP 响应.</returns>
     internal static async Task<IActionResult> ExportAsync<T>(
         HttpRequest request,
@@ -95,17 +96,7 @@ public class OtlpV1Controller : ControllerBase
             var isProto = (request.ContentType ?? string.Empty).Contains("x-protobuf", StringComparison.OrdinalIgnoreCase);
             var gzipped = IsGzip(request.Headers.ContentEncoding);
             using var payload = new MemoryStream();
-            if (gzipped)
-            {
-                using var gzip = new GZipStream(request.Body, CompressionMode.Decompress, leaveOpen: true);
-                await gzip.CopyToAsync(payload, request.HttpContext.RequestAborted);
-            }
-            else
-            {
-                await request.Body.CopyToAsync(payload, request.HttpContext.RequestAborted);
-            }
-
-            if (canAcceptBytes != null && payload.Length > 0 && !canAcceptBytes(payload.Length))
+            if (!await ReadWithinBudgetAsync(request.Body, gzipped, payload, canAcceptBytes, request.HttpContext.RequestAborted))
             {
                 return BufferFull(request.HttpContext);
             }
@@ -126,18 +117,49 @@ public class OtlpV1Controller : ControllerBase
             return new BadRequestObjectResult(new { message = "OTLP 报文解析失败，请检查协议格式与 Content-Type/Content-Encoding" });
         }
 
-        // 批量入缓冲：部分接受（dropped>0）时返回 429 并在 partialSuccess 中提示
+        // 背压拒绝整批，客户端可重试原请求。
         var (_, dropped) = enqueueBatch(records);
         if (dropped > 0)
         {
-            request.HttpContext.Response.Headers["Retry-After"] = "1";
-            return new ObjectResult(new { partialSuccess = new { errorMessage = "buffer full, data dropped" } })
-            {
-                StatusCode = 429,
-            };
+            return BufferFull(request.HttpContext);
         }
 
         return new OkObjectResult(new { partialSuccess = (object?)null });
+    }
+
+    private static async ValueTask<bool> ReadWithinBudgetAsync(
+        Stream body, bool gzipped, MemoryStream payload, Func<long, bool>? canAcceptBytes, CancellationToken cancellationToken)
+    {
+        using var gzip = gzipped ? new GZipStream(body, CompressionMode.Decompress, leaveOpen: true) : null;
+        var source = (Stream?)gzip ?? body;
+        if (canAcceptBytes is null)
+        {
+            await source.CopyToAsync(payload, cancellationToken);
+            return true;
+        }
+
+        const int chunkSize = 64 * 1024;
+        var buffer = ArrayPool<byte>.Shared.Rent(chunkSize);
+        try
+        {
+            int read;
+            while ((read = await source.ReadAsync(buffer.AsMemory(0, chunkSize), cancellationToken)) > 0)
+            {
+                if (!canAcceptBytes(payload.Length + read))
+                {
+                    return false;
+                }
+
+                payload.Write(buffer, 0, read);
+            }
+
+            // 读取期间预算或其它批次的占用可能变化，解析前按当前额度再核对。
+            return payload.Length == 0 || canAcceptBytes(payload.Length);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private static ObjectResult BufferFull(HttpContext httpContext)

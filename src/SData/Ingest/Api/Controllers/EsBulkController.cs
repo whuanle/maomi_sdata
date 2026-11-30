@@ -7,7 +7,7 @@ namespace SData.Ingest.Api;
 
 /// <summary>
 /// Elasticsearch _bulk 写入兼容端点（Filebeat/Logstash 直推）：
-/// NDJSON index/create 动作落日志缓冲，缓冲满整批 429 背压.
+/// NDJSON index/create 动作落日志缓冲，部分拒绝按项返回 429.
 /// </summary>
 [ApiController]
 public class EsBulkController : ControllerBase
@@ -56,31 +56,66 @@ public class EsBulkController : ControllerBase
 
         if (!_ingestor.CanAcceptBytes(Encoding.UTF8.GetByteCount(ndjson)))
         {
-            Response.Headers["Retry-After"] = "1";
-            return StatusCode(429, EsBulkResponse.BufferFull());
+            return RejectForBackpressure();
         }
 
         var result = _parser.Parse(ndjson, index);
 
-        // 缓冲满整批 429：Filebeat 收到后自动重试
-        if (!_parser.EnqueueAll(result, _ingestor.EnqueueLog))
+        var admitted = false;
+        bool[]? rejected = null;
+        for (var i = 0; i < result.Items.Count; i++)
         {
-            return StatusCode(429, EsBulkResponse.BufferFull());
+            var item = result.Items[i];
+            if (!item.Success)
+            {
+                continue;
+            }
+
+            if (_ingestor.EnqueueLog(item.Record!))
+            {
+                admitted = true;
+            }
+            else
+            {
+                rejected ??= new bool[result.Items.Count];
+                rejected[i] = true;
+            }
+        }
+
+        // 客户端会重试顶层 429 的整条请求；已有记录入队时按原顺序返回逐项结果。
+        if (!admitted && rejected is not null)
+        {
+            return RejectForBackpressure();
         }
 
         var response = new EsBulkResponse
         {
             Took = stopwatch.ElapsedMilliseconds,
-            Errors = result.HasFailure,
+            Errors = rejected is not null || result.HasFailure,
         };
-        foreach (var item in result.Items)
+        response.Items.EnsureCapacity(result.Items.Count);
+        for (var i = 0; i < result.Items.Count; i++)
         {
-            response.Items.Add(item.Success
-                ? EsBulkResponse.SuccessItem(item.Action, item.Index, item.DocumentId)
-                : EsBulkResponse.ErrorItem(item.Action, item.Index, item.DocumentId, item.ErrorType ?? "illegal_argument_exception", item.ErrorReason ?? "解析失败"));
+            var item = result.Items[i];
+            if (rejected?[i] == true)
+            {
+                response.Items.Add(EsBulkResponse.RejectedItem(item.Action, item.Index, item.DocumentId));
+            }
+            else
+            {
+                response.Items.Add(item.Success
+                    ? EsBulkResponse.SuccessItem(item.Action, item.Index, item.DocumentId)
+                    : EsBulkResponse.ErrorItem(item.Action, item.Index, item.DocumentId, item.ErrorType ?? "illegal_argument_exception", item.ErrorReason ?? "解析失败"));
+            }
         }
 
         return Ok(response);
+    }
+
+    private ObjectResult RejectForBackpressure()
+    {
+        Response.Headers["Retry-After"] = "1";
+        return StatusCode(429, EsBulkResponse.BufferFull());
     }
 
     private Task<bool> AuthorizeAsync()

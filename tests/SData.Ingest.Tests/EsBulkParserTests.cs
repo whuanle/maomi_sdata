@@ -1,12 +1,10 @@
 using global::Xunit;
-using System.Text.Json;
 using SData.Ingest.Services;
-using SData.Store.Models;
 
 namespace SData.Ingest.Tests;
 
 /// <summary>
-/// ES Bulk NDJSON 解析与 429 背压语义测试.
+/// ES Bulk NDJSON 解析测试.
 /// </summary>
 public class EsBulkParserTests
 {
@@ -158,52 +156,5 @@ public class EsBulkParserTests
 
         Assert.Equal("INFO", result.Items[0].Record!.Severity);
         Assert.Equal("ERROR", result.Items[1].Record!.Severity);
-    }
-
-    /// <summary>
-    /// 429 背压语义：任一条缓冲满则整批拒绝信号 + 429 响应体形状.
-    /// </summary>
-    [Fact]
-    public void EnqueueAll_BufferFull_ReturnsRejectSignal()
-    {
-        var result = EsBulkParser.Parse(
-            """
-            {"index":{"_index":"logs-1"}}
-            {"message":"a"}
-            {"index":{"_index":"logs-1"}}
-            {"message":"b"}
-            """);
-        Assert.All(result.Items, i => Assert.True(i.Success));
-
-        var counter = 0;
-        var accepted = EsBulkParser.EnqueueAll(result, _ =>
-        {
-            counter++;
-            return counter < 2; // 第二条缓冲满
-        });
-
-        Assert.False(accepted);
-        Assert.Equal(2, counter); // 整批拒绝前逐条尝试
-
-        var bufferFull = JsonSerializer.Deserialize<JsonElement>(JsonSerializer.Serialize(EsBulkResponse.BufferFull()));
-        Assert.Equal(429, bufferFull.GetProperty("status").GetInt32());
-        Assert.Equal("es_rejected_execution_exception", bufferFull.GetProperty("error").GetProperty("type").GetString());
-    }
-
-    /// <summary>
-    /// 全部缓冲正常：返回接受信号.
-    /// </summary>
-    [Fact]
-    public void EnqueueAll_AllAccepted_ReturnsTrue()
-    {
-        var result = EsBulkParser.Parse(
-            """
-            {"index":{"_index":"logs-1"}}
-            {"message":"a"}
-            """);
-
-        var accepted = EsBulkParser.EnqueueAll(result, _ => true);
-
-        Assert.True(accepted);
     }
 }

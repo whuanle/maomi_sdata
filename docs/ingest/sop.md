@@ -15,7 +15,7 @@
 | Pulsar 日志消费 | 同上，实例 `{ServiceUrl,SubscriptionName,Topics:[…]}` | broker 侧直连（token 暂未暴露） |
 
 - OTel Collector 对接清单见 [configs/otel-collector-example.yaml](../../configs/otel-collector-example.yaml)；Filebeat 见 configs/filebeat-example.yml。
-- OTLP/HTTP JSON 与 protobuf 均可使用 `Content-Encoding: gzip`；接收端直接把请求流读入最终缓冲并解压，避免客户端额外的编码转换。高吞吐排查时先确认缓冲 writer 日志与 /metrics，再以相同压缩方式比较客户端 CPU 和吞吐，不要仅凭压缩后字节数估算服务端解析成本。
+- OTLP/HTTP JSON 与 protobuf 均可使用 `Content-Encoding: gzip`；C# 接收端按分块读取的解压后累计大小检查预算，超预算返回 429 和 Retry-After。压缩请求排查应核对解码后大小与当时的接入预算。高吞吐排查时先确认缓冲 writer 日志与 /metrics，再以相同压缩方式比较客户端 CPU 和吞吐，不要仅凭压缩后字节数估算服务端解析成本。
 - Go ingest 专项回归：在 `go` 目录执行 `go test -count=1 ./internal/ingest`，不依赖 DuckDB/CGO。宿主认证另跑 `go test ./cmd/sdata -run TestOTLPGRPCRequiresIngestCredentials`（宿主测试按部署工具链配置 DuckDB）。
 - Go 宿主应为 `Protocol.CanAcceptBytes` 接线真实缓冲预算；`MaxBodyBytes` 默认 30 MB，压缩前后均受限，超过返回 413（比 C# 默认解压后边界更严格），预算拒绝返回 429。gRPC 默认 4 MiB 且支持 gzip；拆分大批次，不通过压缩绕过限制。HTTP 成功即使是 protobuf 请求也返回 JSON；gRPC 成功不带 partialSuccess。
 - Key 在系统设置 API & Agents 管理，管理员可显式查看 Key（旧哈希记录需先重置）；重置、停用、删除对后续请求立即生效，查看与密钥环备份要求见 [设置运维](../settings/sop.md)。服务器 HTTP/gRPC 强制鉴权，RequireAuth=false 不再生效。升级会禁用已知默认开发 Key；已有自定义 Key 保留。InitialApiKey 仅显式首次初始化，撤销后重启不会恢复。生产使用 TLS；浏览器 RUM 不携带此秘密。
@@ -35,14 +35,17 @@
 | 401 | 缺失、错误、停用或已撤销的接入 Key；服务器推送始终要求凭据 |
 | 429 partialSuccess | 缓冲满：调大 `Ingest:BufferCapacity`，检查落库是否受阻（看 writer 日志） |
 | 429 且 Retry-After | 字节预算或条数预算超限：先检查 `SData:Ingest:BufferByteBudgetBytes`（默认 256 MiB）与 `BufferCapacity`，确认缓冲落库恢复后再重试，不删除 WAL |
+| ES Bulk 返回 200 且 `errors: true` | 按 `items` 原顺序核对状态。201 已入队，400 需修正请求，单项 429 稍后单独重试。顶层 429 携带 `Retry-After: 1`，可重试整条请求。 |
+| ES Bulk 解析开销 | 对照相同批大小、文档大小与换行格式的样本，分别记录解析分配和 HTTP 完整请求耗时。坏文档和单项背压可用固定动作顺序的回归核对。 |
 | OTLP 请求 400 | 检查 JSON/AnyValue 形状、数值枚举与 Content-Type；protobuf 用 application/x-protobuf，gzip 内容须完整；JSON histogram count 使用数字 |
 | Go OTLP 请求 413 / gRPC ResourceExhausted | 请求超过体积上限，减小批次；压缩请求按解压后大小检查，不能依靠高压缩比绕过 |
 | 数据延迟可见 | 缓冲批量 ~200ms 落库属正常 |
-| 简单 JSON 批量接入丢数计数异常 | 核对响应 accepted/dropped；批量接口仍逐项受同一有界 Channel 容量限制，满载时 dropped 为拒绝条数，不代表整批原子提交 |
+| 简单 JSON 或 OTLP/HTTP 整批 429 | 本批零入队，可按 Retry-After 重试。请求条数或估算字节数超过空缓冲可提供的额度时，按发送端的批量设置拆分。 |
 | MQ 消费未启动 | 实例 `Enabled=true` 且连接串与 Topics/Queues 非空；管理器日志有「MQ 消费者已启动/已停止」记录；实例被过滤（禁用/缺连接/无有效 topic）则不出现在期望集 |
 | MQ 配置改了没生效 | 多实例热更新检测周期 10s；确认保存成功（PUT /settings/mq-instances 200）且实例指纹变化（改的是已启用实例）；旧单实例键在保存过 system:mq 后不再读取 |
 | 解析结果字段不对 | 日志消费页该 topic「测试解析」试跑样例；检查字段映射/时间格式/级别别名；失败行按 `_parse_error` 标记过滤 |
 | MQ 消费暂停/滞后 | 缓冲满退避重试（日志「接入缓冲已满」）：调大 `Ingest:BufferCapacity` 或排查落库阻塞；恢复后自动续消费不丢（at-least-once） |
+| MQ 持久化阻塞显示 `record_too_large` | 查看消费者日志记录的单条估算和预算硬上限，核对积压消息的可解析大小及字段映射。消息未确认，修正后通过日志消费页「立即重试实例」重新处理。内存配额改变后需重启服务以重算硬上限。 |
 | MQ 批量入队重复计数 | 正常批量入队只统计本批 accepted/dropped；只有被拒记录进入退避重试，不对已接受记录重复入队 |
 
 ## 验收流程

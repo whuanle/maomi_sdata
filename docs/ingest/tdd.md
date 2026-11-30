@@ -4,6 +4,8 @@
 
 | 场景 | 验证物 | 结果（日期） |
 |---|---|---|
+| @INGEST-OTLP-STREAM | `OtlpStreamingBudgetTests`、`OtlpHttpBodyTests` | 2026-11-30 基线四项复现，本地 Monitor 79/79，154 Linux 通过 78 项并跳过 macOS 专属用例。验证普通/gzip 提前拒绝、恰好达预算、读毕额度变化、无效 gzip 及 JSON/protobuf 兼容 |
+| @INGEST-HTTP-BATCH | `HttpIngestBatchAdmissionTests` | 2026-11-30 基线逐项复现六例。候选本地与 154 均验证简单 JSON 和 OTLP/HTTP 拒绝时零接收，额度恢复后整批可重试 |
 | @INGEST-SPAN-RESOURCE | `IngestSpanResourceTests` | 2026-11-29：定向回归覆盖原始资源和缺省资源 |
 | 接入全量回归 | `dotnet test tests/SData.Ingest.Tests/SData.Ingest.Tests.csproj -c Release` | 2026-11-29：夹具使用当前调参与写入器接口，OTLP 宿主用例单独运行并保留无递归断言。154 Linux x64 连续三轮 141/141，每轮约 10 秒 |
 | @INGEST-S8 Go 值级映射 | `go/internal/ingest/mapper_test.go`：三信号 JSON/protobuf/gRPC 值比较、64 位整数、微秒边界、倒序时间、资源/属性/事件、全部 gauge/sum 点及 histogram | 2026-11-22：`go test -count=1 ./internal/ingest` 通过；保留 C# JSON/proto 格式差异，非整站迁移验收 |
@@ -23,7 +25,8 @@
 | @INGEST-S4 | `IngestBufferTests.Buffer_EnqueueDrain_CountsDropped` | 通过（2026-11-15） |
 | @INGEST-S5 | 手工 curl（401 验证） | 通过（2026-11-15） |
 | @INGEST-ES1 | `EsBulkParserTests.Parse_IndexAndCreate_MapsLogRecords` 等 6 例（解析/映射/坏行/配对） | 通过（2026-11-15，Ingest.Tests 17/17） |
-| @INGEST-ES4 | `EsBulkParserTests.EnqueueAll_BufferFull_ReturnsRejectSignal`（429 背压语义 + 响应形状） | 通过（2026-11-15） |
+| @INGEST-ES7 | `EsBulkParserCompatibilityTests` | 2026-11-30 三项兼容回归在基线和候选均通过，覆盖 LF/CRLF、原始文档正文、Unicode/转义、坏文档配对及无尾换行。本地 Monitor 82/82，154 Linux 通过 81 项并跳过 macOS 专属用例 |
+| @INGEST-ES4 | `EsBulkBackpressureTests` | 2026-11-30 基线两项复现，本地 63/63、154 Linux 通过 62 项并跳过 macOS 专属测试。覆盖逐项顺序、背压后续项、整批 429 和单项重试 |
 | @INGEST-ES6 | Filebeat 直推 e2e | e2e 待集成窗（需外部 Filebeat，见 configs/filebeat-example.yml） |
 | @INGEST-G1 | `OtlpGrpcIntegrationTests.Export_ThreeServices_EnqueueRecords`（进程内 Kestrel h2c + GrpcChannel 三通道） | 通过（2026-11-15，Ingest.Tests 25/25） |
 | @INGEST-G2 | `OtlpGrpcIntegrationTests.Export_BufferFull_ReportsPartialSuccess` | 通过（2026-11-15） |
@@ -32,6 +35,7 @@
 | @INGEST-AUTH1 | `IngestApiKeyFilterTests`（三态提取 6 例 + 401/放行语义） | 通过（2026-11-15） |
 | @INGEST-MQ1 | `MqLogDecoderTests`（otlp-proto/otlp-json/json/raw + json 字段映射、来源打标、RFC3339 嗅探） | 通过（2026-11-17，Ingest.Tests 64/64） |
 | @INGEST-MQ2 / @INGEST-MQ11 / @INGEST-MQ13 / @INGEST-MQ15 | `MqMessageBlockingTests`（坏格式/空载荷/空结果/部分失败阻塞、原载荷重试、取消及提交前不确认） | 2026-11-20：专项17/17、Ingest全量129/129通过；旧版原文保底确认语义已废止，真实broker故障注入未执行；其余结果见 [Monitor验证](../monitor/tdd.md) |
+| @INGEST-MQ18 | `MqByteCeilingTests.Consumer_ReportsTheHardLimitAndKeepsTheBrokerMessageUnconfirmed` | 2026-11-30 本地和 154 均通过。真实解码和接入缓冲验证 persist 阻塞、未确认和取消；未连接真实 broker |
 | @INGEST-MQ3 | `MqLogDecoderTests.EnqueueAllAsync_BufferFull_RetriesUntilAccepted`（假缓冲前 N 次拒绝后退避重试） | 通过（2026-11-17） |
 | @INGEST-MQ4 | 宿主启动日志：管理器「未启用实例不建连接」+ 无 broker 连接（本地烟雾验证） | 通过（2026-11-16，多实例改造后待复验） |
 | @INGEST-MQ7 | 8 种解析规则样例：`MqLogDecoderTests`（log4j regex + 堆栈续行、csv 列映射、logfmt、syslog 5424/3164、json 映射、级别别名/时间格式/epoch 单测） | 通过（2026-11-17） |

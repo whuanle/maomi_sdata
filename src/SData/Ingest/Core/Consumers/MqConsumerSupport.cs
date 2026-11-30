@@ -53,6 +53,15 @@ public static class MqConsumerSupport
                     return;
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                catch (IngestRecordTooLargeException exception)
+                {
+                    MqRuntime.Blocked(instance.Id, rule.Name, rule.MatchMode, token);
+                    Microsoft.Extensions.Logging.LoggerExtensions.LogWarning(logger,
+                        "MQ 单条记录估算 {EstimatedBytes} B 超过接入缓冲硬上限 {CeilingBytes} B，保持消息未确认（实例={Instance}，topic={Topic}）",
+                        exception.EstimatedBytes, exception.CeilingBytes, instance.Name, topic.Name);
+                    // 硬上限在进程内固定，继续重解码无法恢复。实例重启或配置变更会取消本次等待。
+                    await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                }
                 catch (Exception exception)
                 {
                     MqRuntime.Blocked(instance.Id, rule.Name, rule.MatchMode, token);
@@ -103,10 +112,18 @@ public static class MqConsumerSupport
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
+<<<<<<< HEAD
+            var (code, reason) = exception is IngestRecordTooLargeException
+                ? ("record_too_large", "解码后单条日志超过接入缓冲预算硬上限，消息尚未确认")
+                : ("persistence_failed", "日志持久化失败，消息尚未确认");
+            MqRuntime.PersistenceFailed(instance.Id, name, mode, code, reason);
+            MqFailureEvents.Publish(new(instance.Id, topic.Name, "persist", code, reason, DateTimeOffset.UtcNow));
+=======
             var (code, reason) = exception is IngestRecordBudgetException budget
                 ? (RecordBudgetFailureCode, $"{budget.Message}，消息尚未确认")
                 : ("persistence_failed", "日志持久化失败，消息尚未确认");
             ReportPersistenceFailure(instance, topic, name, mode, code, reason);
+>>>>>>> origin/main
             throw;
         }
         finally

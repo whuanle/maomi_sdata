@@ -9,11 +9,11 @@
 ## 组件
 
 - `IngestController`（`/api/ingest/*`）：OTLP logs/traces/metrics + 简单 JSON 批量（logs/traces/metrics/iot）。简单 JSON 日志和链路的可选 `resource` 保留原始 JSON，沿各自分区的字典写入。
-- 简单 JSON 批量入口先按请求映射为四类 Store 记录，再按批调用 `IIngestBuffer` 的批量方法；批量接口仍逐项执行有界 `TryWrite` 并保留 accepted/dropped 语义。映射字典共享缓存 `JsonSerializerOptions`；原始 JSON 片段直传与字节预算属于 PF11，不在本切片改变。
-- `OtlpV1Controller`（`/v1/logs|traces|metrics`，T111）：标准 OTLP/HTTP 接收器，`application/x-protobuf` 与 JSON 双格式、gzip 请求体自动解压；请求体直接流入解析缓冲，JSON 从缓冲区解码而不创建额外字节数组；旧路径 `/ingest/otlp/v1/*` 转发同一处理链（保留一个版本周期后废弃）。
+- 简单 JSON 批量入口先按请求映射为四类 Store 记录，再按批调用 `IIngestBuffer` 的批量方法；简单 JSON 和 OTLP/HTTP 的批量入队预留整批条数、字节和物理通道空间。预留不足时整批拒绝并返回可重试 429。映射字典共享缓存 `JsonSerializerOptions`；原始 JSON 片段直传与字节预算属于 PF11，不在本切片改变。
+- `OtlpV1Controller`（`/v1/logs|traces|metrics`，T111）：标准 OTLP/HTTP 接收器，`application/x-protobuf` 与 JSON 双格式、gzip 请求体自动解压；普通和 gzip 请求体分块核对累计解码字节，超出当前预算时停止读取并返回 429，读完后在解析前复查额度。JSON 从解析缓冲解码，protobuf 在缓冲区原位解析；旧路径 `/ingest/otlp/v1/*` 转发同一处理链（保留一个版本周期后废弃）。
 - `OtlpGrpcLogs/Traces/MetricsService`（`Ingest.Core/Grpc/`，T112）：OTLP gRPC 三服务，复用 OtlpProtoParser 同一解析链与逐条入缓冲；缓冲满经 `partialSuccess` 上报拒绝数（Collector 可识别）。
 - `OtlpLogParser / OtlpTraceParser / OtlpMetricParser`（JSON）+ `OtlpProtoParser`（proto，static，经 `OtlpProtoParserService` 包装注入）：resource 属性提取 `service.name`、severityNumber→文本、nanos 时间戳、kvlist→JSON 字符串、histogram 派生 `.count/.sum`。
-- `EsBulkController` + `EsBulkParser`（`/_bulk`，T120）：NDJSON index/create → 日志（`_index`→logs.source），update/delete 返回 ES 形状错误项，缓冲满整批 429。
+- `EsBulkController` + `EsBulkParser`（`/_bulk`，T120）：NDJSON 按原请求的字符切片定位动作和文档，直接解析行切片。日志保留原始 JSON 正文，`_index` 和 `_id` 按固定字段输出元数据，update/delete 返回单项 400。部分接收返回 HTTP 200，按动作原顺序给出 201、400 和单项 429。背压且无记录入队时返回整批 429。
 - `IngestApiKeyFilter`（T113 收口）：接入 key 三态提取——`X-Api-Key` 头 > `Authorization: Bearer` > `Basic`（username 任意，password=Key，Filebeat/Collector 惯例）；服务器写入强制鉴权，旧 `Ingest.RequireAuth=false` 忽略并警告；key 哈希存 SQLite `ingest_key`，有界缓存通过撤销版本立即失效。gRPC 使用 `IngestAuthenticationInterceptor`，标准 `/v1/*` 与 `/api/v1/*` 别名并存。默认开发 Key 被禁用，显式初始化 Key 不在删除后重播种。
 - 宿主 `ConfigureGrpcModule`（T112）：AddGrpc + gRPC 服务注册；标准采集端口内置固化不可配置——4317=OTLP gRPC（纯 HTTP/2）、4318=OTLP HTTP、9200=ES `_bulk`（Kestrel 多端口共享同一应用路由），主端口一并显式 Listen（Kestrel 显式 Listen 时 UseUrls 失效；附加端口与主端口重叠时跳过避免重复绑定）。
 - `Consumers/`（MQ 日志消费，多实例热更新，默认关闭）：`MqConsumerManagerService`（BackgroundService，每 10s 读 `GetMqInstances()`，按实例配置指纹 diff 差异化启停消费者——新增/修改/删除/停用实例自动重建对应消费者，无需重启宿主）+ 三个实例 Runner：`KafkaInstanceRunner`（Confluent.Kafka，手动批量提交 offset）、`RabbitMqInstanceRunner`（RabbitMQ.Client 7.x，手动 Ack + 自动断线恢复）、`PulsarInstanceRunner`（DotPulsar，逐条 Acknowledge）；`MqLogDecoder` 按 topic 配置的解析规则（8 种白名单，见下）分派 → `IIngestBuffer`；`MqLogPreviewer`（实现 Settings.Shared `IMqLogPreviewer`）供设置页样例试解析；本期仅日志，traces/metrics 留扩展点。
@@ -38,6 +38,8 @@
 5. Kestrel 明文端点 `Http1AndHttp2` 实际只服务 HTTP/1（h2c 需显式 `HttpProtocols.Http2`）——附加 grpc 端口必须纯 HTTP/2（集成测试实证）。
 6. OTLP v1.3.2 形状：`ExportXxxPartialSuccess` 为顶级类型；proto 子消息默认 null 须显式 new。
   - OTLP 性能降本不改变协议形状：gzip 直接从请求流解压到最终缓冲，span event attributes 由 `Utf8JsonWriter` 原位输出，不再先生成 JSON、再 Parse/Clone。
+- MQ 消费遇到 `record_too_large` 时，原消息保持未确认，监控在 persist 阶段显示阻塞。进程级预算硬上限固定，此类错误只记录一次并等待实例取消。配置变更或立即重试会重建实例；普通持久化故障仍按退避重试。
+
 7. MQ 消费定位为**可选输入通道**（默认关闭，不建任何连接，零外部依赖承诺不变）：MQ 不做内部中间层（内部缓冲仍由 IIngestBuffer 承担），只做外部日志管道的接入面。投递语义 at-least-once：缓冲满退避重试且不确认/不提交 offset，broker 不可达按 5/10/20/40/60 秒封顶退避，之后固定 60 秒重试，不崩溃宿主。Kafka 支持 SASL（Plain/SCRAM）及 TLS 协议选择；RabbitMQ 凭据经 AMQP URI，Pulsar 管理发现支持 Bearer token（数据通道 token 尚未暴露）。MQ 等待批量事务提交后确认，失败批次保留重试；故障重投可能重复，不承诺 exactly-once。
    - PF09 批量回压切片：批量入缓冲一次尝试有界 Channel，返回被拒记录列表后只重试拒绝项；已接受记录不重复入队，原消息直到持久化回执与 broker 确认成功后才推进。
 8. **多实例热更新（2026-11-17）**：配置从「每类 MQ 单实例三键」升级为 `system:mq` 实例列表（Settings 域），管理器按实例指纹（配置 JSON）diff，只重启受影响实例；旧三键未保存新配置时内存合成兼容（见 settings 模块）。实例粒度：每实例独立连接 + 自己的 topic/队列与解析规则。

@@ -16,6 +16,56 @@ Feature: DuckDB 观测数据存储
     When 正常入队、整批拒绝、MQ 等待取消或写入器读出记录
     Then 只有成功入队且尚未读出的记录计入对应类型，MQ 回执仍等待落库成功
 
+  @STORE-PF23 @auto:xunit
+  Scenario: 接入字节预算按条目原始预留值清账
+    Given 单条、批量或 MQ 记录已获得字节预留
+    When 载荷发生变化且批次成功提交，或首轮失败后成功重试
+    Then 失败期间保留预留值，提交后按入队时的值释放且不重复清账
+
+  @STORE-PF24 @auto:xunit
+  Scenario: 字节背压等待在预算可用后恢复
+    Given MQ 接入记录正在等待字节预算
+    When 提交释放预留、调参扩大预算或有等待请求取消
+    Then 额度允许的请求恢复准入，仍不足的请求继续等待，取消的请求退出
+
+  @STORE-PF25 @auto:xunit
+  Scenario: 低水位凑批响应后来到达的 MQ 和水位变化
+    Given 单个写入器正在等待低水位批次
+    When MQ 开始等待回执、队列达到半批或等待截止
+    Then 写入器进入落库，停止信号取消等待，MQ 仍在事务提交后收到回执
+
+  @STORE-PF26 @auto:xunit
+  Scenario: RUM 和 MQ 采样按载荷估算接入字节
+    Given 共享缓冲接收 RUM 事件、会话、回放或 MQ 消费统计采样
+    When UTF-8 文本和固定开销超过剩余预算，或正好占满预算
+    Then 超预算记录不占额度并增加对应拒绝数，恰好够用的记录可入队且于提交后释放额度
+    And 超预算的回放 beacon 返回 429，后续能入队的小分片返回 204
+
+  @STORE-PF27 @auto:xunit
+  Scenario: 写入器空闲时已提交的载荷可被回收
+    Given 一个批次含日志正文和 RUM 回放分片
+    When DuckDB 成功提交且写入器等待下一批
+    Then 批次载荷可被回收，队列预留已清账，两条数据均可查询
+
+  @STORE-PF28 @auto:xunit
+  Scenario: MQ 消息有单条记录超过字节硬上限
+    Given 一条 MQ 消息解码为多条日志
+    When 其中一条记录的估算值超过本进程的预算硬上限
+    Then 整条消息不入队；估算值仅超过当前可用额度的记录仍可等待释放或扩容
+
+  @STORE-PF29 @auto:xunit
+  Scenario: 调参为等待中的 MQ 大记录扩容
+    Given MQ 记录未超过硬上限，但大于当前总预算，队列可为空
+    When 两个连续周期检测到压力且预计内存用量满足安全线
+    Then 字节预算扩到最小符合条件的等待记录估算值，按原有写入流程返回回执
+    And 已取消的请求不再参与决定；普通水位扩容沿用原规则
+
+  @STORE-PF30 @auto:xunit
+  Scenario: 批量准入在通道不足时归还全部预留
+    Given MQ 或其他单条生产者可占用物理通道空间
+    When 已通过条数和字节闸门的批次无法完整放入通道
+    Then 不发布任何记录，归还本批全部预留，按批次总条数统计拒绝
+
   @STORE-PF04 @auto:xunit
   Scenario: Rollup 仅重算前进水位附近固定迟到窗口内的桶
     Given 首轮回填已将水位写入 DuckDB，随后 DuckDB 连接管理器重启且水位前固定迟到窗口（10 分钟）内的桶又收到迟到指标
