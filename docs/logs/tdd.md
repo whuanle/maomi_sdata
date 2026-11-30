@@ -7,7 +7,8 @@
 | @LOGS-S7 邻域锚点与属性匹配 | `surroundingContext.test.ts`、`SurroundingContextTab.test.tsx` | 微秒时间窗、主机/嵌套属性参数绑定、查看不重定位与显式重定位通过（2026-11-18）；实际页面联动待验收 |
 | @LOGS-S6 | `ui/src/pages/search/__tests__/LogBodyPreview.test.tsx`（短消息、溢出展开/收起、全文复制）+ `LogDetailDrawer.test.tsx` | 通过（2026-11-17，ui 全量 178/178、生产构建通过；真实浏览器布局待登录验收） |
 | @LOGS-S4/S5 | `ui/src/pages/search/__tests__/SurroundingContextTab.test.tsx` + `surroundingContext.test.ts` + `LogDetailDrawer.test.tsx` | 通过（2026-11-17，ui 全量 176/176、生产构建通过；DuckDB `AnalyticsSearchSqlTests.ExecuteSearchAsync_ContextPages_ProbeAndAppend` 5/5；浏览器无登录态，待验收） |
-| @LOGS-S1/S2/S3 | `tests/SData.Store.Tests.Log_WriteThenQuery_RoundTrip`（底层）+ 手工 API 验证（2026-11-15 curl 通过） | 通过 |
+| @LOGS-S1/S2 | `tests/SData.Store.Tests.Log_WriteThenQuery_RoundTrip`（底层）+ 手工 API 验证（2026-11-15 curl 通过） | 通过 |
+| @LOGS-S3 | `LogServiceWindowTests.ListServicesAsync_UsesVisiblePartitionsInTimeWindow` | 2026-11-29：验证活动分区、窗口开头、未隐藏及已隐藏快照、名称去重 |
 | @LOGS-SEARCH1/2 | `QueryDslTests`（logs 域编译例 + 端到端执行例） | 通过（2026-11-15） |
 | @LOGS-SEARCH3 | `QueryDslTests.Logs_JsonGte_UsesTryCastAndNumberBind` | 通过（2026-11-16，统一搜索页） |
 | @LOGS-UI-JSONDISC1/2 | `tests/SData.Store.Tests/AnalyticsSearchSqlTests`（JsonNestedPathParam 互不串查 / ChildKeysSql 子属性枚举 / JsonProjectionQuotedAlias 列别名，真实 DuckDB） | 通过（2026-11-18，AnalyticsSearchSqlTests 28/28） |

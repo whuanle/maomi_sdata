@@ -4,6 +4,13 @@
 
 Feature: 系统设置
 
+  @SET-S56 @auto:xunit
+  Scenario: 冷缓存读取立即看到持久化的开关变更
+    Given SQLite 中可保存运行参数，磁盘已有冷缓存文件
+    When 修改开关，或重启后重新读取已保存设置
+    Then 冷缓存查询按生效开关命中或直读；反复读取同一份设置只取开关值
+    And 历史设置损坏时回退文件配置
+
   @SET-S55 @manual
   Scenario: Go 后端按接入认证模式检查密码长度
     Given 已启用共享密码或前缀认证
@@ -161,6 +168,12 @@ Feature: 系统设置
     When 为同一渠道类型新建另一个不同名称的实例
     Then 两个实例具有独立配置和启停状态且同类型重名保存被拒绝
 
+  @SET-S56 @auto:xunit
+  Scenario: 同进程的业务 ID 按工作节点生成
+    Given 同一进程配置了多个雪花 ID 生成实例
+    When 同节点实例并发生成 ID，同时其他节点也生成 ID
+    Then 每个 ID 保留所属的节点编号，同一节点的 ID 无重复
+
   @SET-S25 @manual
   Scenario: 管理员配置十一类通知渠道
     Given 管理员打开通知渠道页签
@@ -198,6 +211,13 @@ Feature: 系统设置
     And 超过热存期的天表在下一轮归档归档为 s3://bucket/{prefix}/{domain}/{batchId}/{day}.parquet
     When 开关关闭并保存（endpoint 置空）
     Then 关闭冷层，归档回退本地 data/cold/ 目录
+
+  @SET-S57 @auto:xunit
+  Scenario: S3 读取客户端按已保存连接热更新
+    Given 一个 S3 下载正在旧端点进行，归档台账记录对象桶和键
+    When 保存新端点或轮换访问凭据
+    Then 新的下载和验存使用当前设置，已发出的下载可以完成
+    And 运行中改端点或关闭 S3 时保留待清理的归档对象及台账以待核对
 
   @SET-S4 @manual
   Scenario: S3 连接测试
