@@ -39,11 +39,23 @@ public class PromqlExecutor : IPromqlExecutor
     /// <inheritdoc/>
     public async Task<PromqlResult> ExecuteAsync(string query, DateTimeOffset from, DateTimeOffset to, TimeSpan? step, CancellationToken cancellationToken = default)
     {
-        using var sourceLease = await _connectionManager.ReadSourcesAsync(cancellationToken);
         var node = PromqlParser.Parse(query);
+        var sourceFrom = from;
+        var sourceTo = to;
+        if (FindSelector(node) is { Offset: { } offset } selector && offset != TimeSpan.Zero)
+        {
+            if (offset.Ticks > Math.Min(from.UtcTicks, to.UtcTicks))
+            {
+                throw new PromqlParseException(selector.Position, "offset 超出支持的时间范围");
+            }
 
-        // 区间一次表解析（全桶复用）；含冷层时放宽跨度上限（与 QueryDsl 同规则）
-        var resolved = await _tableResolver.ResolveAsync(DataDomain.Metrics, from, to, cancellationToken: cancellationToken);
+            sourceFrom = from.ToUniversalTime() - offset;
+            sourceTo = to.ToUniversalTime() - offset;
+        }
+
+        using var sourceLease = await _connectionManager.ReadSourcesAsync(cancellationToken);
+        // 用偏移后的采样区间一次解析冷热表，返回点仍使用请求的求值时间。
+        var resolved = await _tableResolver.ResolveAsync(DataDomain.Metrics, sourceFrom, sourceTo, cancellationToken: cancellationToken);
         var hasCold = resolved.ColdParquetGlobs.Count > 0 || resolved.ColdFiles.Count > 0;
         var limits = _settings.GetRuntime().DuckDb;
         var maxDays = Math.Max(1, hasCold
@@ -62,7 +74,7 @@ public class PromqlExecutor : IPromqlExecutor
         if (step == null)
         {
             // 即时查询：区间整体求值，值点时间 = to - 1ms（区间末端）
-            var plan = BuildPlan(node, from, to, resolved);
+            var plan = BuildPlan(node, sourceFrom, sourceTo, resolved);
             if (plan != null)
             {
                 var series = await ReadSeriesAsync(plan, cancellationToken);
@@ -80,13 +92,13 @@ public class PromqlExecutor : IPromqlExecutor
         var rangeInput = (node as PromqlAggregate)?.Argument ?? node;
         var alignedRate = rangeInput is PromqlCall { Function: "rate", Argument: PromqlVectorSelector { Range: { } window } }
             && window > TimeSpan.Zero && window.Ticks % TimeSpan.TicksPerMicrosecond == 0
-            && to.Ticks % TimeSpan.TicksPerMicrosecond == 0;
+            && sourceTo.Ticks % TimeSpan.TicksPerMicrosecond == 0;
         var supportsBatch = (alignedRate || rangeInput is PromqlVectorSelector)
             && node is not PromqlAggregate { Operator: "topk" or "bottomk", Param: null or < 0 };
         if (supportsBatch && to - from > safeStep
-            && from.Ticks % TimeSpan.TicksPerMicrosecond == 0 && safeStep.Ticks % TimeSpan.TicksPerMicrosecond == 0)
+            && sourceFrom.Ticks % TimeSpan.TicksPerMicrosecond == 0 && safeStep.Ticks % TimeSpan.TicksPerMicrosecond == 0)
         {
-            await ReadBatchRangeAsync(node, from, to, safeStep, resolved, result, cancellationToken);
+            await ReadBatchRangeAsync(node, from, to, sourceFrom, safeStep, resolved, result, cancellationToken);
             return result;
         }
 
@@ -96,18 +108,15 @@ public class PromqlExecutor : IPromqlExecutor
         for (var bucket = from; bucket < to; bucket = bucket.Add(safeStep))
         {
             var bucketEnd = bucket.Add(safeStep) > to ? to : bucket.Add(safeStep);
-            var dataFrom = bucket;
+            var dataFrom = sourceFrom.Add(bucket - from);
+            var dataTo = sourceFrom.Add(bucketEnd - from);
             if (rateLookback is { } lookback)
             {
-                // 回看起点不早于请求起点。SQL 使用左闭右开的采样范围。
-                dataFrom = bucketEnd - lookback;
-                if (dataFrom < from)
-                {
-                    dataFrom = from;
-                }
+                // 回看起点不早于偏移后的采样起点。SQL 使用左闭右开区间。
+                dataFrom = dataTo - sourceFrom < lookback ? sourceFrom : dataTo - lookback;
             }
 
-            var bucketPlan = BuildPlan(node, dataFrom, bucketEnd, resolved);
+            var bucketPlan = BuildPlan(node, dataFrom, dataTo, resolved);
             if (bucketPlan == null)
             {
                 continue;
@@ -124,7 +133,7 @@ public class PromqlExecutor : IPromqlExecutor
         return result;
     }
 
-    private async Task ReadBatchRangeAsync(PromqlNode node, DateTimeOffset from, DateTimeOffset to, TimeSpan step, ResolvedTables tables, PromqlResult result, CancellationToken cancellationToken)
+    private async Task ReadBatchRangeAsync(PromqlNode node, DateTimeOffset from, DateTimeOffset to, DateTimeOffset sourceFrom, TimeSpan step, ResolvedTables tables, PromqlResult result, CancellationToken cancellationToken)
     {
         var seriesByMetric = new Dictionary<Dictionary<string, string>, PromqlSeries>(MetricLabelSetComparer.Instance);
         // SQL 返回的原标签在每个桶重复。缓存本次请求已注册的序列。
@@ -134,7 +143,8 @@ public class PromqlExecutor : IPromqlExecutor
         for (var batchFrom = from; batchFrom < to;)
         {
             var batchTo = (to - batchFrom).Ticks <= batchTicks ? to : batchFrom.AddTicks(batchTicks);
-            var plan = PromqlSqlTranslator.BuildRange(node, from, batchFrom, batchTo, tables, step);
+            var plan = PromqlSqlTranslator.BuildRange(node, sourceFrom,
+                sourceFrom.Add(batchFrom - from), sourceFrom.Add(batchTo - from), tables, step);
             if (plan == null)
             {
                 return;
@@ -200,6 +210,17 @@ public class PromqlExecutor : IPromqlExecutor
     private static PromqlSqlPlan? BuildPlan(PromqlNode node, DateTimeOffset from, DateTimeOffset to, ResolvedTables tables)
     {
         return PromqlSqlTranslator.Build(node, from, to, tables);
+    }
+
+    private static PromqlVectorSelector? FindSelector(PromqlNode node)
+    {
+        return node switch
+        {
+            PromqlVectorSelector selector => selector,
+            PromqlCall call => FindSelector(call.Argument),
+            PromqlAggregate aggregate => FindSelector(aggregate.Argument),
+            _ => null,
+        };
     }
 
     /// <summary>

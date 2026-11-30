@@ -16,6 +16,7 @@
 | @METRICS-PROM18 | `PromqlExecutorTests.CanonicalSeries_PicksOneLatestSampleFromHotAndColdData`、`CanonicalSeries_AggregatesLogicalSeriesAfterSelection` 与 `CanonicalSeries_KeepsHistoricalDuplicateKeysDistinct` | 2026-11-30：本地及 154 Metrics 各 117/117，覆盖冷热时间戳、空值、历史兼容和计数、求和、排名 |
 | @METRICS-PROM19 | `PromqlExecutorTests.CanonicalSeries_MergesRateExtremaAcrossRawLabelsAndBatches` | 2026-11-30：对照每窗口极值、实际尾桶及批次数，纳入同一 117 项回归 |
 | @METRICS-PROM20 | `PromqlExecutorTests.RangeSeries_ReusesIdentityAcrossRawAliasesAndBatches` | 2026-11-30：基线及候选两条响应契约均通过，覆盖批次交界、历史原文本、标签大小写和请求隔离 |
+| @METRICS-PROM21 | `PromqlExecutorTests.OffsetInstant_*`、`OffsetRange_*`、`OffsetBeforeSupportedDates_*` | 2026-11-30：基线复现 6 项。本地及 154 各 125/125，涵盖历史 UTC 天表、求值时间戳、跨批次及部分末桶、亚微秒边界和日期下界 |
 | @METRICS-S1 | `ui/src/design-system/__tests__/charts.test.tsx`、`Chart.test.tsx` | 2026-11-18：全量前端 209/209，构建通过；指标页缩放的浏览器交互验收待完成 |
 | @METRICS-GO1 | `go/cmd/sdata/prometheus_parity_test.go` | 2026-11-22：真实临时 DuckDB 定向通过，selector/aggregate=70、rate=0.5、bad_data 与面板毫秒精度；PromQL 仅对齐当前 C# 子集 |
 | @METRICS-SERIES1 | `MetricSeriesLabelsTests` | 2026-11-29 本地和 154 新增 9 项通过，连同已有回填和汇总回归各 22/22。实际 DI、SQLite、DuckDB 及 Parquet 验证冷热无标签合并、七种聚合、标签过滤、右边界和旧小时计数 |

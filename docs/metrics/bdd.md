@@ -172,6 +172,13 @@ Feature: 指标查询
     Then 所有点按时间归入同一序列，标签大小写仍可区分
     And 每次查询构建独立结果
 
+  @METRICS-PROM21 @auto:xunit
+  Scenario: PromQL offset 读取历史区间并保留求值时间
+    Given 请求区间与前一天的 UTC 天表保存不同的值，偏移后的范围跨日和查询批次
+    When 执行带 offset 的即时选择器、范围选择器或聚合 rate
+    Then 按偏移后的样本区间解析存储和读取半开窗口，返回点使用原请求的时间轴
+    And 亚微秒边界走逐桶求值，偏移越过支持的日期下界返回 bad_data 对应错误
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列
