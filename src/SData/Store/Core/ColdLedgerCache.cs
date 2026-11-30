@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -18,7 +19,17 @@ public sealed class ColdLedgerCache
     public static readonly TimeSpan Ttl = TimeSpan.FromMinutes(5);
 
     /// <summary>单域台账条目（day = 过期桶；shardName = 分片名；rowCount = 归档行数，0 = 空表无对象）.</summary>
-    public sealed record ShardEntry(DateTimeOffset Day, string ShardName, string ObjectKey, long RowCount, string? S3EndpointKey = null);
+    public sealed record ShardEntry(DateTimeOffset Day, string ShardName, string ObjectKey, long RowCount, string? S3EndpointKey = null)
+    {
+        internal DateTimeOffset? HourStart { get; init; }
+
+        internal bool Overlaps(DateTimeOffset from, DateTimeOffset to)
+        {
+            var start = HourStart ?? Day;
+            var duration = HourStart.HasValue ? TimeSpan.FromHours(1) : TimeSpan.FromDays(1);
+            return start < to && from - start < duration;
+        }
+    }
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<ColdLedgerCache> _logger;
@@ -144,13 +155,15 @@ public sealed class ColdLedgerCache
                 }
 
                 var parts = row.ObjectKey.Replace('\\', '/').Split('/');
-                var shardName = ShardNameFromParts(parts);
-                if (shardName == null)
+                var shard = ShardFromKey(row.ObjectKey);
+                if (shard is null)
                 {
                     continue;
                 }
 
-                if (!DateTimeOffset.TryParseExact(row.Day, TimeTables.DayFormat, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var day))
+                var (shardName, fileStem) = shard.Value;
+
+                if (!DateTimeOffset.TryParseExact(row.Day, TimeTables.DayFormat, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var day))
                 {
                     continue;
                 }
@@ -161,7 +174,10 @@ public sealed class ColdLedgerCache
                     domains[row.Domain] = domain;
                 }
 
-                domain.Entries.Add(new ShardEntry(day, shardName, row.ObjectKey, row.RowCount, row.S3EndpointKey));
+                domain.Entries.Add(new ShardEntry(day, shardName, row.ObjectKey, row.RowCount, row.S3EndpointKey)
+                {
+                    HourStart = ParseHour(fileStem, day),
+                });
                 IndexArchiveKeys(domain.Archives, parts, row.ObjectKey);
             }
 
@@ -245,13 +261,27 @@ public sealed class ColdLedgerCache
         }
     }
 
-    private static string? ShardNameFromParts(string[] parts)
+    private static (string ShardName, string FileStem)? ShardFromKey(string objectKey)
     {
-        var name = parts[^1];
-        if (parts.Length > 1 && Guid.TryParseExact(parts[^2], "N", out _))
+        var parts = objectKey.Replace('\\', '/').Split('/');
+        var fileName = parts[^1];
+        if (!fileName.EndsWith(".parquet", StringComparison.Ordinal))
         {
-            name = parts[^2] + "_" + name;
+            return null;
         }
-        return name.EndsWith(".parquet", StringComparison.Ordinal) ? name[..^".parquet".Length] : null;
+
+        var stem = fileName[..^".parquet".Length];
+        var shardName = parts.Length > 1 && Guid.TryParseExact(parts[^2], "N", out _)
+            ? parts[^2] + "_" + stem
+            : stem;
+        return (shardName, stem);
+    }
+
+    private static DateTimeOffset? ParseHour(string fileStem, DateTimeOffset day)
+    {
+        // 只信任与台账 UTC 日期一致的标准小时对象名；旧对象和自定义名称保留整日候选。
+        return fileStem.Length == 10 &&
+            DateTimeOffset.TryParseExact(fileStem, "yyyyMMddHH", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var hour) &&
+            hour.Date == day.Date ? hour : null;
     }
 }

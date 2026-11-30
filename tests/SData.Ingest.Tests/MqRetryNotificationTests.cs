@@ -130,7 +130,7 @@ public class MqRetryNotificationTests
         settings.Instance.BootstrapServers = "unused";
         settings.Instance.Topics = [new() { Name = "logs" }];
         using var manager = new MqConsumerManagerService(settings,
-            new SData.Store.IngestBuffer(new SystemOptions()), new MqLogDecoder(new SData.Ingest.Services.OtlpProtoParserService()),
+            new SData.Store.IngestBuffer(new SData.Store.TuningState()), new MqLogDecoder(new SData.Ingest.Services.OtlpProtoParserService()),
             NullLogger<MqConsumerManagerService>.Instance);
         var entries = (Dictionary<string, Func<MqInstanceOptions, CancellationToken, Task>>)typeof(MqConsumerManagerService)
             .GetField("_consumerEntries", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(manager)!;
@@ -185,7 +185,6 @@ public class MqRetryNotificationTests
     {
         public MqInstanceOptions Instance { get; } = new() { Id = id, Name = "fake consumer", Enabled = true, AlertsEnabled = true, NotificationChannelIds = ["1"] };
         public List<MqInstanceOptions> GetMqInstances() => [Instance];
-        public DuckDbSettings GetDuckDb() => new();
         public RuntimeSettings GetRuntime() => new();
         public S3Options GetS3() => new();
         public RetentionPlanOptions GetRetention() => new();
