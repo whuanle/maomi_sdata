@@ -30,6 +30,20 @@ public sealed class S3ReadReloadTests
 {
     private const string ObjectKey = "s3://fixture-bucket/logs/sample.parquet";
 
+    [Fact]
+    public async Task ColdLedgerWindowHonorsUtcBoundsAndDomainPresence()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.VerifyLedgerWindowAsync();
+    }
+
+    [Fact]
+    public async Task PublishedFrozenBatchUsesVisibleLedgerOutsideQueryWindow()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        await fixture.VerifyFrozenArchiveVisibilityAsync();
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -372,6 +386,90 @@ public sealed class S3ReadReloadTests
                 .OrderBy(x => x.ObjectKey).Select(x => x.ObjectKey).ToArrayAsync(Token);
         }
 
+        public async Task VerifyLedgerWindowAsync()
+        {
+            const string previous = "data/cold/logs/20200101.parquet";
+            const string current = "data/cold/logs/20200102.parquet";
+            const string next = "data/cold/logs/20200103.parquet";
+            // 乱序写入，读取仍按 UTC 日期取窗。
+            await AddExpiredArchiveAsync(next, day: "20200103");
+            await AddExpiredArchiveAsync(previous);
+            await AddExpiredArchiveAsync(current, day: "20200102");
+
+            await using var manager = CreateSettingsManager();
+            await manager.InitializeAsync(Token);
+            using var cache = CreateCache();
+            var ledger = CreateLedger();
+            var resolver = CreateResolver(manager, cache, ledger);
+            var midnight = new DateTimeOffset(2020, 1, 2, 8, 0, 0, TimeSpan.FromHours(8));
+
+            Assert.Equal(["20200101.parquet", "20200102.parquet"],
+                (await ResolveAsync(midnight.AddMinutes(-15), midnight.AddMinutes(15))).ColdFiles.Select(Path.GetFileName));
+            Assert.Equal("20200101.parquet",
+                Path.GetFileName(Assert.Single((await ResolveAsync(midnight.AddMinutes(-15), midnight)).ColdFiles)));
+            Assert.Equal("20200102.parquet",
+                Path.GetFileName(Assert.Single((await ResolveAsync(midnight, midnight.AddDays(1))).ColdFiles)));
+
+            var outside = await ResolveAsync(midnight.AddDays(8), midnight.AddDays(9));
+            Assert.Empty(outside.ColdFiles);
+            Assert.Empty(outside.ColdParquetGlobs);
+
+            using (await manager.ChangeSourcesAsync(Token))
+            {
+                ledger.Suppress([previous, current, next]);
+            }
+
+            var suppressed = await ResolveAsync(midnight, midnight.AddDays(1));
+            Assert.Empty(suppressed.ColdFiles);
+            Assert.Empty(suppressed.ColdParquetGlobs);
+            Assert.Equal(0, Previous.ListCount);
+
+            async Task<ResolvedTables> ResolveAsync(DateTimeOffset from, DateTimeOffset to)
+            {
+                using var source = await manager.ReadSourcesAsync(Token);
+                return await resolver.ResolveAsync(DataDomain.Logs, from, to, cancellationToken: Token);
+            }
+        }
+
+        public async Task VerifyFrozenArchiveVisibilityAsync()
+        {
+            await using var manager = CreateSettingsManager();
+            await manager.InitializeAsync(Token);
+            using var cache = CreateCache();
+            var day = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            await manager.EnsureDayTablesAsync(TimeTables.LogsPrefix, [day], Token);
+            var frozen = await manager.FreezeDayAsync(TimeTables.LogsPrefix, day, Token);
+            Assert.NotNull(frozen);
+            var id = TimeTables.ArchiveId(frozen);
+            var first = $"data/cold/logs/{id}/imported/20200102.parquet";
+            var second = $"data/cold/logs/{id}/20200103.parquet";
+            await AddExpiredArchiveAsync(first, day: "20200102", rowCount: 0);
+            await AddExpiredArchiveAsync(second, day: "20200103", rowCount: 0);
+            var ledger = CreateLedger();
+            var resolver = CreateResolver(manager, cache, ledger);
+
+            using (await manager.ChangeSourcesAsync(Token))
+            {
+                ledger.Suppress([first, second]);
+            }
+            Assert.Contains(frozen, (await ResolveAsync()).LocalTables);
+
+            using (await manager.ChangeSourcesAsync(Token))
+            {
+                ledger.Restore(first);
+            }
+            var published = await ResolveAsync();
+            Assert.DoesNotContain(frozen, published.LocalTables);
+            Assert.Empty(published.ColdFiles);
+            Assert.Empty(published.ColdParquetGlobs);
+
+            async Task<ResolvedTables> ResolveAsync()
+            {
+                using var source = await manager.ReadSourcesAsync(Token);
+                return await resolver.ResolveAsync(DataDomain.Logs, day, day.AddDays(1), cancellationToken: Token);
+            }
+        }
+
         public async Task VerifyMissingLocalArchiveAsync(bool hasEndpointKey)
         {
             // 两个副本都属于同一个归档批次。
@@ -538,11 +636,11 @@ public sealed class S3ReadReloadTests
             Assert.Equal(1, Previous.ListCount);
         }
 
-        private TableResolver CreateResolver(DuckDbConnectionManager manager, ColdCacheService cache)
-        {
-            var ledger = new ColdLedgerCache(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<ColdLedgerCache>.Instance);
-            return new TableResolver(manager, ledger, cache, NullLogger<TableResolver>.Instance);
-        }
+        private ColdLedgerCache CreateLedger()
+            => new(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<ColdLedgerCache>.Instance);
+
+        private TableResolver CreateResolver(DuckDbConnectionManager manager, ColdCacheService cache, ColdLedgerCache? ledger = null)
+            => new(manager, ledger ?? CreateLedger(), cache, NullLogger<TableResolver>.Instance);
 
         private static async Task<ResolvedTables> ResolveGlobAsync(DuckDbConnectionManager manager, TableResolver resolver, CancellationToken token)
         {
