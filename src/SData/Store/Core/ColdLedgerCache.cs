@@ -1,15 +1,17 @@
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using SData.Database;
+using SData.Database.Entities;
 
 namespace SData.Store.Core;
 
 /// <summary>
 /// 冷存档台账内存镜像（统一查询管线的表解析真相源）：
-/// 启动全量加载 ColdArchives，Archive/Retention 写台账后 Refresh，TTL 兜底重载（防外部改库）；
+/// 首次全量加载 ColdArchives，归档发布已提交的批次，保留清理后刷新，TTL 兜底重载（防外部改库）；
 /// 查询路径只读内存，消除每次搜索的 SQLite 往返（表解析固定开销 &lt; 1ms）.
 /// 条目按域分组、按 UTC 天升序，查询以二分定位候选区间；冻结批次的可见性使用同一域快照.
 /// </summary>
@@ -37,7 +39,7 @@ public sealed class ColdLedgerCache
     private readonly ConcurrentDictionary<string, byte> _suppressedObjectKeys = new(StringComparer.Ordinal);
     private volatile Snapshot? _snapshot;
 
-    internal sealed record DomainLedger(ShardEntry[] Entries, Dictionary<string, List<string>> ArchiveKeys);
+    internal sealed record DomainLedger(ShardEntry[] Entries, ImmutableDictionary<string, ImmutableList<string>> ArchiveKeys);
 
     private sealed record Snapshot(Dictionary<string, DomainLedger> Domains, DateTimeOffset LoadedAt);
 
@@ -118,13 +120,76 @@ public sealed class ColdLedgerCache
     internal void Restore(string objectKey) => _suppressedObjectKeys.TryRemove(objectKey, out _);
 
     /// <summary>
-    /// 强制重载快照（Archive/Retention 写台账后调用）.
+    /// 强制重载快照（保留任务删除台账后调用）.
     /// </summary>
     /// <param name="cancellationToken">取消.</param>
     /// <returns>Task.</returns>
     public async Task RefreshAsync(CancellationToken cancellationToken = default)
     {
         await ReloadAsync(cancellationToken, force: true);
+    }
+
+    // 首次读取可能较慢，在获取归档源切换锁之前完成。
+    internal Task EnsureLoadedAsync(CancellationToken cancellationToken)
+        => _snapshot is null ? ReloadAsync(cancellationToken) : Task.CompletedTask;
+
+    // 调用方持有源切换锁，并且 SQLite 已提交。合入批次不延长全量重载的 TTL。
+    internal async Task PublishArchiveAsync(string domainName, IReadOnlyList<ColdArchiveEntity> rows, CancellationToken cancellationToken)
+    {
+        await _loadLock.WaitAsync(cancellationToken);
+        try
+        {
+            var snapshot = _snapshot ?? throw new InvalidOperationException("Cold ledger must be loaded before publishing an archive.");
+            var current = snapshot.Domains.GetValueOrDefault(domainName);
+            var existing = current?.Entries ?? [];
+            var additions = new List<ShardEntry>(rows.Count);
+            var addedKeys = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            foreach (var row in rows)
+            {
+                var entry = CreateEntry(row.Day, row.ObjectKey, row.RowCount, row.S3EndpointKey, out var parts);
+                if (entry is null || ContainsEntry(existing, entry))
+                {
+                    continue;
+                }
+
+                additions.Add(entry);
+                IndexArchiveKeys(addedKeys, parts, row.ObjectKey);
+            }
+
+            if (additions.Count == 0)
+            {
+                return;
+            }
+
+            additions.Sort(static (left, right) => left.Day.CompareTo(right.Day));
+            var entries = new ShardEntry[existing.Length + additions.Count];
+            var copied = 0;
+            for (var i = 0; i < additions.Count; i++)
+            {
+                var entry = additions[i];
+                var index = LowerBound(existing, entry.Day, copied);
+                existing.AsSpan(copied, index - copied).CopyTo(entries.AsSpan(copied + i));
+                entries[index + i] = entry;
+                copied = index;
+            }
+
+            existing.AsSpan(copied).CopyTo(entries.AsSpan(copied + additions.Count));
+            var keys = current?.ArchiveKeys ?? ImmutableDictionary.Create<string, ImmutableList<string>>(StringComparer.Ordinal);
+            foreach (var (id, objects) in addedKeys)
+            {
+                keys = keys.SetItem(id, (keys.GetValueOrDefault(id) ?? ImmutableList<string>.Empty).AddRange(objects));
+            }
+
+            var domains = new Dictionary<string, DomainLedger>(snapshot.Domains, StringComparer.Ordinal)
+            {
+                [domainName] = new DomainLedger(entries, keys),
+            };
+            _snapshot = new Snapshot(domains, snapshot.LoadedAt);
+        }
+        finally
+        {
+            _loadLock.Release();
+        }
     }
 
     private static bool IsStale(Snapshot? snapshot) => snapshot is null || DateTimeOffset.UtcNow - snapshot.LoadedAt >= Ttl;
@@ -149,21 +214,8 @@ public sealed class ColdLedgerCache
             var domains = new Dictionary<string, (List<ShardEntry> Entries, Dictionary<string, List<string>> Archives)>(StringComparer.Ordinal);
             foreach (var row in rows)
             {
-                if (string.IsNullOrWhiteSpace(row.ObjectKey))
-                {
-                    continue;
-                }
-
-                var parts = row.ObjectKey.Replace('\\', '/').Split('/');
-                var shard = ShardFromKey(row.ObjectKey);
-                if (shard is null)
-                {
-                    continue;
-                }
-
-                var (shardName, fileStem) = shard.Value;
-
-                if (!DateTimeOffset.TryParseExact(row.Day, TimeTables.DayFormat, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var day))
+                var entry = CreateEntry(row.Day, row.ObjectKey, row.RowCount, row.S3EndpointKey, out var parts);
+                if (entry is null)
                 {
                     continue;
                 }
@@ -174,10 +226,7 @@ public sealed class ColdLedgerCache
                     domains[row.Domain] = domain;
                 }
 
-                domain.Entries.Add(new ShardEntry(day, shardName, row.ObjectKey, row.RowCount, row.S3EndpointKey)
-                {
-                    HourStart = ParseHour(fileStem, day),
-                });
+                domain.Entries.Add(entry);
                 IndexArchiveKeys(domain.Archives, parts, row.ObjectKey);
             }
 
@@ -185,7 +234,8 @@ public sealed class ColdLedgerCache
             foreach (var (name, domain) in domains)
             {
                 domain.Entries.Sort(static (a, b) => a.Day.CompareTo(b.Day));
-                published.Add(name, new DomainLedger(domain.Entries.ToArray(), domain.Archives));
+                var keys = domain.Archives.ToImmutableDictionary(static pair => pair.Key, static pair => pair.Value.ToImmutableList(), StringComparer.Ordinal);
+                published.Add(name, new DomainLedger(domain.Entries.ToArray(), keys));
             }
 
             if (!_suppressedObjectKeys.IsEmpty)
@@ -239,6 +289,41 @@ public sealed class ColdLedgerCache
         }
 
         return first;
+    }
+
+    private static bool ContainsEntry(ShardEntry[] existing, ShardEntry entry)
+    {
+        for (var i = LowerBound(existing, entry.Day, 0); i < existing.Length && existing[i].Day == entry.Day; i++)
+        {
+            if (existing[i].ObjectKey == entry.ObjectKey)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static ShardEntry? CreateEntry(string dayString, string objectKey, long rowCount, string? s3EndpointKey, out string[] parts)
+    {
+        parts = [];
+        if (string.IsNullOrWhiteSpace(objectKey))
+        {
+            return null;
+        }
+
+        parts = objectKey.Replace('\\', '/').Split('/');
+        var shard = ShardFromKey(objectKey);
+        if (shard is null || !DateTimeOffset.TryParseExact(dayString, TimeTables.DayFormat, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var day))
+        {
+            return null;
+        }
+
+        var (shardName, fileStem) = shard.Value;
+        return new ShardEntry(day, shardName, objectKey, rowCount, s3EndpointKey)
+        {
+            HourStart = ParseHour(fileStem, day),
+        };
     }
 
     private static void IndexArchiveKeys(Dictionary<string, List<string>> archives, string[] parts, string objectKey)

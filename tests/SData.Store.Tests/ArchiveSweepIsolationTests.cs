@@ -1,8 +1,11 @@
+using System.Data.Common;
 using DuckDB.NET.Data;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using SData.Database;
+using SData.Database.Entities;
 using SData.Infra;
 using SData.Infra.Configuration;
 using SData.Settings.Services;
@@ -91,13 +94,139 @@ public sealed class ArchiveSweepIsolationTests
         Assert.Equal(2, await fixture.Archive.RunOnceAsync(default));
     }
 
+    [Fact]
+    public async Task ArchiveWarmsColdLedgerBeforeTakingSourceWriteLease()
+    {
+        var reads = new LedgerReads { PauseFullRead = true };
+        await using var fixture = new ArchiveFixture(reads);
+        await fixture.AddMetricAsync(Day, 10);
+        await fixture.FreezeMetricsAsync(Day);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var sweep = Task.Run(() => fixture.Archive.RunOnceAsync(deadline.Token));
+        bool readWasAdmitted;
+        try
+        {
+            await reads.FullReadStarted.Task.WaitAsync(deadline.Token);
+            var reader = fixture.Manager.ReadSourcesAsync(deadline.Token);
+            readWasAdmitted = reader.IsCompletedSuccessfully;
+            reads.ResumeFullRead.TrySetResult();
+            using (await reader)
+            {
+            }
+        }
+        finally
+        {
+            reads.ResumeFullRead.TrySetResult();
+            await sweep;
+        }
+
+        Assert.True(readWasAdmitted);
+        Assert.Equal(1, reads.FullReadCount);
+        Assert.Single(await fixture.Ledger.GetAsync("metrics"));
+    }
+
+    [Fact]
+    public async Task ArchivePublishesOnlyItsBatchAndPreservesPreviousSnapshotAndSuppression()
+    {
+        var reads = new LedgerReads();
+        await using var fixture = new ArchiveFixture(reads);
+        var older = Day.AddDays(-2);
+        var later = Day.AddDays(2);
+        var hiddenKey = await fixture.AddLedgerRowAsync(later);
+        var oldKey = await fixture.AddLedgerRowAsync(older);
+        await fixture.Ledger.RefreshAsync();
+        var previous = await fixture.Ledger.GetSnapshotAsync("metrics", default);
+        var external = await fixture.AddLedgerRowAsync(Day.AddDays(-1));
+        fixture.Ledger.Suppress([hiddenKey]);
+        await fixture.AddMetricAsync(Day, 42);
+        var frozen = await fixture.FreezeMetricsAsync(Day);
+
+        Assert.Equal(1, await fixture.Archive.RunOnceAsync(default));
+
+        Assert.Equal(1, reads.FullReadCount);
+        var current = await fixture.Ledger.GetSnapshotAsync("metrics", default);
+        Assert.NotNull(previous);
+        Assert.NotNull(current);
+        Assert.Equal([older, later], previous.Entries.Select(row => row.Day));
+        Assert.Equal([older, Day, later], current.Entries.Select(row => row.Day));
+        Assert.True(fixture.Ledger.HasVisibleArchive(current, TimeTables.ArchiveId(frozen)));
+        var visible = await fixture.Ledger.GetAsync("metrics");
+        Assert.Equal([older, Day], visible.Select(row => row.Day));
+        Assert.Equal(oldKey, visible[0].ObjectKey);
+        Assert.Equal(42, await fixture.ReadParquetAsync(visible[1].ObjectKey, "value"));
+
+        await fixture.Ledger.RefreshAsync();
+        visible = await fixture.Ledger.GetAsync("metrics");
+        Assert.Contains(visible, entry => entry.ObjectKey == external);
+        Assert.DoesNotContain(visible, entry => entry.ObjectKey == hiddenKey);
+    }
+
+    [Fact]
+    public async Task ArchiveRecoversPersistedBatchAfterCancellationBeforePublication()
+    {
+        var reads = new LedgerReads();
+        using var cancel = new CancellationTokenSource();
+        await using var fixture = new ArchiveFixture(reads, new CancelAfterSave(cancel));
+        await fixture.Ledger.RefreshAsync();
+        await fixture.AddMetricAsync(Day, 42);
+        var frozen = await fixture.FreezeMetricsAsync(Day);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.Archive.RunOnceAsync(cancel.Token));
+
+        Assert.Empty(await fixture.Ledger.GetAsync("metrics"));
+        Assert.Equal(1, await fixture.Manager.CountAsync(frozen, default));
+        Assert.Equal(1, await fixture.Archive.RunOnceAsync(default));
+        Assert.Equal(1, reads.FullReadCount);
+        var entry = Assert.Single(await fixture.Ledger.GetAsync("metrics"));
+        Assert.Equal(42, await fixture.ReadParquetAsync(entry.ObjectKey, "value"));
+        Assert.Empty(fixture.Manager.GetManagedTables(TimeTables.MetricsPrefix));
+        Assert.Equal(0, await fixture.Archive.RunOnceAsync(default));
+    }
+
+    private sealed class LedgerReads : DbCommandInterceptor
+    {
+        private int _fullReadCount;
+        public int FullReadCount => Volatile.Read(ref _fullReadCount);
+        public bool PauseFullRead { get; init; }
+        public TaskCompletionSource FullReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ResumeFullRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains("\"ColdArchives\"", StringComparison.Ordinal)
+                && command.CommandText.Contains("\"s3_endpoint_key\"", StringComparison.Ordinal)
+                && !command.CommandText.Contains("instr(", StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Increment(ref _fullReadCount);
+                FullReadStarted.TrySetResult();
+                if (PauseFullRead)
+                {
+                    await ResumeFullRead.Task.WaitAsync(cancellationToken);
+                }
+            }
+
+            return result;
+        }
+    }
+
+    private sealed class CancelAfterSave(CancellationTokenSource cancellation) : SaveChangesInterceptor
+    {
+        public override async ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData eventData, int result, CancellationToken cancellationToken = default)
+        {
+            await cancellation.CancelAsync();
+            return result;
+        }
+    }
+
     private sealed class ArchiveFixture : IAsyncDisposable
     {
         private readonly string _previousRoot = AppConst.ContentRoot;
         private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("sdata-archive-sweep-");
         private readonly ServiceProvider _services;
 
-        public ArchiveFixture()
+        public ArchiveFixture(params IInterceptor[] interceptors)
         {
             AppConst.ContentRoot = _directory.FullName;
             var options = new SystemOptions();
@@ -108,7 +237,7 @@ public sealed class ArchiveSweepIsolationTests
             options.Retention.Iot.ColdDays = 30;
             var sqlite = Path.Combine(_directory.FullName, "ledger.db");
             _services = new ServiceCollection()
-                .AddDbContext<DatabaseContext>(db => db.UseSqlite($"Data Source={sqlite};Pooling=False"))
+                .AddDbContext<DatabaseContext>(db => db.UseSqlite($"Data Source={sqlite};Pooling=False").AddInterceptors(interceptors))
                 .BuildServiceProvider();
             var scopes = _services.GetRequiredService<IServiceScopeFactory>();
             using (var scope = scopes.CreateScope())
@@ -127,6 +256,19 @@ public sealed class ArchiveSweepIsolationTests
         public ColdLedgerCache Ledger { get; }
 
         public ArchiveService Archive { get; }
+
+        public async Task<string> AddLedgerRowAsync(DateTimeOffset day)
+        {
+            await using var scope = _services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            var key = $"data/cold/metrics/{Guid.NewGuid():N}/{day:yyyyMMdd}.parquet";
+            db.ColdArchives.Add(new ColdArchiveEntity
+            {
+                Domain = "metrics", Day = day.ToString("yyyyMMdd"), ObjectKey = key, RowCount = 1, ArchivedTime = day,
+            });
+            await db.SaveChangesAsync();
+            return key;
+        }
 
         public async Task AddMetricAsync(DateTimeOffset day, double value)
         {
