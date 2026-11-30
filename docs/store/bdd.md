@@ -311,6 +311,12 @@ Feature: DuckDB 观测数据存储
     When 用户按该片段检索
     Then 仅返回实际包含该片段的日志
 
+  @STORE-DSL9 @auto:xunit
+  Scenario: 指标均值按固定的 UTC 整点分桶
+    Given 两个样本位于固定 UTC 整点前，或其中一个恰好位于整点
+    When 查询编译器或执行器按 1 小时计算平均值
+    Then 同桶样本合并为一个平均值，整点样本进入新桶
+
 Feature: 冷存档与三段保留（T512，契约 C4/C5）
 
   @STORE-ARCH7 @auto:xunit
