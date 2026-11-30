@@ -393,6 +393,93 @@ public class PromqlExecutorTests : IDisposable
         Assert.All(points, point => Assert.Equal(5d, point.Value));
     }
 
+    [Theory]
+    [InlineData("3s", 3000)]
+    [InlineData("1500ms", 1500)]
+    [InlineData("600ms", 600)]
+    public async Task RateRange_BatchesOverlappingAndGappedWindowsAcrossColdData(string duration, int milliseconds)
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var from = midnight.AddMilliseconds(-2500);
+        var to = from.AddMilliseconds(5250);
+        var step = TimeSpan.FromSeconds(1);
+        (DateTimeOffset Time, double Value)[] hot =
+        [
+            (from.AddMicroseconds(-1), 999), (from, 10), (from.AddMilliseconds(500), 5),
+            (from.AddSeconds(1), 20), (from.AddMilliseconds(1499).AddMicroseconds(999), 35),
+            (from.AddMilliseconds(1500), 40), (from.AddMilliseconds(2440), 50),
+            (from.AddMilliseconds(3900), 2), (from.AddSeconds(4), 22),
+            (to.AddMicroseconds(-1), 19), (to, 1000),
+        ];
+        foreach (var (time, value) in hot)
+        {
+            Insert("rate_fixture", time, value, """{"host":"prod"}""");
+        }
+
+        Insert("rate_fixture", midnight, 1000, """{"host":"dev"}""");
+        var parquet = Path.Combine(_tempDirectory, "rate.parquet");
+        var escapedPath = parquet.Replace("'", "''", StringComparison.Ordinal);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            COPY (SELECT 'rate_fixture' AS name, CAST($ts AS TIMESTAMP) AS ts,
+                         65::DOUBLE AS value, '{"host":"prod"}' AS labels)
+            TO '{{escapedPath}}' (FORMAT PARQUET)
+            """, [new DuckDB.NET.Data.DuckDBParameter("ts", midnight.UtcDateTime)]);
+        var executor = new PromqlExecutor(_connectionManager, new LocalOnlyResolver(_connectionManager, parquet),
+            SystemSettingsProvider.FileOnly(new SystemOptions()));
+        var before = QueryCount();
+
+        var result = await executor.ExecuteAsync($"rate(rate_fixture{{host=\"prod\"}}[{duration}])", from, to, step);
+
+        var series = Assert.Single(result.Result);
+        Assert.Equal("prod", series.Metric["host"]);
+        Assert.Equal(ExpectedRates([.. hot, (midnight, 65)], from, to, step, TimeSpan.FromMilliseconds(milliseconds)), series.Values);
+        Assert.Equal(1, QueryCount() - before);
+    }
+
+    [Fact]
+    public async Task RateRange_RetainsSamplesFromThePreviousBatch()
+    {
+        var from = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var to = from.AddMilliseconds(130500);
+        var step = TimeSpan.FromSeconds(1);
+        (DateTimeOffset Time, double Value)[] samples =
+        [
+            (from, 20), (from.AddMilliseconds(125499).AddMicroseconds(999), 999),
+            (from.AddMilliseconds(125500), 2), (from.AddSeconds(127), 40),
+            (from.AddSeconds(128), 10), (from.AddSeconds(129), 60),
+            (from.AddSeconds(130), 15), (to, 999),
+        ];
+        foreach (var (time, value) in samples)
+        {
+            Insert("rate_batch", time, value, "{}");
+        }
+
+        var before = QueryCount();
+        var result = await _executor.ExecuteAsync("rate(rate_batch[3500ms])", from, to, step);
+
+        Assert.Equal(ExpectedRates(samples, from, to, step, TimeSpan.FromMilliseconds(3500)), Assert.Single(result.Result).Values);
+        Assert.Equal(2, QueryCount() - before);
+    }
+
+    private static List<(DateTimeOffset Time, double Value)> ExpectedRates(
+        (DateTimeOffset Time, double Value)[] samples, DateTimeOffset from, DateTimeOffset to, TimeSpan step, TimeSpan window)
+    {
+        var values = new List<(DateTimeOffset Time, double Value)>();
+        for (var bucket = from; bucket < to; bucket += step)
+        {
+            var end = bucket + step < to ? bucket + step : to;
+            var start = end - window < from ? from : end - window;
+            var matches = samples.Where(sample => sample.Time >= start && sample.Time < end).ToArray();
+            if (matches.Length > 0)
+            {
+                values.Add((end.AddMilliseconds(-1), (matches.Max(sample => sample.Value) - matches.Min(sample => sample.Value))
+                    / Math.Max(1, (long)window.TotalSeconds)));
+            }
+        }
+
+        return values;
+    }
+
     private long QueryCount() => _connectionManager.Snapshot.Histograms
         .Single(histogram => histogram.Name == "sdata_store_query_lock_wait_seconds").Count;
 

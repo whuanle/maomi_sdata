@@ -52,6 +52,53 @@ public static class PromqlSqlTranslator
             : BuildAggregate(aggregate, inner ?? throw new PromqlParseException(aggregate.Position, "查询区间内无数据表"), rankByBucket: true);
     }
 
+    internal static PromqlSqlPlan? BuildRateRange(PromqlVectorSelector selector, DateTimeOffset requestFrom, DateTimeOffset batchFrom, DateTimeOffset batchTo, TimeSpan step, TimeSpan lookback, ResolvedTables tables)
+    {
+        var sqlTables = BuildTableUnion(tables);
+        if (sqlTables.Length == 0)
+        {
+            return null;
+        }
+
+        var span = batchTo - batchFrom;
+        var firstEnd = span < step ? batchTo : batchFrom.Add(step);
+        var scanFrom = firstEnd - requestFrom < lookback ? requestFrom : firstEnd - lookback;
+        var lastFrom = batchTo - requestFrom < lookback ? requestFrom : batchTo - lookback;
+        var (parameters, predicate) = BuildSelectorFilter(selector, scanFrom, batchTo);
+        parameters.AddRange([
+            new("anchor", ToDbTime(batchFrom)),
+            new("step_us", step.Ticks / TimeSpan.TicksPerMicrosecond),
+            new("lookback_us", lookback.Ticks / TimeSpan.TicksPerMicrosecond),
+            new("full_buckets", span.Ticks / step.Ticks),
+            new("has_partial", span.Ticks % step.Ticks != 0),
+            new("last_from", ToDbTime(lastFrom)),
+            new("range_seconds", Math.Max(1, (long)lookback.TotalSeconds)),
+        ]);
+
+        // 结束时间 e 满足 ts < e <= ts + lookback。先合并覆盖相同桶号范围的样本，再展开区间。
+        var sql = $"""
+            WITH membership AS (
+                SELECT name, labels, value,
+                    greatest(0, (epoch_us(ts) - epoch_us($anchor::TIMESTAMP)) // $step_us) AS first_bucket,
+                    CASE WHEN $has_partial AND ts >= $last_from THEN $full_buckets + 1
+                         ELSE least($full_buckets, (epoch_us(ts) - epoch_us($anchor::TIMESTAMP) + $lookback_us) // $step_us)
+                    END AS end_bucket
+                FROM {sqlTables}
+                WHERE {predicate}
+            ), fragments AS (
+                SELECT name, labels, first_bucket, end_bucket, min(value) AS low, max(value) AS high
+                FROM membership
+                WHERE first_bucket < end_bucket
+                GROUP BY name, labels, first_bucket, end_bucket
+            )
+            SELECT bucket, name, labels, (max(high) - min(low)) / $range_seconds AS value
+            FROM (SELECT unnest(range(first_bucket, end_bucket)) AS bucket, name, labels, low, high FROM fragments)
+            GROUP BY bucket, name, labels
+            ORDER BY bucket
+            """;
+        return new PromqlSqlPlan(sql, parameters, tables);
+    }
+
     /// <summary>
     /// 选择器输出每个序列的值，范围批次另外输出所在的时间桶.
     /// </summary>
@@ -63,23 +110,7 @@ public static class PromqlSqlTranslator
             return null;
         }
 
-        var parameters = new List<DuckDBParameter>
-        {
-            new("from", ToDbTime(from)),
-            new("to", ToDbTime(to)),
-        };
-        var conditions = new List<string> { "ts >= $from", "ts < $to" };
-        if (!string.IsNullOrEmpty(selector.MetricName))
-        {
-            parameters.Add(new DuckDBParameter("metric_name", selector.MetricName));
-            conditions.Add("name = $metric_name");
-        }
-
-        for (var i = 0; i < selector.Matchers.Count; i++)
-        {
-            conditions.Add(BuildLabelCondition(selector.Matchers[i], i, parameters));
-        }
-
+        var (parameters, predicate) = BuildSelectorFilter(selector, from, to);
         string valueExpr;
         if (rateRange is { } range)
         {
@@ -106,11 +137,29 @@ public static class PromqlSqlTranslator
         var sql = $"""
             SELECT {bucketProjection}name, labels, {valueExpr} AS value
             FROM {sqlTables}
-            WHERE {string.Join(" AND ", conditions)}
+            WHERE {predicate}
             GROUP BY name, labels{bucketGroup}
             {orderBy}
             """;
         return new PromqlSqlPlan(sql, parameters, tables);
+    }
+
+    private static (List<DuckDBParameter> Parameters, string Predicate) BuildSelectorFilter(PromqlVectorSelector selector, DateTimeOffset from, DateTimeOffset to)
+    {
+        var parameters = new List<DuckDBParameter> { new("from", ToDbTime(from)), new("to", ToDbTime(to)) };
+        var conditions = new List<string> { "ts >= $from", "ts < $to" };
+        if (!string.IsNullOrEmpty(selector.MetricName))
+        {
+            parameters.Add(new DuckDBParameter("metric_name", selector.MetricName));
+            conditions.Add("name = $metric_name");
+        }
+
+        for (var i = 0; i < selector.Matchers.Count; i++)
+        {
+            conditions.Add(BuildLabelCondition(selector.Matchers[i], i, parameters));
+        }
+
+        return (parameters, string.Join(" AND ", conditions));
     }
 
     private static string BuildLabelCondition(PromqlLabelMatcher matcher, int index, List<DuckDBParameter> parameters)

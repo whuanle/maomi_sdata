@@ -96,6 +96,14 @@ Feature: 指标查询
     Then 每桶按样本数值独立排名并返回至多 K 个点
     And 名为 value 或 bucket 的投影标签不影响数值排名或时间桶
 
+  @METRICS-PROM8 @auto:xunit
+  Scenario: PromQL rate 批量计算重叠或间隔采样的回看窗口
+    Given 直接对指标指定正回看时长，查询起点后有跨日冷热样本、空窗口和部分末桶
+    When 执行多桶 rate，或查询范围跨过一个批次
+    Then 每个窗口仅统计请求起点及之后且早于窗口结束的样本
+    And 窗口左边界参与计算，空窗口不返回点，部分末桶使用实际结束时间
+    And 每个序列在一个窗口返回一个速率点，跨批次仍读取所需的回看样本
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列
