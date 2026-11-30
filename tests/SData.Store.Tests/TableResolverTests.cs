@@ -195,6 +195,36 @@ public class TableResolverTests
         Assert.Contains(resolved.ColdFiles, file => file.EndsWith("20200102.parquet", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task Resolve_HourlyShard_IntersectsExactUtcWindowWithLegacyDayFallback()
+    {
+        using var harness = new ResolverHarness();
+        var day = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        const string batch = "87654321876543218765432187654321";
+        foreach (var file in new[] { $"{batch}/2020010111.parquet", $"{batch}/2020010112.parquet",
+                     "2020010113.parquet", "20200101.parquet", "legacy-import.parquet", "2020010217.parquet" })
+        {
+            harness.Ledger.ColdArchives.Add(new ColdArchiveEntity
+            {
+                Domain = "logs", Day = "20200101", ObjectKey = $"data/cold/logs/{file}",
+                RowCount = 1, ArchivedTime = DateTimeOffset.UtcNow,
+            });
+        }
+
+        await harness.Ledger.SaveChangesAsync();
+        var start = day.AddHours(12).ToOffset(TimeSpan.FromHours(8));
+        var resolved = await harness.Resolver.ResolveAsync(DataDomain.Logs, start, start.AddHours(1));
+
+        Assert.Empty(resolved.ColdParquetGlobs);
+        Assert.Equal(
+            new[] { "20200101.parquet", "2020010112.parquet", "2020010217.parquet", "legacy-import.parquet" },
+            resolved.ColdFiles.Select(Path.GetFileName).Order(StringComparer.Ordinal));
+
+        var acrossHours = await harness.Resolver.ResolveAsync(DataDomain.Logs, start.AddMinutes(-1), start.AddHours(1).AddMinutes(1));
+        Assert.Contains(acrossHours.ColdFiles, file => Path.GetFileName(file) == "2020010111.parquet");
+        Assert.Contains(acrossHours.ColdFiles, file => Path.GetFileName(file) == "2020010113.parquet");
+    }
+
     /// <summary>双写并存去重（T512）：同分片的本地与 S3 两行台账派生相同 ShardName——仅收录本地路径（绝对路径直读），S3 副本跳过防重复扫描.</summary>
     [Fact]
     public async Task Resolve_DualWriteShard_PrefersLocalOverS3()
@@ -280,6 +310,63 @@ public class TableResolverTests
         // 无关键词：全部保留
         var all = await harness.Resolver.ResolveAsync(DataDomain.Logs, d1, d3);
         Assert.Equal(2, all.ColdFiles.Count);
+    }
+
+    [Fact]
+    public async Task Resolve_Keyword_DoesNotWarmPrunedS3Shard()
+    {
+        const string missKey = "s3://bkt/logs/20200101.parquet";
+        const string hitKey = "s3://bkt/logs/20200102.parquet";
+        const string lastKey = "s3://bkt/logs/20200103.parquet";
+        var objects = new RecordingObjectStore(lastKey);
+        using var harness = new ResolverHarness(objectStore: objects);
+        var from = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        harness.Ledger.ColdArchives.AddRange(
+            new ColdArchiveEntity { Domain = "logs", Day = "20200101", ObjectKey = missKey, RowCount = 1 },
+            new ColdArchiveEntity { Domain = "logs", Day = "20200102", ObjectKey = hitKey, RowCount = 1 });
+        await harness.Ledger.SaveChangesAsync();
+
+        var index = ColdTermIndex.LocalMirrorPath("logs", "20200101");
+        Directory.CreateDirectory(Path.GetDirectoryName(index)!);
+        await harness.Manager.ExecuteWriteAsync(
+            $"COPY (SELECT 'absent' AS term) TO '{index.Replace("'", "''")}' (FORMAT PARQUET)");
+
+        var files = await harness.Resolver.ResolveAsync(DataDomain.Logs, from, from.AddDays(2), "checkout");
+        Assert.Equal(hitKey, Assert.Single(files.ColdFiles));
+
+        // 先排好请求和标记，再启动单读者，避免夹具的共享上下文被并发读取。
+        harness.ColdCache.Warm(lastKey);
+        await harness.ColdCache.StartAsync(default);
+        try
+        {
+            await objects.LastDownload.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal([hitKey, lastKey], objects.Downloads);
+        }
+        finally
+        {
+            await harness.ColdCache.StopAsync(default);
+        }
+    }
+
+    private sealed class RecordingObjectStore(string lastKey) : IObjectStore
+    {
+        public List<string> Downloads { get; } = [];
+        public TaskCompletionSource LastDownload { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<bool> ExistsAsync(string objectKey, CancellationToken cancellationToken = default) => Task.FromResult(false);
+
+        public async Task DownloadAsync(string objectKey, string localPath, CancellationToken cancellationToken = default)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+            await File.WriteAllTextAsync(localPath, "synthetic", cancellationToken);
+            Downloads.Add(objectKey);
+            if (objectKey == lastKey)
+            {
+                LastDownload.SetResult();
+            }
+        }
+
+        public Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 
     /// <summary>解析器测试夹具.</summary>

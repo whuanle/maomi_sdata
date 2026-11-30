@@ -82,7 +82,7 @@ public class QueryDslExecutorTests
         Assert.Contains("source", response.Columns);
     }
 
-    /// <summary>logs 原始行端到端：落库 → DSL 查询 → 列式行返回.</summary>
+    /// <summary>logs 原始行端到端：对象行和列式行的列序与值一致.</summary>
     [Fact]
     public async Task ExecuteAsync_LogsRaw_ReturnsRows()
     {
@@ -111,6 +111,14 @@ public class QueryDslExecutorTests
         Assert.Equal("hello", row["body"]);
         Assert.Equal("logs-x", row["source"]);
         Assert.IsType<DateTimeOffset>(row["ts"]);
+        Assert.Equal(response.Columns, row.Keys);
+
+        model.Columnar = true;
+        var columnar = await harness.Executor.ExecuteAsync(model, DataDomain.Logs, harness.Token);
+        Assert.True(columnar.Columnar);
+        Assert.Empty(columnar.Rows);
+        Assert.Equal(response.Columns, columnar.Columns);
+        Assert.Equal(response.Columns.Select(column => row[column]), Assert.Single(columnar.RowsArrays!));
     }
 
     /// <summary>metrics 聚合端到端：bucket 分桶 + avg 别名列.</summary>
@@ -148,6 +156,32 @@ public class QueryDslExecutorTests
             ? [(boundary.AddHours(-1), 6), (boundary, 4)]
             : [(boundary.AddHours(-1), 5)];
         Assert.Equal(expected, rows.OrderBy(row => row.Bucket));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_LogsNullableResult_SerializesAsJsonNull(bool columnar)
+    {
+        using var harness = new ExecutorHarness();
+        var now = DateTimeOffset.UtcNow;
+        await harness.Writer.FlushAsync(
+        [
+            new(IngestKind.Log, new LogRecord { Timestamp = now, Service = "web", Severity = "INFO", Body = "hello" }),
+        ], harness.Token);
+
+        var model = new QueryDslModel
+        {
+            Range = new QueryRange { From = now.AddSeconds(-1), To = now.AddSeconds(1) },
+            Columnar = columnar,
+            Limit = 10,
+        };
+        var response = await harness.Executor.ExecuteAsync(model, DataDomain.Logs, harness.Token);
+        var json = columnar
+            ? JsonSerializer.SerializeToElement(Assert.Single(response.RowsArrays!))[response.Columns.IndexOf("resource")]
+            : JsonSerializer.SerializeToElement(Assert.Single(response.Rows)).GetProperty("resource");
+
+        Assert.Equal(JsonValueKind.Null, json.ValueKind);
     }
 
     /// <summary>执行测试夹具：临时库 + 缓冲 + 写入器 + DSL 执行器.</summary>

@@ -1,9 +1,13 @@
 using global::Xunit;
+using Maomi;
 using Mediator;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using SData.Infra.Configuration;
 using SData.Monitor.Api;
 using SData.Store;
+using SData.Store.Core;
 using System.Globalization;
 
 namespace SData.Monitor.Tests;
@@ -40,6 +44,8 @@ public class MonitorControllerTests
         var controller = new MonitorController(new global::Mediator.Mediator(services), null!, storage, performance);
 
         var metrics = await controller.Metrics(CancellationToken.None);
+        Assert.DoesNotContain("\r", metrics, StringComparison.Ordinal);
+        Assert.EndsWith("\n", metrics, StringComparison.Ordinal);
         Assert.Contains("sdata_duckdb_tracked_memory_bytes 1234\n", metrics);
         Assert.Contains("sdata_duckdb_wal_bytes 567\n", metrics);
         Assert.Contains("sdata_store_write_lock_wait_seconds_bucket{le=\"+Inf\"} 3\n", metrics);
@@ -63,6 +69,50 @@ public class MonitorControllerTests
         Assert.DoesNotContain("sdata_duckdb_wal_bytes", metrics);
     }
 
+    [Fact]
+    public async Task Metrics_ReadsTodayRowsWithoutListingHistoricalTables()
+    {
+        var store = new InventoryStore();
+        var registrations = new ServiceCollection().AddLogging()
+            .AddSingleton(new SystemOptions())
+            .AddSingleton<IStoreInfo>(store)
+            .AddSingleton<ITuningState, TuningState>()
+            .AddSingleton<IIngestBuffer, IngestBuffer>()
+            .AddSingleton<DuckDbConnectionManager>();
+        var context = new DefaultServiceContext(registrations, new ConfigurationBuilder().Build());
+        new ConfigureMediatorModule().ConfigureServices(context);
+        new MonitorCoreModule().ConfigureServices(context);
+        await using var provider = registrations.BuildServiceProvider(validateScopes: true);
+
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var controller = CreateController(scope.ServiceProvider);
+            var metrics = await controller.Metrics(CancellationToken.None);
+
+            Assert.Equal(1, store.CountCalls);
+            Assert.Equal(0, store.ListCalls);
+            foreach (var (domain, count) in store.Rows)
+            {
+                Assert.Contains(FormattableString.Invariant($"sdata_today_rows{{domain=\"{domain}\"}} {count}\n"), metrics, StringComparison.Ordinal);
+            }
+        }
+
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var controller = CreateController(scope.ServiceProvider);
+            var status = await controller.Status(CancellationToken.None);
+
+            Assert.Equal(2, store.CountCalls);
+            Assert.Equal(4, store.ListCalls);
+            Assert.Equal(4, status.TableCounts.Count);
+            Assert.All(status.TableCounts.Values, count => Assert.Equal(2, count));
+            Assert.Equal(store.Rows, status.TodayRows);
+        }
+    }
+
+    private static MonitorController CreateController(IServiceProvider services)
+        => new(services.GetRequiredService<IMediator>(), services.GetRequiredService<IIngestBuffer>(), new StorageMetrics(), new PerformanceMetrics());
+
     private static double MetricValue(string metrics, string name)
     {
         var line = Assert.Single(metrics.Split('\n'), value => value.StartsWith(name + " ", StringComparison.Ordinal));
@@ -73,6 +123,28 @@ public class MonitorControllerTests
     {
         public ValueTask<StatusResponse> Handle(QueryStatusCommand request, CancellationToken cancellationToken)
             => ValueTask.FromResult(new StatusResponse());
+    }
+
+    private sealed class InventoryStore : IStoreInfo
+    {
+        public Dictionary<string, long> Rows { get; } = new() { ["logs"] = 35, ["traces"] = 20, ["metrics"] = 15, ["iot"] = 10 };
+        public int CountCalls { get; private set; }
+        public int ListCalls { get; private set; }
+
+        public Task<long> CountTableAsync(string tableName, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public Task<IReadOnlyDictionary<string, long>> CountTablesAsync(IReadOnlyList<(string Name, string TableName)> tables, CancellationToken cancellationToken = default)
+        {
+            CountCalls++;
+            return Task.FromResult<IReadOnlyDictionary<string, long>>(tables.ToDictionary(table => table.Name, table => Rows[table.Name], StringComparer.Ordinal));
+        }
+
+        public IReadOnlyList<string> GetTableNames(string prefix)
+        {
+            ListCalls++;
+            return [$"{prefix}20261130", $"{prefix}20261129"];
+        }
     }
 
     private sealed class StorageMetrics : IStorageMetrics
