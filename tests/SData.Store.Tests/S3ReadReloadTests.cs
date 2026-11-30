@@ -4,19 +4,23 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using SData.Database;
+using SData.Infra;
 using SData.Infra.Configuration;
 using SData.Infra.Exceptions;
 using SData.Infra.Services;
 using SData.Settings;
 using SData.Settings.Handlers;
 using SData.Settings.Services;
+using SData.Store;
 using SData.Store.Core;
 using Xunit;
 
 namespace SData.Store.Tests;
 
 /// <summary>生产 SDK 的 S3 设置热切换与请求生命周期.</summary>
+[Collection("content-root-serial")]
 public sealed class S3ReadReloadTests
 {
     private const string ObjectKey = "s3://fixture-bucket/logs/sample.parquet";
@@ -64,6 +68,94 @@ public sealed class S3ReadReloadTests
         Assert.Equal(0, fixture.Replacement.DeleteCount);
     }
 
+    [Fact]
+    public async Task CacheDoesNotReadAnotherEndpointAfterSwitchOrRestart()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        fixture.Previous.Release.TrySetResult();
+        var previousRoot = AppConst.ContentRoot;
+        AppConst.ContentRoot = fixture.Root.FullName;
+        using var cache = fixture.CreateCache();
+        try
+        {
+            var legacyPath = ColdCacheService.GetCachePath(ObjectKey);
+            Directory.CreateDirectory(Path.GetDirectoryName(legacyPath)!);
+            File.WriteAllText(legacyPath, "unscoped-source");
+            Assert.Null(cache.TryGetLocalPath(ObjectKey));
+
+            await cache.StartAsync(fixture.Token);
+            cache.Warm(ObjectKey);
+            var fromPrevious = await WaitForPathAsync(cache, fixture.Token);
+            Assert.Equal("old-source", await File.ReadAllTextAsync(fromPrevious, fixture.Token));
+            await fixture.SaveAsync(fixture.Replacement.Endpoint, "fixture-key");
+
+            using (var reopened = fixture.CreateCache())
+            {
+                Assert.Null(reopened.TryGetLocalPath(ObjectKey));
+            }
+
+            Assert.Null(cache.TryGetLocalPath(ObjectKey));
+            cache.Warm(ObjectKey);
+            var fromCurrent = await WaitForPathAsync(cache, fixture.Token);
+            Assert.NotEqual(fromPrevious, fromCurrent);
+            Assert.Equal("new-source", await File.ReadAllTextAsync(fromCurrent, fixture.Token));
+
+            await fixture.SaveAsync(string.Empty, string.Empty);
+            Assert.Null(cache.TryGetLocalPath(ObjectKey));
+            await fixture.SaveAsync(fixture.Previous.Endpoint, "fixture-key");
+            Assert.Equal(fromPrevious, cache.TryGetLocalPath(ObjectKey));
+            Assert.Equal("unscoped-source", await File.ReadAllTextAsync(legacyPath, fixture.Token));
+        }
+        finally
+        {
+            await cache.StopAsync(CancellationToken.None);
+            AppConst.ContentRoot = previousRoot;
+        }
+    }
+
+    [Fact]
+    public async Task InFlightCacheWarmCannotPublishUnderTheReplacementEndpoint()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        var previousRoot = AppConst.ContentRoot;
+        AppConst.ContentRoot = fixture.Root.FullName;
+        using var cache = fixture.CreateCache();
+        try
+        {
+            await cache.StartAsync(fixture.Token);
+            cache.Warm(ObjectKey);
+            await fixture.Previous.Started.Task.WaitAsync(fixture.Token);
+            cache.Warm("s3://fixture-bucket/logs/queued.parquet");
+            await fixture.SaveAsync(fixture.Replacement.Endpoint, "fixture-key");
+            cache.Warm(ObjectKey);
+            fixture.Previous.Release.TrySetResult();
+
+            var fromCurrent = await WaitForPathAsync(cache, fixture.Token);
+            Assert.Equal("new-source", await File.ReadAllTextAsync(fromCurrent, fixture.Token));
+            Assert.Equal(1, fixture.Replacement.GetCount);
+            Assert.Equal(1, fixture.Previous.GetCount);
+            using var reopened = fixture.CreateCache();
+            Assert.Equal(fromCurrent, reopened.TryGetLocalPath(ObjectKey));
+        }
+        finally
+        {
+            fixture.Previous.Release.TrySetResult();
+            await cache.StopAsync(CancellationToken.None);
+            AppConst.ContentRoot = previousRoot;
+        }
+    }
+
+    private static async Task<string> WaitForPathAsync(ColdCacheService cache, CancellationToken cancellationToken)
+    {
+        string? path;
+        while ((path = cache.TryGetLocalPath(ObjectKey)) is null)
+        {
+            await Task.Delay(10, cancellationToken);
+        }
+
+        return path;
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly CancellationTokenSource _deadline = new(TimeSpan.FromSeconds(15));
@@ -75,6 +167,9 @@ public sealed class S3ReadReloadTests
         public EndpointServer Replacement { get; } = new("new-source", blockFirstGet: false);
         public CancellationToken Token => _deadline.Token;
         public S3ObjectStore Store => _services.GetRequiredService<S3ObjectStore>();
+
+        public ColdCacheService CreateCache() => new(_services.GetRequiredService<ISystemSettingsProvider>(), new TuningState(),
+            new CompositeObjectStore(new LocalObjectStore(), Store), NullLogger<ColdCacheService>.Instance);
 
         public static async Task<Fixture> StartAsync()
         {
@@ -148,7 +243,7 @@ public sealed class S3ReadReloadTests
             builder.Logging.ClearProviders();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
             _app = builder.Build();
-            _app.MapMethods("/fixture-bucket/logs/sample.parquet", ["GET", "HEAD", "DELETE"], async context =>
+            _app.MapMethods("/fixture-bucket/logs/{file}", ["GET", "HEAD", "DELETE"], async context =>
             {
                 if (HttpMethods.IsHead(context.Request.Method))
                 {
@@ -180,6 +275,7 @@ public sealed class S3ReadReloadTests
         }
 
         public string Endpoint => _app.Urls.Single();
+        public int GetCount => Volatile.Read(ref _gets);
         public int HeadCount => Volatile.Read(ref _heads);
         public int DeleteCount => Volatile.Read(ref _deletes);
         public bool UsedRotatedKey => Volatile.Read(ref _rotatedKey) == 1;

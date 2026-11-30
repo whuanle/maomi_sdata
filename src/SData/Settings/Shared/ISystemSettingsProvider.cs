@@ -65,6 +65,10 @@ public interface ISystemSettingsProvider
     /// <returns>合并后的保留计划.</returns>
     RetentionPlanOptions GetRetention();
 
+    /// <summary>本地冷缓存使用的当前 S3 端点，未配置时为 null.</summary>
+    /// <returns>当前配置的端点.</returns>
+    string? GetS3CacheEndpoint() => GetS3().GetConfiguredEndpoint();
+
     /// <summary>
     /// 数据压缩合并配置（编码不在白名单时回退 snappy）.
     /// </summary>
