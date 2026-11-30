@@ -69,4 +69,5 @@
 4. 在设置页「三段保留」配置各域 HotDays/ColdDays（对应 `SData:Retention:{Domain}`），使存在待归档天表（或手工构造历史天表），等待 ArchiveService 一轮（≤10 分钟）。
 5. 归档一致性验证：记下归档前台表查询结果 → 归档后天表已 DROP → 用 `POST /api/{domain}/search`（同 range）复查，结果一致（同 range 需在 MaxQueryDays 内）；台账核对 `SQLite cold_archive` 的对象键与行数（双写并存：同分片本地与 S3 各一行，行数一致）。
 6. e2e（MinIO/真实 S3）无环境时标「e2e 待集成窗」；S3 超期对象清理同窗补验（本地冷目录清理已由阻塞/故障回归覆盖，网络删除不占源切换锁）。
+- 冷缓存预热回归（@STORE-COLD10）：在缓存未命中期间重复请求同一个对象，同时请求其他对象。待下载结束后核对其他对象也已写入本地缓存；模拟一次下载失败，后续请求应能再次预热。
 - 四类归档验收：logs/metrics/traces 与 rum_session/rum_event/rum_replay 分别核对对象、台账、归档前后查询。新批次目录不可手工合并覆盖；失败保留内部 archive 批次，重启自动恢复，禁止直接删除这些表。启动首轮仍等待十分钟，保存不是立即上传。
