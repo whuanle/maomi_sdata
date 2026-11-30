@@ -10,6 +10,13 @@ Feature: 指标查询
     When 执行选择器、标签聚合、窗口速率和仪表盘预览
     Then 返回原协议序列与正确数值且面板保留毫秒时间精度
 
+  @METRICS-PROM9 @auto:xunit
+  Scenario: PromQL 响应保留亚秒时间戳
+    Given 同一秒内有多个分桶，或者即时查询的样本时间带有秒的小数部分
+    When 返回范围查询或即时查询结果
+    Then 每个样本返回原有时间精度，范围中不同时间的分桶仍可区分
+    And 样本值沿用独立的字符串字段
+
   @METRICS-SEARCH1 @auto:xunit
   Scenario: 统一查询 DSL 分桶聚合（POST /api/metrics/search）
     When 提交 range + bucket.step=1h avg(value) 与 labels.host 标签过滤

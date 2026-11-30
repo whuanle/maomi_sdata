@@ -16,6 +16,7 @@
 - `PromqlParser/Lexer/Ast`（T710）：手写递归下降，子集 = metric 名/四 label 匹配/rate/七聚合+by without/范围向量/offset；不支持二元运算/子查询/histogram_quantile（二期）。
 - `PromqlSqlTranslator`（T711）：AST→参数化 SQL。语义约定：rate=(max-min)/range_seconds；即时=arg_max(区间末端)；by 输出指定标签；without 按剩余标签分组；冷层 read_parquet 合并；表集合由 ITableResolver 提供（>24h 查询建议走 rollup 表，见 storage-layout）。
 - `PromController`（T711）：`GET /api/v1/query`、`GET /api/v1/query_range`（Prometheus JSON 形状，bad_data 错误），对接清单见 configs/grafana-note.md。
+- `PromController` 的即时和范围响应把时间戳写为带可选小数的 Unix 秒数值，样本值仍是使用固定区域格式的字符串。范围点在序列化时逐个写入，每点共用相同的数值和时间格式。[Prometheus HTTP API](https://prometheus.io/docs/prometheus/latest/querying/api/#expression-query-result-formats)
 
 ## 数据布局
 
