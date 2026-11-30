@@ -36,6 +36,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
     private ArrayBufferWriter<byte> _fingerprintBuffer = new();
+    private int _pendingRetryCount;
     private int _wakePending;
     private CancellationToken _stoppingToken;
     private volatile SavedConfiguration? _savedConfiguration;
@@ -43,9 +44,26 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     public bool RequestRetry(long instanceId)
     {
         if (!IsRetryTargetRunnable(instanceId)) return false;
-        _retryRequests.TryAdd(instanceId, 0);
+        if (!_retryRequests.ContainsKey(instanceId))
+        {
+            // Reserve before publishing so a zero count rules out any live key.
+            Interlocked.Increment(ref _pendingRetryCount);
+            if (!_retryRequests.TryAdd(instanceId, 0))
+            {
+                Interlocked.Decrement(ref _pendingRetryCount);
+            }
+        }
+
         SignalReconcile();
         return true;
+    }
+
+    private void RemoveRetryRequest(long instanceId)
+    {
+        if (_retryRequests.TryRemove(instanceId, out _))
+        {
+            Interlocked.Decrement(ref _pendingRetryCount);
+        }
     }
 
     private bool IsRetryTargetRunnable(long instanceId)
@@ -356,11 +374,14 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     private Dictionary<Task, ConsumerStop>? RequestConsumerStops(
         Dictionary<long, (MqInstanceOptions Instance, byte[] Fingerprint)> desired)
     {
-        foreach (var id in _retryRequests.Keys)
+        if (Volatile.Read(ref _pendingRetryCount) != 0)
         {
-            if (!desired.ContainsKey(id) || !_running.ContainsKey(id))
+            foreach (var id in _retryRequests.Keys)
             {
-                _retryRequests.TryRemove(id, out _);
+                if (!desired.ContainsKey(id) || !_running.ContainsKey(id))
+                {
+                    RemoveRetryRequest(id);
+                }
             }
         }
 
@@ -368,7 +389,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
         foreach (var (id, handle) in _running)
         {
             var configured = desired.TryGetValue(id, out var target);
-            var retry = configured && _retryRequests.ContainsKey(id);
+            var retry = configured && Volatile.Read(ref _pendingRetryCount) != 0 && _retryRequests.ContainsKey(id);
             if (!retry && configured && target.Fingerprint.AsSpan().SequenceEqual(handle.Fingerprint)
                 && !handle.ConsumerTask.IsCompleted && !handle.Cts.IsCancellationRequested)
             {
@@ -442,7 +463,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
         _running.Remove(stop.Id);
         if (stop.Retry)
         {
-            _retryRequests.TryRemove(stop.Id, out _);
+            RemoveRetryRequest(stop.Id);
         }
 
         MqRuntime.SetState(stop.Id, "stopped");

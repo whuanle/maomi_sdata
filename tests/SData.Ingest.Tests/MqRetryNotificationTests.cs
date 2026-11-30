@@ -1432,13 +1432,29 @@ public class MqRetryNotificationTests
         try
         {
             Assert.False(manager.RequestRetry(id + 1));
+            Parallel.For(0, 20, _ => Assert.True(manager.RequestRetry(id)));
             await manager.ReconcileAsync();
             await WaitUntilAsync(() => Volatile.Read(ref launched) == 1);
+            var firstSession = Session();
+            await manager.ReconcileAsync();
+            Assert.Equal(firstSession, Session());
+
             Parallel.For(0, 20, _ => Assert.True(manager.RequestRetry(id)));
             await Task.WhenAll(manager.ReconcileAsync(), manager.ReconcileAsync());
             await WaitUntilAsync(() => Volatile.Read(ref launched) == 2);
             Assert.Equal(2, launched);
             Assert.Equal(1, maximum);
+
+            Assert.True(manager.RequestRetry(id));
+            settings.Instance.Enabled = false;
+            await manager.ReconcileAsync();
+            Assert.Equal("disabled", MqRuntime.Snapshot().Single(item => item.InstanceId == id).State);
+            settings.Instance.Enabled = true;
+            await manager.ReconcileAsync();
+            await WaitUntilAsync(() => Volatile.Read(ref launched) == 3);
+            var resumedSession = Session();
+            await manager.ReconcileAsync();
+            Assert.Equal(resumedSession, Session());
         }
         finally
         {
@@ -1447,6 +1463,8 @@ public class MqRetryNotificationTests
             MqRuntime.Remove(id);
             MqRetry.Remove(id);
         }
+
+        string Session() => MqRuntime.Snapshot().Single(item => item.InstanceId == id).SessionId;
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)
