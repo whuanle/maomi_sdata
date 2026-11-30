@@ -152,6 +152,7 @@ public class PromqlExecutor : IPromqlExecutor
         var seriesByMetric = new Dictionary<Dictionary<string, string>, PromqlSeries>(MetricLabelSetComparer.Instance);
         // SQL 返回的原标签在每个桶重复。缓存本次请求已注册的序列。
         var seriesByRawLabels = new Dictionary<(string? Name, string? Labels), PromqlSeries>();
+        Dictionary<string, string>? projectedMetricLookup = null;
         // 限制一次 DuckDB 聚合覆盖的桶数，长区间仍按原步长取完所有点。
         var batchTicks = Math.Min(step.Ticks, long.MaxValue / RangeBucketsPerBatch) * RangeBucketsPerBatch;
         for (var batchFrom = from; batchFrom < to;)
@@ -179,10 +180,22 @@ public class PromqlExecutor : IPromqlExecutor
                         lastBucket = bucket;
                     }
 
-                    if (plan.ProjectsLabels)
+                    if (plan.ProjectedLabelNames is { } projectedLabels)
                     {
-                        var (metric, value) = ReadSample(reader, plan, firstLabelColumn: 1);
-                        AppendRangePoint(result, seriesByMetric, metric, stamp, value);
+                        var metric = projectedMetricLookup ?? new Dictionary<string, string>();
+                        ReadProjectedLabels(reader, projectedLabels, metric, firstLabelColumn: 1);
+                        var projectedSeries = AppendRangePoint(result, seriesByMetric, metric, stamp, ReadValue(reader));
+                        if (ReferenceEquals(projectedSeries.Metric, metric))
+                        {
+                            // 新序列接管字典，此后它也是分组索引的键。
+                            projectedMetricLookup = null;
+                        }
+                        else
+                        {
+                            metric.Clear();
+                            projectedMetricLookup = metric;
+                        }
+
                         continue;
                     }
 
@@ -266,16 +279,22 @@ public class PromqlExecutor : IPromqlExecutor
         return series;
     }
 
-    private static (Dictionary<string, string> Metric, double Value) ReadSample(DbDataReader reader, PromqlSqlPlan plan, int firstLabelColumn = 0)
+    private static (Dictionary<string, string> Metric, double Value) ReadSample(DbDataReader reader, PromqlSqlPlan plan)
     {
         var value = ReadValue(reader);
         if (plan.ProjectedLabelNames is not { } projectedLabels)
         {
-            return (DecodeRawMetric(ReadRawSeriesKey(reader, plan.HasMetricName, firstLabelColumn)), value);
+            return (DecodeRawMetric(ReadRawSeriesKey(reader, plan.HasMetricName, firstLabelColumn: 0)), value);
         }
 
-        // 读取计划中的标签名，保留大小写和与物理列同名的标签。
         var metric = new Dictionary<string, string>();
+        ReadProjectedLabels(reader, projectedLabels, metric, firstLabelColumn: 0);
+        return (metric, value);
+    }
+
+    private static void ReadProjectedLabels(DbDataReader reader, IReadOnlyList<string> projectedLabels, Dictionary<string, string> metric, int firstLabelColumn)
+    {
+        // 读取计划中的标签名，保留大小写和与物理列同名的标签。
         for (var i = 0; i < projectedLabels.Count; i++)
         {
             if (reader.GetValue(firstLabelColumn + i) is string labelValue)
@@ -283,8 +302,6 @@ public class PromqlExecutor : IPromqlExecutor
                 metric[projectedLabels[i]] = labelValue;
             }
         }
-
-        return (metric, value);
     }
 
     private static double ReadValue(DbDataReader reader)

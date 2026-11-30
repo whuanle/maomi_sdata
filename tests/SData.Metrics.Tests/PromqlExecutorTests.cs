@@ -1288,6 +1288,48 @@ public class PromqlExecutorTests : IDisposable
     private long QueryCount() => _connectionManager.Snapshot.Histograms
         .Single(histogram => histogram.Name == "sdata_store_query_lock_wait_seconds").Count;
 
+    [Theory]
+    [InlineData("sum by (Host, host, bucket, value, optional)(projected_reuse)")]
+    [InlineData("sum by (Host, host, bucket, value, optional)(max by (Host, host, bucket, value, optional)(projected_reuse))")]
+    public async Task RangeSeries_ReusesProjectedLabelsWithoutChangingTheirIdentity(string expression)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddSeconds(129.5);
+        var step = TimeSpan.FromSeconds(1);
+        const string missing = """{"Host":"EDGE","host":"edge","bucket":"west","value":"entry"}""";
+        const string empty = """{"Host":"EDGE","host":"edge","bucket":"west","value":"entry","optional":""}""";
+        const string lowercase = """{"Host":"edge","host":"edge","bucket":"west","value":"entry"}""";
+        Insert("projected_reuse", from, 1, missing);
+        Insert("projected_reuse", from.AddSeconds(1), 2, empty);
+        Insert("projected_reuse", from.AddSeconds(2), 3, lowercase);
+        Insert("projected_reuse", from.AddSeconds(3), 4, missing);
+        Insert("projected_reuse", from.AddSeconds(127), 5, empty);
+        Insert("projected_reuse", from.AddSeconds(128), 6, missing);
+        Insert("projected_reuse", from.AddSeconds(129), 7, lowercase);
+        var before = QueryCount();
+
+        var result = await _executor.ExecuteAsync(expression, from, to, step);
+
+        Assert.Equal(2, QueryCount() - before);
+        Assert.Equal(3, result.Result.Count);
+        Assert.Equal(["EDGE", "EDGE", "edge"], result.Result.Select(series => series.Metric["Host"]));
+        Assert.Equal([null, "", null], result.Result.Select(series => series.Metric.GetValueOrDefault("optional")));
+        Assert.All(result.Result, series =>
+        {
+            Assert.Equal("edge", series.Metric["host"]);
+            Assert.Equal("west", series.Metric["bucket"]);
+            Assert.Equal("entry", series.Metric["value"]);
+        });
+        Assert.Equal([(from.AddMilliseconds(999), 1d), (from.AddMilliseconds(3999), 4d), (from.AddMilliseconds(128999), 6d)], result.Result[0].Values);
+        Assert.Equal([(from.AddMilliseconds(1999), 2d), (from.AddMilliseconds(127999), 5d)], result.Result[1].Values);
+        Assert.Equal([(from.AddMilliseconds(2999), 3d), (to.AddMilliseconds(-1), 7d)], result.Result[2].Values);
+
+        result.Result[0].Metric["Host"] = "changed";
+        var repeated = await _executor.ExecuteAsync(expression, from, to, step);
+        Assert.Equal("EDGE", repeated.Result[0].Metric["Host"]);
+        Assert.Equal(result.Result[0].Values, repeated.Result[0].Values);
+    }
+
     [Fact]
     public async Task LabelMatchers_TreatHistoricalNonObjectsAndInvalidJsonAsAbsent()
     {

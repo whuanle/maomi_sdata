@@ -487,7 +487,5 @@ public sealed record PromqlSqlPlan(string Sql, IReadOnlyList<DuckDBParameter> Pa
     /// </summary>
     internal IReadOnlyList<string>? ProjectedLabelNames { get; init; }
 
-    internal bool ProjectsLabels => ProjectedLabelNames != null;
-
     internal bool HasMetricName { get; init; }
 }

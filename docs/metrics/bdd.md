@@ -194,6 +194,13 @@ Feature: 指标查询
     And 不符合精度要求或未指定 rate 回看窗口的请求沿用逐桶路径
     And 对 count 等整数结果继续求和时，即时和范围接口都返回可用数值
 
+  @METRICS-PROM24 @auto:xunit
+  Scenario: PromQL 范围分组跨批次复用响应序列
+    Given 同一组投影标签跨多个时间桶重复出现，另有仅大小写或缺失标签不同的组
+    When 返回单层或嵌套 by 的范围查询结果
+    Then 各点按首次出现顺序归入对应序列，标签为空和缺失保持可区分
+    And 多次请求分别持有各自的标签和点
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列
