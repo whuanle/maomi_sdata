@@ -168,6 +168,12 @@ Feature: 系统设置
     When 为同一渠道类型新建另一个不同名称的实例
     Then 两个实例具有独立配置和启停状态且同类型重名保存被拒绝
 
+  @SET-S56 @auto:xunit
+  Scenario: 同进程的业务 ID 按工作节点生成
+    Given 同一进程配置了多个雪花 ID 生成实例
+    When 同节点实例并发生成 ID，同时其他节点也生成 ID
+    Then 每个 ID 保留所属的节点编号，同一节点的 ID 无重复
+
   @SET-S25 @manual
   Scenario: 管理员配置十一类通知渠道
     Given 管理员打开通知渠道页签

@@ -36,13 +36,14 @@ namespace SData.Store.Tests;
 
         _systemOptions = new SystemOptions();
         _systemOptions.DuckDb.Path = "rum-test.duckdb";
-        _systemOptions.DuckDb.Threads = 2;
+
 
         _connectionManager = new DuckDbConnectionManager(_systemOptions, NullLogger<DuckDbConnectionManager>.Instance);
-        _connectionManager.InitializeAsync().GetAwaiter().GetResult();
+        _connectionManager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
 
-        _buffer = new IngestBuffer(_systemOptions);
-        _writer = new IngestWriterService(_buffer, _connectionManager, SystemSettingsProvider.FileOnly(_systemOptions), new SData.Infra.Services.DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+        var tuning = new StoreTestTuning();
+        _buffer = new IngestBuffer(tuning);
+        _writer = tuning.CreateWriter(_buffer, _connectionManager);
         _beaconService = new RumBeaconService(_buffer, originPolicy: new RumTestOriginPolicy());
     }
 
@@ -114,8 +115,7 @@ namespace SData.Store.Tests;
     public async Task Beacon_BufferFull_ReturnsBufferFull()
     {
         var options = new SystemOptions();
-        options.Ingest.BufferCapacity = 1;
-        var tinyBuffer = new IngestBuffer(options);
+        var tinyBuffer = new IngestBuffer(new StoreTestTuning { BufferCapacity = 1 });
         var service = new RumBeaconService(tinyBuffer, originPolicy: new RumTestOriginPolicy());
 
         const string json = """

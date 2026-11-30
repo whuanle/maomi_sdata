@@ -80,7 +80,7 @@ public class RumOriginPolicyTests : IDisposable
     [Fact]
     public async Task DeniedBeaconNeverEnqueuesAndConfigUsesSavedRates()
     {
-        var buffer = new IngestBuffer(new SystemOptions());
+        var buffer = new IngestBuffer(new StoreTestTuning());
         var service = new RumBeaconService(buffer, scopeFactory: _services.GetRequiredService<IServiceScopeFactory>(), originPolicy: _policy);
         var body = Encoding.UTF8.GetBytes("""{"projectKey":"rum_demo","sessionId":"test","events":[{"type":"click"}]}""");
         Assert.Equal(RumIngestStatus.Forbidden, await service.IngestAsync(body, null, "https://evil.test"));
