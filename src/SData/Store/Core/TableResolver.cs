@@ -10,7 +10,7 @@ namespace SData.Store.Core;
 /// 默认表解析器（契约 C2，统一查询管线的唯一表解析真相源）：
 /// 本地 = GetDayTables 现存天表；冷层 = 台账内存镜像（ColdLedgerCache，零 SQLite 往返）窗内分片 →
 /// 缓存命中返回本地缓存路径，未命中 S3 直读（并 fire-and-forget 后台预热）/ 本地冷存绝对路径直读；
-/// 双写并存分片（本地+S3 两行台账）本地优先收录、S3 副本跳过（按 ShardName 去重，防重复扫描）；
+/// 双写分片优先读取本地，缺盘时选取当前 S3 路由下台账匹配的副本（单分片只读一次）；
 /// 台账为空时兜底：S3 配置存在先经 glob() 验存、命中才输出域级通配（手工放置对象场景；
 /// 零命中/验存失败 fail-open 跳过冷层——read_parquet 对零命中通配在 prepare 阶段抛 IO Error，
 /// 会把本地天表可查的搜索整体打成 500；同域、同生效路由版本合并探测并缓存结果），
@@ -117,67 +117,120 @@ public sealed class TableResolver : ITableResolver
     }
 
     /// <summary>
-    /// 台账镜像驱动的窗内逐分片冷层路径。小时对象按 UTC 小时筛选，旧对象沿用台账日期。
-    /// 双写并存时先收录本地键；完成时间和词项裁剪后才查缓存或预热 S3 对象.
+    /// 台账镜像驱动的窗内逐分片冷层路径：小时分片按 UTC 小时相交筛选，旧对象沿用台账日期。
+    /// 双写分片保留本地优先；同批次同日期且行数相符的有效 S3 副本可补缺盘。
+    /// 完成分片和时间裁剪后才查询获选 S3 对象的缓存，未命中时直读并预热.
     /// </summary>
     private async Task<List<string>> ResolveColdFilesAsync(DataDomain domain, IReadOnlyList<ColdLedgerCache.ShardEntry> ledger, DuckDbConnectionManager.S3Route? s3Route, DateTimeOffset from, DateTimeOffset to, string? searchKeyword, CancellationToken cancellationToken)
     {
-        bool InWindow(ColdLedgerCache.ShardEntry entry) => entry.RowCount > 0 && entry.Overlaps(from, to);
-
-        var resolved = new HashSet<string>(StringComparer.Ordinal);
-        var entries = new List<(string ShardName, string ObjectKey)>();
-        foreach (var entry in ledger)
+        if (ledger.Count == 0)
         {
-            if (InWindow(entry) && !entry.ObjectKey.StartsWith("s3://", StringComparison.Ordinal))
-            {
-                entries.Add((entry.ShardName, entry.ObjectKey));
-                resolved.Add(entry.ShardName);
-            }
+            return [];
         }
 
+        var entries = new List<(ColdLedgerCache.ShardEntry Shard, string Path)>();
         foreach (var entry in ledger)
         {
-            if (s3Route is null || !InWindow(entry) || !s3Route.ContainsObject(entry.ObjectKey) ||
-                (entry.S3EndpointKey is not null && entry.S3EndpointKey != s3Route.EndpointKey) || !resolved.Add(entry.ShardName))
+            if (!InQueryWindow(entry, from, to) || entry.ObjectKey.StartsWith("s3://", StringComparison.Ordinal))
             {
                 continue;
             }
 
-            entries.Add((entry.ShardName, entry.ObjectKey));
+            entries.Add((entry, entry.ObjectKey));
         }
 
-        if (entries.Count > 0 && !string.IsNullOrWhiteSpace(searchKeyword))
+        var contentRoot = AppConst.GetPath();
+        if (s3Route is not null)
+        {
+            SelectS3Replicas(entries, ledger, s3Route, contentRoot, from, to);
+        }
+
+        if (entries.Count != 0 && !string.IsNullOrWhiteSpace(searchKeyword))
         {
             entries = await PruneByTermIndexAsync(domain, entries, searchKeyword, cancellationToken);
         }
 
         var paths = new List<string>(entries.Count);
-        foreach (var (_, objectKey) in entries)
+        foreach (var (_, path) in entries)
         {
-            if (!objectKey.StartsWith("s3://", StringComparison.Ordinal))
+            if (s3Route is null || !s3Route.ContainsObject(path))
             {
-                // 本地冷存对象：直读绝对路径，不进缓存（本地磁盘已是最终介质）
-                paths.Add(Path.Combine(AppConst.GetPath(), objectKey));
+                paths.Add(Path.Combine(contentRoot, path));
                 continue;
             }
 
-            // S3 对象按端点路由取缓存或直读 + fire-and-forget 后台预热（本轮直读，下轮命中本地）
-            var cached = _coldCache.TryGetLocalPath(objectKey, s3Route!.Endpoint);
-            paths.Add(cached ?? objectKey);
-            if (cached == null)
+            var cached = _coldCache.TryGetLocalPath(path, s3Route.Endpoint);
+            paths.Add(cached ?? path);
+            if (cached is null)
             {
-                _coldCache.Warm(objectKey, s3Route!.Endpoint);
+                _coldCache.Warm(path, s3Route.Endpoint);
             }
         }
 
         return paths;
     }
 
+    private static bool InQueryWindow(ColdLedgerCache.ShardEntry entry, DateTimeOffset from, DateTimeOffset to)
+        => entry.RowCount > 0 && entry.Overlaps(from, to);
+
+    private static void SelectS3Replicas(List<(ColdLedgerCache.ShardEntry Shard, string Path)> entries, IReadOnlyList<ColdLedgerCache.ShardEntry> ledger, DuckDbConnectionManager.S3Route s3Route, string contentRoot, DateTimeOffset from, DateTimeOffset to)
+    {
+        Dictionary<string, int?>? selected = null;
+        foreach (var entry in ledger)
+        {
+            if (!InQueryWindow(entry, from, to) || !s3Route.ContainsObject(entry.ObjectKey) ||
+                (entry.S3EndpointKey is not null && entry.S3EndpointKey != s3Route.EndpointKey))
+            {
+                continue;
+            }
+
+            selected ??= IndexLocalShards(entries);
+            if (selected.TryGetValue(entry.ShardName, out var localIndex))
+            {
+                if (localIndex is not int index)
+                {
+                    continue;
+                }
+
+                var local = entries[index];
+                if (local.Shard.Day != entry.Day || local.Shard.RowCount != entry.RowCount)
+                {
+                    continue;
+                }
+
+                var localPath = Path.Combine(contentRoot, local.Path);
+                entries[index] = File.Exists(localPath) ? (local.Shard, localPath) : (entry, entry.ObjectKey);
+            }
+            else
+            {
+                entries.Add((entry, entry.ObjectKey));
+            }
+
+            selected[entry.ShardName] = null;
+        }
+    }
+
+    private static Dictionary<string, int?> IndexLocalShards(List<(ColdLedgerCache.ShardEntry Shard, string Path)> entries)
+    {
+        var selected = new Dictionary<string, int?>(entries.Count, StringComparer.Ordinal);
+        for (var index = 0; index < entries.Count; index++)
+        {
+            var shardName = entries[index].Shard.ShardName;
+            if (!selected.TryAdd(shardName, index))
+            {
+                // 多个本地条目同名时保留既有路径，避免猜测要替换哪个副本。
+                selected[shardName] = null;
+            }
+        }
+
+        return selected;
+    }
+
     /// <summary>
     /// 词项索引候选分片裁剪：保留「词项全部存在」的分片；无索引镜像的分片保守保留；
     /// idx 文件用显式列表（仅查询窗内有镜像的分片），不扫全域通配.
     /// </summary>
-    private async Task<List<(string ShardName, string ObjectKey)>> PruneByTermIndexAsync(DataDomain domain, List<(string ShardName, string ObjectKey)> entries, string keyword, CancellationToken cancellationToken)
+    private async Task<List<(ColdLedgerCache.ShardEntry Shard, string Path)>> PruneByTermIndexAsync(DataDomain domain, List<(ColdLedgerCache.ShardEntry Shard, string Path)> entries, string keyword, CancellationToken cancellationToken)
     {
         var (asciiTokens, cjkBigrams) = ColdTermIndex.ExtractTerms(keyword);
         if (asciiTokens.Count == 0 && cjkBigrams.Count == 0)
@@ -187,7 +240,7 @@ public sealed class TableResolver : ITableResolver
 
         var folder = ArchiveService.DomainName(domain);
         var indexed = entries
-            .Where(entry => File.Exists(ColdTermIndex.LocalMirrorPath(folder, entry.ShardName)))
+            .Where(entry => File.Exists(ColdTermIndex.LocalMirrorPath(folder, entry.Shard.ShardName)))
             .ToList();
         if (indexed.Count == 0)
         {
@@ -195,7 +248,7 @@ public sealed class TableResolver : ITableResolver
         }
 
         var idxFiles = indexed
-            .Select(entry => ColdTermIndex.LocalMirrorPath(folder, entry.ShardName).Replace('\\', '/'))
+            .Select(entry => ColdTermIndex.LocalMirrorPath(folder, entry.Shard.ShardName).Replace('\\', '/'))
             .ToList();
         var (sql, parameters) = ColdTermIndex.CandidateShardsSql(idxFiles, asciiTokens, cjkBigrams);
         var candidates = await _connectionManager.QueryAsync(sql, parameters, async reader =>
@@ -213,9 +266,9 @@ public sealed class TableResolver : ITableResolver
             return shards;
         }, cancellationToken);
 
-        var indexedShards = indexed.Select(entry => entry.ShardName).ToHashSet(StringComparer.Ordinal);
+        var indexedShards = indexed.Select(entry => entry.Shard.ShardName).ToHashSet(StringComparer.Ordinal);
         return entries
-            .Where(entry => !indexedShards.Contains(entry.ShardName) || candidates.Contains(entry.ShardName))
+            .Where(entry => !indexedShards.Contains(entry.Shard.ShardName) || candidates.Contains(entry.Shard.ShardName))
             .ToList();
     }
 
