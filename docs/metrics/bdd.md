@@ -35,6 +35,14 @@ Feature: 指标查询
     Then 返回同时满足全部条件的序列，嵌套字段与数组元素不命中
     And 空字符串值只命中实际存在的空字符串标签
 
+  @METRICS-SERIES3 @auto:xunit
+  Scenario: 同一组顶层标签跨冷热来源合并为一个序列
+    Given 热表、冷归档或小时汇总用不同属性顺序保存了同一组标签
+    When 按指标名、标签和时间范围查询序列
+    Then 每个时间桶对同一组标签只返回一个值
+    And 小时平均值按样本数加权，明细 p95 使用所有原始样本
+    And 标签值和 JSON 类型不同的序列保持独立
+
   @METRICS-PROM1 @auto:xunit
   Scenario: PromQL rate 端到端（Prometheus 兼容）
     Given counter 三样本 (100,200,400) 跨 300 秒写入 metrics 天表
