@@ -25,9 +25,16 @@ using Xunit;
 
 namespace SData.Ingest.Tests;
 
+// OTel 订阅进程内的 HTTP 活动。单独运行这组夹具，保持检查范围为测试自身的活动。
+[CollectionDefinition("self-telemetry-host", DisableParallelization = true)]
+public sealed class SelfTelemetryHostCollection
+{
+}
+
 /// <summary>
 /// 固定本地遥测不依赖外部出口.
 /// </summary>
+[Collection("self-telemetry-host")]
 public class SelfTelemetryTests
 {
     [Theory]
@@ -162,13 +169,14 @@ public class SelfTelemetryTests
         Directory.CreateDirectory(directory);
         var options = new SData.Infra.Configuration.SystemOptions();
         options.DuckDb.Path = Path.Combine(directory, "self.duckdb");
-        options.DuckDb.Threads = 2;
-        options.Ingest.FlushIntervalMs = 10;
+        var tuning = new TuningState();
+        tuning.ApplyBufferAdjustment(new BufferAdjustment(tuning.BufferCapacity, tuning.BufferByteBudgetBytes, tuning.BatchSize, 50, "test"));
         var logger = Microsoft.Extensions.Logging.Abstractions.NullLogger<DuckDbConnectionManager>.Instance;
         await using var connection = new DuckDbConnectionManager(options, logger);
-        await connection.InitializeAsync();
-        var buffer = new IngestBuffer(options);
-        using var writer = new IngestWriterService(buffer, connection, SystemSettingsProvider.FileOnly(options), new DefaultIdProvider(1),
+        await connection.InitializeAsync(threads: 2);
+        var buffer = new IngestBuffer(tuning);
+        var ids = new DefaultIdProvider(1);
+        using var writer = new IngestWriterService(buffer, connection, tuning, new ResourceInterner(ids), ids,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<IngestWriterService>.Instance);
         await writer.StartAsync(CancellationToken.None);
         using var tracer = Sdk.CreateTracerProviderBuilder().AddSource("local-store-test")

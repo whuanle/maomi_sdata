@@ -12,17 +12,7 @@ namespace SData.Monitor.Handlers;
 /// </summary>
 public class QueryOverviewCommandHandler : IRequestHandler<QueryOverviewCommand, OverviewResponse>
 {
-    private static readonly TimeSpan TodayRowsCacheTtl = TimeSpan.FromSeconds(5);
-    private static readonly (string Prefix, string Name, string StatsKey)[] Domains =
-    {
-        (TimeTables.LogsPrefix, "logs", "log"),
-        (TimeTables.TracesPrefix, "traces", "trace"),
-        (TimeTables.MetricsPrefix, "metrics", "metric"),
-        (TimeTables.IotPrefix, "iot", "telemetry"),
-        (TimeTables.RumEventPrefix, "rum_event", "rumevent"),
-        (TimeTables.RumSessionPrefix, "rum_session", "rumsession"),
-        (TimeTables.RumReplayPrefix, "rum_replay", "rumreplay"),
-    };
+    private static readonly string[] DomainPrefixes = OverviewTodayRowsCache.Domains.Select(domain => domain.Prefix).ToArray();
 
     private readonly IIngestBuffer _buffer;
     private readonly IStoreInfo _storeInfo;
@@ -30,10 +20,7 @@ public class QueryOverviewCommandHandler : IRequestHandler<QueryOverviewCommand,
     private readonly ISystemSettingsProvider _settings;
     private readonly IStorageMetrics _metrics;
     private readonly DuckDbConnectionManager _duckDb;
-    private readonly SemaphoreSlim _todayRowsCacheLock = new(1, 1);
-    private DateTimeOffset _todayRowsCacheDate;
-    private DateTimeOffset _todayRowsCacheExpiresAt;
-    private IReadOnlyDictionary<string, long>? _todayRowsCache;
+    private readonly OverviewTodayRowsCache _todayRowsCache;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="QueryOverviewCommandHandler"/> class.
@@ -42,7 +29,10 @@ public class QueryOverviewCommandHandler : IRequestHandler<QueryOverviewCommand,
     /// <param name="storeInfo">存储信息.</param>
     /// <param name="systemOptions">系统配置.</param>
     /// <param name="settings">有效运行配置.</param>
-    public QueryOverviewCommandHandler(IIngestBuffer buffer, IStoreInfo storeInfo, SystemOptions systemOptions, ISystemSettingsProvider settings, IStorageMetrics metrics, DuckDbConnectionManager duckDb)
+    /// <param name="metrics">后台存储采样.</param>
+    /// <param name="duckDb">DuckDB 实际运行状态.</param>
+    /// <param name="todayRowsCache">进程共享的总览行数缓存.</param>
+    public QueryOverviewCommandHandler(IIngestBuffer buffer, IStoreInfo storeInfo, SystemOptions systemOptions, ISystemSettingsProvider settings, IStorageMetrics metrics, DuckDbConnectionManager duckDb, OverviewTodayRowsCache todayRowsCache)
     {
         _buffer = buffer;
         _storeInfo = storeInfo;
@@ -50,6 +40,7 @@ public class QueryOverviewCommandHandler : IRequestHandler<QueryOverviewCommand,
         _settings = settings;
         _metrics = metrics;
         _duckDb = duckDb;
+        _todayRowsCache = todayRowsCache;
     }
 
     /// <inheritdoc/>
@@ -82,15 +73,12 @@ public class QueryOverviewCommandHandler : IRequestHandler<QueryOverviewCommand,
 
         var stats = _buffer.GetStats();
         response.BufferedRecords = stats.Buffered.Values.DefaultIfEmpty(0).Max();
-        var today = DateTimeOffset.UtcNow;
-
-        // 一次性批量统计各域今日行数：原先每域各占一次查询门 + 克隆一次连接，这里合并为单条 UNION ALL
-        var todayTables = new List<(string Name, string TableName)>(Domains.Length);
-        foreach (var (prefix, name, statsKey) in Domains)
+        var tableCounts = _storeInfo.CountTablesByPrefix(DomainPrefixes);
+        var domains = OverviewTodayRowsCache.Domains;
+        for (var i = 0; i < domains.Count; i++)
         {
-            var tables = _storeInfo.GetTableNames(prefix);
-            response.TableCounts[name] = tables.Count;
-            todayTables.Add((name, TimeTables.Name(prefix, today)));
+            var (_, name, statsKey) = domains[i];
+            response.TableCounts[name] = tableCounts[i];
 
             // 缓冲统计键为 IngestKind 枚举小写（log/trace/metric/telemetry/rumevent/rumsession/rumreplay）
             response.Channels.Add(new OverviewChannel
@@ -102,51 +90,13 @@ public class QueryOverviewCommandHandler : IRequestHandler<QueryOverviewCommand,
             });
         }
 
-        var todayRows = await GetTodayRowsAsync(todayTables, today, cancellationToken);
+        var todayRows = await _todayRowsCache.GetAsync(cancellationToken);
         foreach (var (name, rows) in todayRows)
         {
             response.TodayRows[name] = rows;
         }
 
         return response;
-    }
-
-    private async Task<IReadOnlyDictionary<string, long>> GetTodayRowsAsync(
-        IReadOnlyList<(string Name, string TableName)> todayTables,
-        DateTimeOffset today,
-        CancellationToken cancellationToken)
-    {
-        var date = today.UtcDateTime.Date;
-        var now = DateTimeOffset.UtcNow;
-        if (_todayRowsCache != null
-            && _todayRowsCacheDate.UtcDateTime.Date == date
-            && _todayRowsCacheExpiresAt > now)
-        {
-            return _todayRowsCache;
-        }
-
-        await _todayRowsCacheLock.WaitAsync(cancellationToken);
-        try
-        {
-            now = DateTimeOffset.UtcNow;
-            if (_todayRowsCache != null
-                && _todayRowsCacheDate.UtcDateTime.Date == date
-                && _todayRowsCacheExpiresAt > now)
-            {
-                return _todayRowsCache;
-            }
-
-            var result = await _storeInfo.CountTablesAsync(todayTables, cancellationToken);
-            var snapshot = new Dictionary<string, long>(result, StringComparer.Ordinal);
-            _todayRowsCache = snapshot;
-            _todayRowsCacheDate = today;
-            _todayRowsCacheExpiresAt = now + TodayRowsCacheTtl;
-            return snapshot;
-        }
-        finally
-        {
-            _todayRowsCacheLock.Release();
-        }
     }
 
     private OverviewStorage BuildStorage()

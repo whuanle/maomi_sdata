@@ -17,6 +17,7 @@ public class PromqlParserTests
     [InlineData("node_cpu_seconds_total")]
     [InlineData("_private:rate5m")]
     [InlineData("up{job=\"node\"}")]
+    [InlineData(" up{job=\"node\"} \t\n")]
     [InlineData("up{job=\"node\",instance!=\"localhost:9100\"}")]
     [InlineData("up{job=~\"node|gateway\",env!~\"prod.*\"}")]
     [InlineData("rate(http_requests_total[5m])")]
@@ -88,12 +89,113 @@ public class PromqlParserTests
         Assert.Equal("!~", node.Matchers[3].Operator);
     }
 
+    [Theory]
+    [InlineData("\"plain-é\"", "plain-é")]
+    [InlineData("\"\"", "")]
+    [InlineData("\"\\a\\b\\f\\n\\r\\t\\v\"", "\a\b\f\n\r\t\v")]
+    [InlineData("'a\\'b\"c\\\\d'", "a'b\"c\\d")]
+    [InlineData("\"a\\\"b'c\\\\d\"", "a\"b'c\\d")]
+    [InlineData("\"\\101\\x42\\u0043\\U0001F600\"", "ABC😀")]
+    [InlineData("\"\\xE4\\270\\xAD\\360\\x9F\\230\\x80\"", "中😀")]
+    [InlineData("\"a\\000b\"", "a\0b")]
+    [InlineData("`a\\n'\"b\r\nc`", "a\\n'\"b\r\nc")]
+    public void StringLiteral_DecodesPromqlEscapes(string literal, string expected)
+    {
+        var selector = Assert.IsType<PromqlVectorSelector>(Parse($"m{{host={literal}}}"));
+
+        Assert.Equal(expected, Assert.Single(selector.Matchers).Value);
+    }
+
+    [Theory]
+    [InlineData("\"x\\q\"", 9, "转义")]
+    [InlineData("\"x\\d\"", 9, "转义")]
+    [InlineData("\"x\\x4\"", 9, "转义")]
+    [InlineData("\"x\\400\"", 9, "转义")]
+    [InlineData("\"x\\uD800\"", 9, "转义")]
+    [InlineData("\"x\\U00110000\"", 9, "转义")]
+    [InlineData("\"x\\UFFFFFFFF\"", 9, "转义")]
+    [InlineData("\"x\\xE4\\xB8\"", 9, "UTF-8")]
+    [InlineData("\"x\\xFF\"", 9, "UTF-8")]
+    [InlineData("'x\\\"'", 9, "转义")]
+    [InlineData("\"a\nb\"", 9, "未闭合")]
+    [InlineData("`unclosed", 7, "未闭合")]
+    public void StringLiteral_InvalidInputReportsLocation(string literal, int position, string message)
+    {
+        var error = Assert.Throws<PromqlParseException>(() => Parse($"m{{host={literal}}}"));
+
+        Assert.Equal(position, error.Position);
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Parse_Offset_PreservedOnSelector()
     {
         var node = Assert.IsType<PromqlVectorSelector>(Parse("up offset 10m"));
         Assert.Equal(TimeSpan.FromMinutes(10), node.Offset);
         Assert.Null(node.Range);
+    }
+
+    [Theory]
+    [InlineData("2.5ms", 25_000L)]
+    [InlineData("100e-3s", 1_000_000L)]
+    [InlineData("1.25d", 1_080_000_000_000L)]
+    [InlineData("1y", 315_360_000_000_000L)]
+    [InlineData(".0003ms", 3L)]
+    [InlineData("0.00009ms", 0L)]
+    [InlineData("922337203685477.5807ms", long.MaxValue)]
+    public void DurationBoundaries_ConvertsRangeAndOffsetToExactTicks(string duration, long expected)
+    {
+        var selector = Assert.IsType<PromqlVectorSelector>(Parse($"up[{duration}] offset {duration}"));
+
+        Assert.Equal(expected, selector.Range!.Value.Ticks);
+        Assert.Equal(expected, selector.Offset!.Value.Ticks);
+    }
+
+    [Theory]
+    [InlineData("up[922337203685477.5808ms]", 3)]
+    [InlineData("up[1e500s]", 3)]
+    [InlineData("up[1..2s]", 3)]
+    [InlineData("up offset 100000000000y", 10)]
+    [InlineData("up offset 1e45w", 10)]
+    public void DurationBoundaries_InvalidValuesReturnLocatedParseError(string expression, int position)
+    {
+        var error = Assert.Throws<PromqlParseException>(() => Parse(expression));
+
+        Assert.Equal(position, error.Position);
+        Assert.Contains("时长", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("topk(1.9,up)", 1)]
+    [InlineData("bottomk(2e0,up)", 2)]
+    [InlineData("topk(2147483647.125,up)", int.MaxValue)]
+    [InlineData("bottomk(0,up)", 0)]
+    public void Parse_RankingCount_PreservesTruncation(string expression, int expected)
+    {
+        var aggregate = Assert.IsType<PromqlAggregate>(Parse(expression));
+
+        Assert.Equal(expected, aggregate.Param);
+    }
+
+    [Theory]
+    [InlineData("up extra", 3, "多余内容")]
+    [InlineData("up,other", 2, "多余内容")]
+    [InlineData("up)", 2, "多余内容")]
+    [InlineData("up offset 1s offset 2s", 13, "多余内容")]
+    [InlineData("rate(up[5m]) extra", 13, "多余内容")]
+    [InlineData("topk(2147483648,up)", 5, "数量参数无效")]
+    [InlineData("bottomk(1e400,up)", 8, "数量参数无效")]
+    [InlineData("topk(3..5,up)", 5, "数量参数无效")]
+    [InlineData("sum(2,up)", 4, "仅 topk/bottomk 支持数量参数")]
+    [InlineData("max by (host)(2,up)", 14, "仅 topk/bottomk 支持数量参数")]
+    [InlineData("1..2", 0, "数值无效")]
+    [InlineData("1e400", 0, "数值无效")]
+    public void Parse_InvalidTailOrNumericArgument_ReturnsLocatedError(string expression, int position, string message)
+    {
+        var error = Assert.Throws<PromqlParseException>(() => Parse(expression));
+
+        Assert.Equal(position, error.Position);
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
     }
 
     // ---------- 非法表达式拒绝 ----------
