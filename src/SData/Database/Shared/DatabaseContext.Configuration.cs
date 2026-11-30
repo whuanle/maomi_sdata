@@ -9,6 +9,8 @@ namespace SData.Database;
 /// </summary>
 public partial class DatabaseContext
 {
+    internal const string ColdArchiveBatchLookupIndexName = "IX_ColdArchives_Domain_lookup_batch_id";
+
     private void ConfigureAudit(ModelBuilder modelBuilder)
     {
         // 软删除全局过滤器
@@ -180,5 +182,9 @@ public partial class DatabaseContext
             e.Property(x => x.Name).HasMaxLength(64).IsRequired();
             e.Property(x => x.DomainsJson);
         });
+
+        modelBuilder.Entity<ColdArchiveEntity>()
+            .HasIndex(x => new { x.Domain, x.LookupBatchId })
+            .HasDatabaseName(ColdArchiveBatchLookupIndexName);
     }
 }

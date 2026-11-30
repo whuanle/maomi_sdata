@@ -6,6 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using SData.Database;
 using SData.Database.Entities;
+using SData.Database.Sqlite;
 using SData.Infra;
 using SData.Infra.Configuration;
 using SData.Settings.Services;
@@ -183,6 +184,50 @@ public sealed class ArchiveSweepIsolationTests
         Assert.Equal(0, await fixture.Archive.RunOnceAsync(default));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StandardBatchLookupRecoversHistoricalRowAcrossDates(bool ambiguous)
+    {
+        await using var fixture = new ArchiveFixture();
+        await fixture.AddMetricAsync(Day, 42);
+        var frozen = await fixture.FreezeMetricsAsync(Day);
+        var batch = TimeTables.ArchiveId(frozen);
+        var otherDay = Day.AddDays(-1);
+        var prefix = ambiguous ? $"data/cold/metrics/{Guid.NewGuid():N}" : "data/cold/metrics";
+        var olderKey = await fixture.AddLedgerRowAsync(otherDay, $"{prefix}/{batch}/imported/{otherDay:yyyyMMdd}.parquet");
+        var logsKey = await fixture.AddLedgerRowAsync(Day, $"data/cold/logs/{batch}/{Day:yyyyMMdd}.parquet", "logs");
+        await fixture.ReconcileHistoricalLedgerAsync();
+
+        Assert.Equal(1, await fixture.Archive.RunOnceAsync(default));
+
+        Assert.Equal(olderKey, Assert.Single(await fixture.Ledger.GetAsync("metrics")).ObjectKey);
+        Assert.Equal(logsKey, Assert.Single(await fixture.Ledger.GetAsync("logs")).ObjectKey);
+        Assert.Empty(fixture.Manager.GetManagedTables(TimeTables.MetricsPrefix));
+        Assert.Equal(0, await fixture.Archive.RunOnceAsync(default));
+    }
+
+    [Fact]
+    public async Task ManuallyRestoredNonstandardBatchKeepsHistoricalLedgerLookup()
+    {
+        await using var fixture = new ArchiveFixture();
+        var restored = $"metrics_archive_recovered_{Day:yyyyMMdd}";
+        var otherDay = Day.AddDays(-1);
+        var key = await fixture.AddLedgerRowAsync(otherDay, $"data/cold/metrics/recovered/{otherDay:yyyyMMdd}.parquet");
+        await fixture.Manager.ExecuteWriteAsync($"CREATE TABLE {restored} AS SELECT 42 AS value");
+        await fixture.Manager.DisposeAsync();
+        await using var restarted = new DuckDbConnectionManager(fixture.Options, NullLogger<DuckDbConnectionManager>.Instance);
+        await restarted.InitializeAsync(threads: 2);
+        using var archive = fixture.CreateArchive(restarted);
+        Assert.Contains(restored, restarted.GetManagedTables(TimeTables.MetricsPrefix));
+
+        Assert.Equal(1, await archive.RunOnceAsync(default));
+
+        Assert.Empty(restarted.GetManagedTables(TimeTables.MetricsPrefix));
+        Assert.Equal(key, Assert.Single(await fixture.Ledger.GetAsync("metrics")).ObjectKey);
+        Assert.Equal(0, await archive.RunOnceAsync(default));
+    }
+
     private sealed class LedgerReads : DbCommandInterceptor
     {
         private int _fullReadCount;
@@ -229,12 +274,12 @@ public sealed class ArchiveSweepIsolationTests
         public ArchiveFixture(params IInterceptor[] interceptors)
         {
             AppConst.ContentRoot = _directory.FullName;
-            var options = new SystemOptions();
-            options.DuckDb.Path = Path.Combine(_directory.FullName, "archive.duckdb");
-            options.Retention.Metrics.HotDays = 1;
-            options.Retention.Metrics.ColdDays = 30;
-            options.Retention.Iot.HotDays = 1;
-            options.Retention.Iot.ColdDays = 30;
+            Options = new SystemOptions();
+            Options.DuckDb.Path = Path.Combine(_directory.FullName, "archive.duckdb");
+            Options.Retention.Metrics.HotDays = 1;
+            Options.Retention.Metrics.ColdDays = 30;
+            Options.Retention.Iot.HotDays = 1;
+            Options.Retention.Iot.ColdDays = 30;
             var sqlite = Path.Combine(_directory.FullName, "ledger.db");
             _services = new ServiceCollection()
                 .AddDbContext<DatabaseContext>(db => db.UseSqlite($"Data Source={sqlite};Pooling=False").AddInterceptors(interceptors))
@@ -245,11 +290,13 @@ public sealed class ArchiveSweepIsolationTests
                 scope.ServiceProvider.GetRequiredService<DatabaseContext>().Database.EnsureCreated();
             }
 
-            Manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
+            Manager = new DuckDbConnectionManager(Options, NullLogger<DuckDbConnectionManager>.Instance);
             Manager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
             Ledger = new ColdLedgerCache(scopes, NullLogger<ColdLedgerCache>.Instance);
-            Archive = new ArchiveService(Manager, options, SystemSettingsProvider.FileOnly(options), Ledger, scopes, NullLogger<ArchiveService>.Instance);
+            Archive = CreateArchive(Manager);
         }
+
+        public SystemOptions Options { get; }
 
         public DuckDbConnectionManager Manager { get; }
 
@@ -257,14 +304,25 @@ public sealed class ArchiveSweepIsolationTests
 
         public ArchiveService Archive { get; }
 
-        public async Task<string> AddLedgerRowAsync(DateTimeOffset day)
+        public ArchiveService CreateArchive(DuckDbConnectionManager manager) => new(manager, Options, SystemSettingsProvider.FileOnly(Options),
+            Ledger, _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<ArchiveService>.Instance);
+
+        public async Task ReconcileHistoricalLedgerAsync()
         {
             await using var scope = _services.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-            var key = $"data/cold/metrics/{Guid.NewGuid():N}/{day:yyyyMMdd}.parquet";
+            await db.Database.ExecuteSqlRawAsync("""DROP INDEX IF EXISTS "IX_ColdArchives_Domain_lookup_batch_id" """);
+            SchemaReconciler.Apply(db, NullLogger.Instance);
+        }
+
+        public async Task<string> AddLedgerRowAsync(DateTimeOffset day, string? key = null, string domain = "metrics")
+        {
+            await using var scope = _services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            key ??= $"data/cold/{domain}/{Guid.NewGuid():N}/{day:yyyyMMdd}.parquet";
             db.ColdArchives.Add(new ColdArchiveEntity
             {
-                Domain = "metrics", Day = day.ToString("yyyyMMdd"), ObjectKey = key, RowCount = 1, ArchivedTime = day,
+                Domain = domain, Day = day.ToString("yyyyMMdd"), ObjectKey = key, RowCount = 1, ArchivedTime = day,
             });
             await db.SaveChangesAsync();
             return key;
