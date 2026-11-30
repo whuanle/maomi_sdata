@@ -41,6 +41,7 @@
 | @INGEST-MQ10 | `MqTopicMatcherTests` | 精确优先/最长前缀/正则转义通过（2026-11-18） |
 | @INGEST-MQ11 | `tests/SData.Store.Tests/MqPersistenceTests.cs` | 回执、并发满载、取消 3/3；Store 全量 128/128（2026-11-18） |
 | @INGEST-MQ18 | `MqMessageAdmissionTests` | 2026-11-29：真实 DuckDB 3/3，覆盖超限和再次准入、缩容时完成已通过检查的消息及消息总量超过预算时分段入队 |
+| @INGEST-MQ19 | `MqMessageAdmissionTests.BudgetOnlyRetriesDoNotDecodeAgainUntilTheLargestRecordFits` | 2026-11-29：覆盖部分扩容、预算恢复后原消息落库，以及等待期间取消 |
 | @INGEST-MQ12 | `tool/MqProducer/verify.py` | 三类精确来源均增长，新主题/队列前缀各 30/30（2026-11-18） |
 | @INGEST-MQ13 / @INGEST-MQ14 | `MqRuntimeTests`（未知 JSON、并发/窗口、回执失败与取消） | 通过（2026-11-19，Ingest 73/73）；真实 broker 故障注入未执行 |
 | @INGEST-MQ15 | `MqRuntimeTests.DiagnosticsPreserveFailureUntilParsingRecovers` | 通过（2026-11-19，Ingest 74/74）；真实 broker 故障注入未执行 |

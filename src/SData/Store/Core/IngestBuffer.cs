@@ -282,20 +282,22 @@ public class IngestBuffer : IIngestBuffer
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        var budget = Volatile.Read(ref _byteBudgetBytes);
+        var budget = RecordAdmissionBudgetBytes;
         var estimates = ArrayPool<long>.Shared.Rent(count);
         try
         {
             // 先逐条检查能否在空缓冲下容纳，避免前缀落库后被超限记录阻断。
+            long requiredBudget = 0;
             for (var i = 0; i < count; i++)
             {
                 var estimated = EstimateRecord(records[i]);
-                if (estimated > budget)
-                {
-                    throw new IngestRecordBudgetException(estimated, budget);
-                }
-
                 estimates[i] = estimated;
+                requiredBudget = Math.Max(requiredBudget, estimated);
+            }
+
+            if (requiredBudget > budget)
+            {
+                throw new IngestRecordBudgetException(requiredBudget, budget);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -413,6 +415,9 @@ public class IngestBuffer : IIngestBuffer
 
     /// <inheritdoc/>
     public int ApproximateBufferedCount => Volatile.Read(ref _count);
+
+    /// <inheritdoc/>
+    public long RecordAdmissionBudgetBytes => Volatile.Read(ref _byteBudgetBytes);
 
     /// <inheritdoc/>
     public int Capacity => Volatile.Read(ref _capacity);
@@ -533,7 +538,7 @@ public class IngestBuffer : IIngestBuffer
         }
 
         stats.BufferedBytes = Volatile.Read(ref _estimatedBytes);
-        stats.ByteBudgetBytes = Volatile.Read(ref _byteBudgetBytes);
+        stats.ByteBudgetBytes = RecordAdmissionBudgetBytes;
 
         return stats;
     }
