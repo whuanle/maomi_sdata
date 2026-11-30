@@ -850,6 +850,35 @@ public class MqRetryNotificationTests
             await manager.ReconcileAsync();
             Assert.Equal(first, Session(firstId));
             Assert.NotEqual(second, Session(secondId));
+
+            second = Session(secondId);
+            var originalTopics = options.Mq[0].Topics;
+            var suffix = new string('x', 160);
+            options.Mq[0].Topics = Enumerable.Range(0, 384)
+                .Select(index => new MqTopicOptions { Name = $"expanded-{index}-{suffix}" }).ToList();
+            Assert.True(JsonSerializer.SerializeToUtf8Bytes(options.Mq[0], MqInstanceFingerprintJsonContext.Default.MqInstanceOptions).Length > 64 * 1024);
+
+            var secondTopics = options.Mq[1].Topics;
+            options.Mq[1].Topics = null!;
+            await manager.ReconcileAsync();
+            Assert.Equal(first, Session(firstId));
+            Assert.Equal(second, Session(secondId));
+
+            options.Mq[1].Topics = secondTopics;
+            await manager.ReconcileAsync();
+            Assert.NotEqual(first, Session(firstId));
+            Assert.Equal(second, Session(secondId));
+
+            first = Session(firstId);
+            options.Mq[0].Topics = originalTopics;
+            await manager.ReconcileAsync();
+            Assert.NotEqual(first, Session(firstId));
+            Assert.Equal(second, Session(secondId));
+
+            first = Session(firstId);
+            await manager.ReconcileAsync();
+            Assert.Equal(first, Session(firstId));
+            Assert.Equal(second, Session(secondId));
         }
         finally
         {
