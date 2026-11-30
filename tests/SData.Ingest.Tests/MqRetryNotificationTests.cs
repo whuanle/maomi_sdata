@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SData.Database;
 using SData.Database.Entities;
@@ -1113,6 +1114,86 @@ public class MqRetryNotificationTests
             Id = firstId + index, Enabled = true, BootstrapServers = "unused",
             Topics = [new() { Name = "logs" }],
         };
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TimedOutConsumerExitWakesTheManagerAndUsesLatestConfiguration(bool reconcileWhileWaiting)
+    {
+        const long id = 8_700_000_000_000_000_580;
+        var options = new SystemOptions { Mq = [CreateInstance("initial")] };
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timedOut = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replaced = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var manager = new MqConsumerManagerService(SystemSettingsProvider.FileOnly(options),
+            new SData.Store.IngestBuffer(new SData.Store.TuningState()), new MqLogDecoder(new SData.Ingest.Services.OtlpProtoParserService()),
+            new StopTimeoutLogger(timedOut));
+        var entries = (Dictionary<string, Func<MqInstanceOptions, CancellationToken, Task>>)typeof(MqConsumerManagerService)
+            .GetField("_consumerEntries", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(manager)!;
+        var launches = 0;
+        entries["kafka"] = async (instance, token) =>
+        {
+            if (Interlocked.Increment(ref launches) == 1)
+            {
+                started.SetResult();
+                await release.Task;
+                return;
+            }
+
+            replaced.TrySetResult(instance.GroupId);
+            await Task.Delay(Timeout.Infinite, token);
+        };
+
+        Task? probe = null;
+        try
+        {
+            await manager.StartAsync(default);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(manager.RequestRetry(id));
+            await timedOut.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            if (reconcileWhileWaiting)
+            {
+                probe = manager.ReconcileAsync();
+                await probe.WaitAsync(TimeSpan.FromSeconds(3));
+            }
+
+            Assert.Equal(1, Volatile.Read(ref launches));
+            options.Mq = [CreateInstance("latest")];
+            release.SetResult();
+            Assert.Equal("latest", await replaced.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.Equal(2, Volatile.Read(ref launches));
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (probe != null) await probe;
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            await manager.StopAsync(stop.Token);
+            MqRuntime.Remove(id);
+        }
+
+        static MqInstanceOptions CreateInstance(string group) => new()
+        {
+            Id = id, Enabled = true, BootstrapServers = "unused", GroupId = group, Topics = [new() { Name = "logs" }],
+        };
+    }
+
+    private sealed class StopTimeoutLogger(TaskCompletionSource timedOut) : ILogger<MqConsumerManagerService>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Warning;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning && formatter(state, exception).Contains("尚未退出", StringComparison.Ordinal))
+            {
+                timedOut.TrySetResult();
+            }
+        }
     }
 
     [Fact]
