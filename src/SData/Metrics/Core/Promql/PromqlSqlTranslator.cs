@@ -48,16 +48,19 @@ public static class PromqlSqlTranslator
         };
     }
 
-    internal static PromqlSqlPlan? BuildRange(PromqlNode node, DateTimeOffset requestFrom, DateTimeOffset batchFrom, DateTimeOffset batchTo, ResolvedTables tables, TimeSpan step)
+    internal static PromqlSqlPlan? BuildRange(PromqlNode node, DateTimeOffset requestFrom, DateTimeOffset batchFrom, DateTimeOffset batchTo, ResolvedTables tables, TimeSpan step, bool sortBuckets = true)
     {
-        var aggregate = node as PromqlAggregate;
-        var input = aggregate?.Argument ?? node;
-        var inner = input is PromqlCall { Argument: PromqlVectorSelector { Range: { } lookback } rateSelector }
-            ? BuildRateRange(rateSelector, requestFrom, batchFrom, batchTo, step, lookback, tables, sortBuckets: aggregate == null)
-            : BuildSelector((PromqlVectorSelector)input, null, batchFrom, batchTo, tables, step.Ticks / TimeSpan.TicksPerMicrosecond, sortBuckets: aggregate == null);
-        return aggregate == null
-            ? inner
-            : BuildAggregate(aggregate, inner ?? throw new PromqlParseException(aggregate.Position, "查询区间内无数据表"), byBucket: true);
+        return node switch
+        {
+            PromqlAggregate aggregate => BuildAggregate(aggregate,
+                BuildRange(aggregate.Argument, requestFrom, batchFrom, batchTo, tables, step, sortBuckets: false)
+                    ?? throw new PromqlParseException(aggregate.Position, "查询区间内无数据表"), byBucket: true, sortBuckets),
+            PromqlCall { Function: "rate", Argument: PromqlVectorSelector { Range: { } lookback } selector } =>
+                BuildRateRange(selector, requestFrom, batchFrom, batchTo, step, lookback, tables, sortBuckets),
+            PromqlVectorSelector selector =>
+                BuildSelector(selector, null, batchFrom, batchTo, tables, step.Ticks / TimeSpan.TicksPerMicrosecond, sortBuckets),
+            _ => throw new PromqlParseException(node.Position, "表达式不支持批量分桶"),
+        };
     }
 
     private static PromqlSqlPlan? BuildRateRange(PromqlVectorSelector selector, DateTimeOffset requestFrom, DateTimeOffset batchFrom, DateTimeOffset batchTo, TimeSpan step, TimeSpan lookback, ResolvedTables tables, bool sortBuckets)
@@ -222,11 +225,11 @@ public static class PromqlSqlTranslator
     /// <summary>
     /// 聚合层（sum/avg/min/max/count 按组归约；topk/bottomk 排序截断）.
     /// </summary>
-    private static PromqlSqlPlan BuildAggregate(PromqlAggregate aggregate, PromqlSqlPlan inner, bool byBucket = false)
+    private static PromqlSqlPlan BuildAggregate(PromqlAggregate aggregate, PromqlSqlPlan inner, bool byBucket = false, bool sortBuckets = true)
     {
         if (aggregate.Without)
         {
-            return BuildWithoutAggregate(aggregate, inner, byBucket);
+            return BuildWithoutAggregate(aggregate, inner, byBucket, sortBuckets);
         }
 
         var parameters = new List<DuckDBParameter>(inner.Parameters);
@@ -236,7 +239,7 @@ public static class PromqlSqlTranslator
             var groupKey = aggregate.GroupingLabels is { Count: > 0 } labels
                 ? RankingGroupKey(labels, inner.HasMetricName, parameters)
                 : null;
-            return BuildRanking(aggregate, inner, parameters, input, groupKey, byBucket);
+            return BuildRanking(aggregate, inner, parameters, input, groupKey, byBucket, sortBuckets);
         }
 
         var projectedLabels = aggregate.GroupingLabels is { Count: > 0 } ? aggregate.GroupingLabels : null;
@@ -279,7 +282,7 @@ public static class PromqlSqlTranslator
         var groupClause = groups.Count > 0 ? $"GROUP BY {string.Join(", ", groups)}" : "HAVING count(*) > 0";
         var labelOut = projectedLabels != null ? KeyProjections(projectedLabels, keys) : "NULL AS labels";
         var bucketOut = byBucket ? "samples.bucket, " : string.Empty;
-        var orderBy = byBucket ? "ORDER BY samples.bucket" : string.Empty;
+        var orderBy = byBucket && sortBuckets ? "ORDER BY samples.bucket" : string.Empty;
         var outerSql = $"SELECT {bucketOut}{labelOut}, {AggregateValue(aggregate)} AS value FROM {source} {groupClause} {orderBy}";
         return new PromqlSqlPlan(outerSql, parameters, inner.Tables)
         {
@@ -312,7 +315,7 @@ public static class PromqlSqlTranslator
             """;
     }
 
-    private static PromqlSqlPlan BuildRanking(PromqlAggregate aggregate, PromqlSqlPlan inner, List<DuckDBParameter> parameters, string input, string? groupKey, bool byBucket)
+    private static PromqlSqlPlan BuildRanking(PromqlAggregate aggregate, PromqlSqlPlan inner, List<DuckDBParameter> parameters, string input, string? groupKey, bool byBucket, bool sortBuckets)
     {
         var limit = $"rank_topn{parameters.Count}";
         parameters.Add(new DuckDBParameter(limit, aggregate.Param ?? 10));
@@ -336,18 +339,19 @@ public static class PromqlSqlTranslator
                 partition = $"{bucket}samples.rank_group";
             }
 
+            var orderBy = !byBucket || sortBuckets ? $"ORDER BY {partition}, {order}" : string.Empty;
             sql = $"""
                 SELECT {columns}
                 FROM ({input}) AS samples
                 QUALIFY row_number() OVER (PARTITION BY {partition} ORDER BY {order}) <= ${limit}
-                ORDER BY {partition}, {order}
+                {orderBy}
                 """;
         }
 
         return new PromqlSqlPlan(sql, parameters, inner.Tables) { HasMetricName = inner.HasMetricName };
     }
 
-    private static PromqlSqlPlan BuildWithoutAggregate(PromqlAggregate aggregate, PromqlSqlPlan inner, bool byBucket)
+    private static PromqlSqlPlan BuildWithoutAggregate(PromqlAggregate aggregate, PromqlSqlPlan inner, bool byBucket, bool sortBuckets)
     {
         var parameters = new List<DuckDBParameter>(inner.Parameters);
         var excludeParameter = $"without_keys{parameters.Count}";
@@ -375,10 +379,10 @@ public static class PromqlSqlTranslator
         var group = $"{bucket}samples.group_labels";
         if (aggregate.Operator is "topk" or "bottomk")
         {
-            return BuildRanking(aggregate, inner, parameters, groupedInput, "samples.group_labels", byBucket);
+            return BuildRanking(aggregate, inner, parameters, groupedInput, "samples.group_labels", byBucket, sortBuckets);
         }
 
-        var orderBy = byBucket ? "ORDER BY samples.bucket" : string.Empty;
+        var orderBy = byBucket && sortBuckets ? "ORDER BY samples.bucket" : string.Empty;
         var reduction = $"""
             SELECT {bucket}samples.group_labels AS labels, {AggregateValue(aggregate)} AS value
             FROM ({groupedInput}) AS samples
