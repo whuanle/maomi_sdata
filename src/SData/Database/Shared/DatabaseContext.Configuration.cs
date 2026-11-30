@@ -10,6 +10,7 @@ namespace SData.Database;
 public partial class DatabaseContext
 {
     internal const string ColdArchiveBatchLookupIndexName = "IX_ColdArchives_Domain_lookup_batch_id";
+    internal const string ColdArchiveExpiryIndexName = "IX_ColdArchives_Domain_Day";
 
     private void ConfigureAudit(ModelBuilder modelBuilder)
     {
@@ -183,8 +184,10 @@ public partial class DatabaseContext
             e.Property(x => x.DomainsJson);
         });
 
-        modelBuilder.Entity<ColdArchiveEntity>()
-            .HasIndex(x => new { x.Domain, x.LookupBatchId })
-            .HasDatabaseName(ColdArchiveBatchLookupIndexName);
+        modelBuilder.Entity<ColdArchiveEntity>(e =>
+        {
+            e.HasIndex(x => new { x.Domain, x.LookupBatchId }).HasDatabaseName(ColdArchiveBatchLookupIndexName);
+            e.HasIndex(x => new { x.Domain, x.Day }).HasDatabaseName(ColdArchiveExpiryIndexName);
+        });
     }
 }

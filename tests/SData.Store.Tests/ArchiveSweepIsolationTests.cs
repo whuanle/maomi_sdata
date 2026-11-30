@@ -228,10 +228,74 @@ public sealed class ArchiveSweepIsolationTests
         Assert.Equal(0, await archive.RunOnceAsync(default));
     }
 
+    [Fact]
+    public async Task RetentionWithoutExpiredObjectsSkipsFullLedgerReload()
+    {
+        var reads = new LedgerReads();
+        await using var fixture = new ArchiveFixture(reads);
+        var key = await fixture.AddLedgerRowAsync(Day);
+        await fixture.Ledger.RefreshAsync();
+        var snapshot = await fixture.Ledger.GetSnapshotAsync("metrics", default);
+
+        await fixture.RunRetentionAsync();
+
+        Assert.Equal(1, reads.FullReadCount);
+        Assert.Equal(1, reads.ExpiryReadCount);
+        Assert.Same(snapshot, await fixture.Ledger.GetSnapshotAsync("metrics", default));
+        Assert.Equal(key, Assert.Single(await fixture.Ledger.GetAsync("metrics")).ObjectKey);
+    }
+
+    [Fact]
+    public async Task RetentionExpiryRangePreservesBoundaryMalformedAndDisabledRows()
+    {
+        await using var fixture = new ArchiveFixture();
+        var today = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        var boundary = today.AddDays(-31);
+        var expired = boundary.AddDays(-1);
+        fixture.Options.Retention.Iot.ColdDays = 0;
+        var expiredKey = await fixture.AddLedgerRowAsync(expired);
+        var boundaryKey = await fixture.AddLedgerRowAsync(boundary);
+        var malformedKey = await fixture.AddLedgerRowAsync(expired, ledgerDay: "00000199");
+        var disabledKey = await fixture.AddLedgerRowAsync(expired, domain: "iot");
+        await fixture.Ledger.RefreshAsync();
+
+        await fixture.RunRetentionAsync();
+
+        var metrics = await fixture.Ledger.GetAsync("metrics");
+        Assert.Equal(boundaryKey, Assert.Single(metrics).ObjectKey);
+        Assert.Equal(disabledKey, Assert.Single(await fixture.Ledger.GetAsync("iot")).ObjectKey);
+        var persistedKeys = await fixture.ReadPersistedKeysAsync();
+        Assert.DoesNotContain(expiredKey, persistedKeys);
+        Assert.Contains(boundaryKey, persistedKeys);
+        Assert.Contains(malformedKey, persistedKeys);
+        Assert.Contains(disabledKey, persistedKeys);
+    }
+
+    [Fact]
+    public async Task RetentionWithoutCandidatesReconcilesPreviouslyHiddenObjects()
+    {
+        var reads = new LedgerReads();
+        await using var fixture = new ArchiveFixture(reads);
+        var key = await fixture.AddLedgerRowAsync(Day);
+        await fixture.Ledger.RefreshAsync();
+        fixture.Ledger.Suppress([key]);
+        await fixture.DeleteLedgerRowAsync(key);
+
+        await fixture.RunRetentionAsync();
+
+        Assert.Equal(2, reads.FullReadCount);
+        Assert.Equal(1, reads.ExpiryReadCount);
+        await fixture.AddLedgerRowAsync(Day, key);
+        await fixture.Ledger.RefreshAsync();
+        Assert.Equal(key, Assert.Single(await fixture.Ledger.GetAsync("metrics")).ObjectKey);
+    }
+
     private sealed class LedgerReads : DbCommandInterceptor
     {
         private int _fullReadCount;
+        private int _expiryReadCount;
         public int FullReadCount => Volatile.Read(ref _fullReadCount);
+        public int ExpiryReadCount => Volatile.Read(ref _expiryReadCount);
         public bool PauseFullRead { get; init; }
         public TaskCompletionSource FullReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ResumeFullRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -244,6 +308,12 @@ public sealed class ArchiveSweepIsolationTests
                 && command.CommandText.Contains("\"s3_endpoint_key\"", StringComparison.Ordinal)
                 && !command.CommandText.Contains("instr(", StringComparison.OrdinalIgnoreCase))
             {
+                if (command.CommandText.Contains("\"Day\" <", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref _expiryReadCount);
+                    return result;
+                }
+
                 Interlocked.Increment(ref _fullReadCount);
                 FullReadStarted.TrySetResult();
                 if (PauseFullRead)
@@ -315,17 +385,40 @@ public sealed class ArchiveSweepIsolationTests
             SchemaReconciler.Apply(db, NullLogger.Instance);
         }
 
-        public async Task<string> AddLedgerRowAsync(DateTimeOffset day, string? key = null, string domain = "metrics")
+        public async Task<string> AddLedgerRowAsync(DateTimeOffset day, string? key = null, string domain = "metrics", string? ledgerDay = null)
         {
             await using var scope = _services.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
             key ??= $"data/cold/{domain}/{Guid.NewGuid():N}/{day:yyyyMMdd}.parquet";
             db.ColdArchives.Add(new ColdArchiveEntity
             {
-                Domain = domain, Day = day.ToString("yyyyMMdd"), ObjectKey = key, RowCount = 1, ArchivedTime = day,
+                Domain = domain, Day = ledgerDay ?? day.ToString("yyyyMMdd"), ObjectKey = key, RowCount = 1, ArchivedTime = day,
             });
             await db.SaveChangesAsync();
             return key;
+        }
+
+        public async Task RunRetentionAsync()
+        {
+            await new DuckDbSchemaBootstrapper(Manager, NullLogger<DuckDbSchemaBootstrapper>.Instance).ApplyAsync();
+            var settings = SystemSettingsProvider.FileOnly(Options);
+            var objects = new LocalObjectStore();
+            using var cache = new ColdCacheService(settings, new TuningState(), objects, NullLogger<ColdCacheService>.Instance);
+            using var retention = new RetentionService(Manager, Options, settings, objects, cache, Ledger,
+                _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<RetentionService>.Instance);
+            await retention.RunOnceAsync(default);
+        }
+
+        public async Task<List<string>> ReadPersistedKeysAsync()
+        {
+            await using var scope = _services.CreateAsyncScope();
+            return await scope.ServiceProvider.GetRequiredService<DatabaseContext>().ColdArchives.Select(x => x.ObjectKey).ToListAsync();
+        }
+
+        public async Task DeleteLedgerRowAsync(string key)
+        {
+            await using var scope = _services.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<DatabaseContext>().ColdArchives.Where(x => x.ObjectKey == key).ExecuteDeleteAsync();
         }
 
         public async Task AddMetricAsync(DateTimeOffset day, double value)

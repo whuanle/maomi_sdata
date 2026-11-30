@@ -119,6 +119,8 @@ public sealed class ColdLedgerCache
     /// <param name="objectKey">需要恢复的对象键.</param>
     internal void Restore(string objectKey) => _suppressedObjectKeys.TryRemove(objectKey, out _);
 
+    internal bool HasSuppressedObjects => !_suppressedObjectKeys.IsEmpty;
+
     /// <summary>
     /// 强制重载快照（保留任务删除台账后调用）.
     /// </summary>
