@@ -434,6 +434,112 @@ public sealed class ArchiveSweepIsolationTests
         Assert.Equal(1, reads.FullReadCount);
     }
 
+    [Fact]
+    public async Task RetentionCommitsBoundedDeleteBatchesBeforeTouchingObjects()
+    {
+        await using var fixture = new ArchiveFixture();
+        for (var i = 0; i < 33; i++)
+        {
+            var key = await fixture.AddLedgerRowAsync(Day.AddDays(-40));
+            await fixture.WriteColdObjectAsync(key);
+        }
+
+        var attempted = 0;
+        var persistedBeforeDelete = new List<int>();
+        await fixture.RunRetentionAsync(new ObserveDelete(async _ =>
+        {
+            if (++attempted is 1 or 33)
+            {
+                persistedBeforeDelete.Add(await fixture.CountPendingDeletesAsync());
+            }
+        }));
+
+        Assert.Equal(33, attempted);
+        Assert.Equal([32, 1], persistedBeforeDelete);
+        Assert.Empty(await fixture.ReadPersistedKeysAsync());
+    }
+
+    [Fact]
+    public async Task RetentionRegistrationBatchFailureDoesNotDeleteUnregisteredObject()
+    {
+        await using var fixture = new ArchiveFixture();
+        var day = Day.AddDays(-40);
+        var blocked = await fixture.AddLedgerRowAsync(day, $"data/cold/metrics/blocked_{day:yyyyMMdd}.parquet");
+        var healthy = await fixture.AddLedgerRowAsync(day);
+        await fixture.WriteColdObjectAsync(blocked);
+        await fixture.WriteColdObjectAsync(healthy);
+        await fixture.BlockBatchLedgerWriteAsync(finalization: false);
+
+        var attempted = new List<string>();
+        await fixture.RunRetentionAsync(new ObserveDelete(key =>
+        {
+            attempted.Add(key);
+            return Task.CompletedTask;
+        }));
+
+        Assert.Equal(healthy, Assert.Single(attempted));
+        Assert.Equal(blocked, Assert.Single(await fixture.ReadPersistedKeysAsync()));
+        Assert.True(await new LocalObjectStore().ExistsAsync(blocked));
+        Assert.False(await fixture.IsDeletePendingAsync(blocked));
+    }
+
+    [Fact]
+    public async Task RetentionBatchCommitFailureFinalizesHealthyRowsAndPreservesFailedIntent()
+    {
+        await using var fixture = new ArchiveFixture();
+        var day = Day.AddDays(-40);
+        var blocked = await fixture.AddLedgerRowAsync(day, $"data/cold/metrics/blocked_{day:yyyyMMdd}.parquet");
+        var healthy = await fixture.AddLedgerRowAsync(day);
+        await fixture.WriteColdObjectAsync(blocked);
+        await fixture.WriteColdObjectAsync(healthy);
+        await fixture.BlockBatchLedgerWriteAsync(finalization: true);
+
+        await fixture.RunRetentionAsync();
+
+        Assert.False(await new LocalObjectStore().ExistsAsync(blocked));
+        Assert.False(await new LocalObjectStore().ExistsAsync(healthy));
+        Assert.Equal(blocked, Assert.Single(await fixture.ReadPersistedKeysAsync()));
+        Assert.True(await fixture.IsDeletePendingAsync(blocked));
+        var restarted = fixture.CreateLedger();
+        Assert.Empty(await restarted.GetAsync("metrics"));
+        await fixture.UnblockBatchLedgerWriteAsync();
+        fixture.Options.Retention.Metrics.ColdDays = 0;
+        await fixture.RunRetentionAsync(ledger: restarted);
+        Assert.Empty(await fixture.ReadPersistedKeysAsync());
+    }
+
+    [Fact]
+    public async Task RetentionCancellationFinalizesCompletedDeletesAndRestartsRegisteredBatchRemainder()
+    {
+        await using var fixture = new ArchiveFixture();
+        var keys = new List<string>();
+        for (var i = 0; i < 3; i++)
+        {
+            var key = await fixture.AddLedgerRowAsync(Day.AddDays(-43 + i));
+            keys.Add(key);
+            await fixture.WriteColdObjectAsync(key);
+        }
+
+        using var cancellation = new CancellationTokenSource();
+        var objects = new CancelSecondDelete(cancellation);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.RunRetentionAsync(objects, cancellation.Token));
+        Assert.Equal(2, objects.Attempted.Count);
+        var completed = objects.Attempted[0];
+        var restored = objects.Attempted[1];
+        var queued = Assert.Single(keys.Except(objects.Attempted));
+        Assert.DoesNotContain(completed, await fixture.ReadPersistedKeysAsync());
+        Assert.True(await fixture.IsDeletePendingAsync(queued));
+        Assert.False(await fixture.IsDeletePendingAsync(restored));
+        Assert.True(await new LocalObjectStore().ExistsAsync(queued));
+
+        var restarted = fixture.CreateLedger();
+        Assert.Equal(restored, Assert.Single(await restarted.GetAsync("metrics")).ObjectKey);
+        fixture.Options.Retention.Metrics.ColdDays = 0;
+        await fixture.RunRetentionAsync(ledger: restarted);
+        Assert.Equal(restored, Assert.Single(await fixture.ReadPersistedKeysAsync()));
+        Assert.False(await new LocalObjectStore().ExistsAsync(queued));
+    }
+
     private sealed class LedgerReads : DbCommandInterceptor
     {
         private int _fullReadCount;
@@ -480,7 +586,7 @@ public sealed class ArchiveSweepIsolationTests
     private sealed class CancelSecondDelete(CancellationTokenSource cancellation) : IObjectStore
     {
         private readonly LocalObjectStore _inner = new();
-        private int _deletes;
+        public List<string> Attempted { get; } = [];
 
         public Task<bool> ExistsAsync(string key, CancellationToken token = default) => _inner.ExistsAsync(key, token);
 
@@ -488,7 +594,8 @@ public sealed class ArchiveSweepIsolationTests
 
         public async Task DeleteAsync(string key, CancellationToken token = default)
         {
-            if (++_deletes == 2)
+            Attempted.Add(key);
+            if (Attempted.Count == 2)
             {
                 await cancellation.CancelAsync();
                 token.ThrowIfCancellationRequested();
@@ -629,6 +736,38 @@ public sealed class ArchiveSweepIsolationTests
             return await db.Database.SqlQuery<int>(
                 $"""SELECT "delete_pending" AS "Value" FROM "ColdArchives" WHERE "ObjectKey" = {key}""")
                 .SingleAsync() != 0;
+        }
+
+        public async Task<int> CountPendingDeletesAsync()
+        {
+            await using var scope = _services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            return await db.Database.SqlQueryRaw<int>(
+                """SELECT COUNT(*) AS "Value" FROM "ColdArchives" WHERE "delete_pending" = 1""").SingleAsync();
+        }
+
+        public async Task BlockBatchLedgerWriteAsync(bool finalization)
+        {
+            await using var scope = _services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            await db.Database.ExecuteSqlRawAsync(finalization
+                ? """
+                    CREATE TRIGGER "fixture_block_batch" BEFORE DELETE ON "ColdArchives"
+                    WHEN OLD."ObjectKey" LIKE '%/blocked_%'
+                    BEGIN SELECT RAISE(ABORT, 'fixture'); END
+                    """
+                : """
+                    CREATE TRIGGER "fixture_block_batch" BEFORE UPDATE OF "delete_pending" ON "ColdArchives"
+                    WHEN NEW."ObjectKey" LIKE '%/blocked_%'
+                    BEGIN SELECT RAISE(ABORT, 'fixture'); END
+                    """);
+        }
+
+        public async Task UnblockBatchLedgerWriteAsync()
+        {
+            await using var scope = _services.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<DatabaseContext>().Database.ExecuteSqlRawAsync(
+                """DROP TRIGGER "fixture_block_batch" """);
         }
 
         public async Task BlockPendingWriteAsync()
