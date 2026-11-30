@@ -604,6 +604,136 @@ public class PromqlExecutorTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("sum", 7d, 20d, 11d)]
+    [InlineData("avg", 3.5d, 10d, 11d)]
+    [InlineData("min", 2d, 8d, 11d)]
+    [InlineData("max", 5d, 12d, 11d)]
+    [InlineData("count", 2d, 2d, 1d)]
+    public async Task WithoutAggregate_GroupsRemainingLabelsAcrossColdData(string op, double first, double last, double worker)
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var from = midnight.AddSeconds(-2);
+        const string hostA = """{"service":"api","host":"a","region":"east","__name__":"stored-a"}""";
+        const string hostB = """{"region":"east","service":"api","host":"b","__name__":"stored-b"}""";
+        Insert("without_fixture", from, 99, hostA);
+        Insert("without_fixture", from.AddMilliseconds(600), 2, hostA);
+        Insert("without_fixture", from.AddMilliseconds(200), 5, hostB);
+        Insert("without_fixture", from.AddMilliseconds(300), 11, """{"service":"worker","region":"east","host":"b"}""");
+        Insert("without_fixture", midnight.AddMilliseconds(200), 12, hostB);
+        Insert("without_fixture", midnight.AddMilliseconds(500), 999, hostB);
+
+        var parquet = Path.Combine(_tempDirectory, "without.parquet");
+        var escapedPath = parquet.Replace("'", "''", StringComparison.Ordinal);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            COPY (SELECT 'without_fixture' AS name, CAST($ts AS TIMESTAMP) AS ts,
+                         8::DOUBLE AS value, $labels::VARCHAR AS labels)
+            TO '{{escapedPath}}' (FORMAT PARQUET)
+            """, [new DuckDBParameter("ts", midnight.UtcDateTime), new DuckDBParameter("labels", hostA)]);
+        var executor = new PromqlExecutor(_connectionManager, new LocalOnlyResolver(_connectionManager, parquet),
+            SystemSettingsProvider.FileOnly(new SystemOptions()));
+        var expression = $"{op} without (host)(without_fixture)";
+        var vector = await executor.ExecuteAsync(expression, from, from.AddSeconds(1), null);
+        var before = QueryCount();
+        var to = midnight.AddMilliseconds(500);
+        var matrix = await executor.ExecuteAsync(expression, from, to, TimeSpan.FromSeconds(1));
+
+        Assert.Equal(2, vector.Result.Count);
+        Assert.Equal((from.AddMilliseconds(999), first), Assert.Single(vector.Result, series => series.Metric["service"] == "api").Value);
+        Assert.Equal(2, matrix.Result.Count);
+        var api = Assert.Single(matrix.Result, series => series.Metric["service"] == "api");
+        var workerSeries = Assert.Single(matrix.Result, series => series.Metric["service"] == "worker");
+        Assert.All(matrix.Result, series =>
+        {
+            Assert.Equal("east", series.Metric["region"]);
+            Assert.Equal(2, series.Metric.Count);
+        });
+        Assert.Equal([(from.AddMilliseconds(999), first), (to.AddMilliseconds(-1), last)], api.Values);
+        Assert.Equal((from.AddMilliseconds(999), worker), Assert.Single(workerSeries.Values));
+        Assert.Equal(1, QueryCount() - before);
+    }
+
+    [Fact]
+    public async Task WithoutAggregate_NormalizesHistoricalLabelObjects()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("metric_history", from, 2, """{"a.b":"literal","service":"old","service":"api","host":"a"}""");
+        Insert("metric_history", from, 3, """{"service":"api","host":"b","service":42,"a.b":"literal"}""");
+        Insert("metric_history", from, 5, """{"service":"","host":"c"}""");
+        Insert("metric_history", from, 7, """["not", "an", "object"]""");
+        Insert("metric_history", from, 11, "malformed");
+        Insert("metric_history", from, 13, """{"service":null,"host":"d"}""");
+        Insert("metric_history", from, 17, """{"service":{"nested":true},"host":"e"}""");
+        Insert("metric_history", from, 19, "{}");
+        var result = await _executor.ExecuteAsync("sum without (host, absent)(metric_history)", from, from.AddSeconds(1), null);
+
+        Assert.Equal(3, result.Result.Count);
+        var empty = Assert.Single(result.Result, series => series.Metric.Count == 0);
+        var blank = Assert.Single(result.Result, series => series.Metric.GetValueOrDefault("service") == string.Empty);
+        var api = Assert.Single(result.Result, series => series.Metric.GetValueOrDefault("service") == "api");
+        Assert.Equal("literal", api.Metric["a.b"]);
+        Assert.Equal(2, api.Metric.Count);
+        Assert.Equal(5d, api.Value!.Value.Value);
+        Assert.Equal(5d, blank.Value!.Value.Value);
+        Assert.Equal(67d, empty.Value!.Value.Value);
+    }
+
+    [Theory]
+    [InlineData("topk", "api-b", "worker-b", 7d, 9d)]
+    [InlineData("bottomk", "api-a", "worker-a", 2d, 4d)]
+    public async Task RankedWithout_SelectsKPerGroupAndKeepsInputLabels(string op, string apiHost, string workerHost, double apiValue, double workerValue)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        (string Service, string Host, double Value)[] data = [("api", "api-a", 2), ("api", "api-b", 7), ("worker", "worker-a", 4), ("worker", "worker-b", 9)];
+        foreach (var (service, host, value) in data)
+        {
+            var labels = $$"""{"service":"{{service}}","host":"{{host}}"}""";
+            Insert("ranked_without", from, value, labels);
+            Insert("ranked_without", from.AddSeconds(1), value + 1, labels);
+        }
+
+        var expression = $"{op} without (host)(1, ranked_without)";
+        var instant = await _executor.ExecuteAsync(expression, from, from.AddSeconds(1), null);
+        var before = QueryCount();
+        var range = await _executor.ExecuteAsync(expression, from, from.AddSeconds(2), TimeSpan.FromSeconds(1));
+
+        Assert.Equal(2, instant.Result.Count);
+        Assert.Equal(2, range.Result.Count);
+        foreach (var (service, host, value) in new[] { ("api", apiHost, apiValue), ("worker", workerHost, workerValue) })
+        {
+            var point = Assert.Single(instant.Result, series => series.Metric["service"] == service);
+            var series = Assert.Single(range.Result, item => item.Metric["service"] == service);
+            Assert.Equal(value, point.Value!.Value.Value);
+            Assert.Equal([value, value + 1], series.Values.Select(sample => sample.Value));
+            Assert.Equal(host, point.Metric["host"]);
+            Assert.Equal(host, series.Metric["host"]);
+            Assert.Equal("ranked_without", point.Metric["__name__"]);
+            Assert.Equal("ranked_without", series.Metric["__name__"]);
+        }
+
+        Assert.Equal(1, QueryCount() - before);
+    }
+
+    [Fact]
+    public async Task WithoutAggregate_ReusesProjectedLabelsAndSupportsEmptyExclusions()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("nested_without", from, 3, """{"service":"api","host":"a","value":"tag"}""");
+        Insert("nested_without", from, 5, """{"host":"b","service":"api","value":"tag"}""");
+
+        var vector = await _executor.ExecuteAsync(
+            "sum without (host)(sum by (service, host, value)(nested_without))", from, from.AddSeconds(1), null);
+        var point = Assert.Single(vector.Result);
+        Assert.Equal(8d, point.Value!.Value.Value);
+        Assert.Equal("api", point.Metric["service"]);
+        Assert.Equal("tag", point.Metric["value"]);
+        Assert.Equal(2, point.Metric.Count);
+
+        var distinct = await _executor.ExecuteAsync("sum without ()(nested_without)", from, from.AddSeconds(1), null);
+        Assert.Equal(new[] { "a", "b" }, distinct.Result.Select(series => series.Metric["host"]).Order());
+        Assert.All(distinct.Result, series => Assert.Equal(3, series.Metric.Count));
+    }
+
     private static List<(DateTimeOffset Time, double Value)> ExpectedRates(
         (DateTimeOffset Time, double Value)[] samples, DateTimeOffset from, DateTimeOffset to, TimeSpan step, TimeSpan window)
     {

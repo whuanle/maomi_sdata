@@ -9,7 +9,7 @@ namespace SData.Metrics.Promql;
 /// <summary>
 /// PromQL AST → 参数化 SQL 计划（T711；表集合由 ITableResolver 提供，冷层经 read_parquet 合并）.
 /// 语义约定：rate = (max-min)/range_seconds；即时选择器取区间末端值（arg_max）；
-/// by(keys) 按 JSON 标签分组；without 降级为按序列全标签分组（已知限制，见 docs/metrics/bdd.md）.
+/// by(keys) 使用指定标签分组；without(keys) 使用其余标签分组.
 /// </summary>
 public static class PromqlSqlTranslator
 {
@@ -98,7 +98,7 @@ public static class PromqlSqlTranslator
             GROUP BY bucket, name, labels
             {(sortBuckets ? "ORDER BY bucket" : string.Empty)}
             """;
-        return new PromqlSqlPlan(sql, parameters, tables);
+        return new PromqlSqlPlan(sql, parameters, tables) { HasMetricName = true };
     }
 
     /// <summary>
@@ -143,7 +143,7 @@ public static class PromqlSqlTranslator
             GROUP BY name, labels{bucketGroup}
             {orderBy}
             """;
-        return new PromqlSqlPlan(sql, parameters, tables);
+        return new PromqlSqlPlan(sql, parameters, tables) { HasMetricName = true };
     }
 
     private static (List<DuckDBParameter> Parameters, string Predicate) BuildSelectorFilter(PromqlVectorSelector selector, DateTimeOffset from, DateTimeOffset to)
@@ -200,13 +200,18 @@ public static class PromqlSqlTranslator
     }
 
     /// <summary>
-    /// 聚合层（sum/avg/min/max/count 单行；topk/bottomk 排序截断；by 分组）.
+    /// 聚合层（sum/avg/min/max/count 按组归约；topk/bottomk 排序截断）.
     /// </summary>
     private static PromqlSqlPlan BuildAggregate(PromqlAggregate aggregate, PromqlSqlPlan inner, bool byBucket = false)
     {
+        if (aggregate.Without)
+        {
+            return BuildWithoutAggregate(aggregate, inner, byBucket);
+        }
+
         var parameters = new List<DuckDBParameter>(inner.Parameters);
         var op = aggregate.Operator;
-        var projectsLabels = aggregate.GroupingLabels is { Count: > 0 } && !aggregate.Without;
+        var projectsLabels = aggregate.GroupingLabels is { Count: > 0 };
 
         var keys = projectsLabels
             ? aggregate.GroupingLabels!.Select((label, i) =>
@@ -238,16 +243,6 @@ public static class PromqlSqlTranslator
         }
         else
         {
-            var func = op switch
-            {
-                "sum" => "sum(samples.value)",
-                "avg" => "avg(samples.value)",
-                "min" => "min(samples.value)",
-                "max" => "max(samples.value)",
-                "count" => "count(samples.value)",
-                _ => throw new PromqlParseException(aggregate.Position, $"未知聚合 {op}"),
-            };
-            // without 沿用原标签分组。无分组参数时合并全部序列，并跳过空输入。
             var groups = new List<string>(keys.Length + 1);
             if (byBucket)
             {
@@ -255,19 +250,109 @@ public static class PromqlSqlTranslator
             }
 
             groups.AddRange(keys);
-            if (aggregate.Without)
-            {
-                groups.Add("samples.labels");
-            }
-
             var groupClause = groups.Count > 0 ? $"GROUP BY {string.Join(", ", groups)}" : "HAVING count(*) > 0";
             var labelOut = projectsLabels ? KeyProjections(aggregate.GroupingLabels!, keys) : "NULL AS labels";
             var bucketOut = byBucket ? "samples.bucket, " : string.Empty;
             var orderBy = byBucket ? "ORDER BY samples.bucket" : string.Empty;
-            outerSql = $"SELECT {bucketOut}{labelOut}, {func} AS value FROM ({inner.Sql}) AS samples {groupClause} {orderBy}";
+            outerSql = $"SELECT {bucketOut}{labelOut}, {AggregateValue(aggregate)} AS value FROM ({inner.Sql}) AS samples {groupClause} {orderBy}";
         }
 
-        return new PromqlSqlPlan(outerSql, parameters, inner.Tables) { ProjectsLabels = projectsLabels };
+        return new PromqlSqlPlan(outerSql, parameters, inner.Tables)
+        {
+            ProjectedLabelNames = projectsLabels ? aggregate.GroupingLabels : null,
+        };
+    }
+
+    private static PromqlSqlPlan BuildWithoutAggregate(PromqlAggregate aggregate, PromqlSqlPlan inner, bool byBucket)
+    {
+        var parameters = new List<DuckDBParameter>(inner.Parameters);
+        var excludeParameter = $"without_keys{parameters.Count}";
+        var excluded = (aggregate.GroupingLabels ?? []).Append("__name__").ToArray();
+        parameters.Add(new DuckDBParameter(excludeParameter, excluded));
+        var input = inner.ProjectedLabelNames == null ? inner.Sql : PackProjectedLabels(inner, parameters, byBucket);
+
+        // DuckDB 按标签文本去相关。排序后，属性顺序不影响分组。
+        var inputAndGroups = $"""
+            WITH samples AS (
+                SELECT original.*, coalesce((
+                    SELECT to_json(map_from_entries(list(struct_pack(key := label_key, value := label_value) ORDER BY label_key)))::VARCHAR
+                    FROM (
+                        SELECT properties.key AS label_key,
+                               arg_max(json_extract_string(properties.value, '$'), properties.id) AS label_value
+                        FROM json_each(try_cast(original.labels AS JSON)) AS properties
+                        WHERE json_type(try_cast(original.labels AS JSON)) = 'OBJECT'
+                          AND properties.type = 'VARCHAR'
+                          AND NOT list_contains(${excludeParameter}::VARCHAR[], properties.key)
+                        GROUP BY properties.key
+                    ) AS remaining
+                ), json_object()::VARCHAR) AS group_labels
+                FROM ({input}) AS original
+            )
+            """;
+        var bucket = byBucket ? "samples.bucket, " : string.Empty;
+        var group = $"{bucket}samples.group_labels";
+        if (aggregate.Operator is "topk" or "bottomk")
+        {
+            var limit = $"without_topn{parameters.Count}";
+            parameters.Add(new DuckDBParameter(limit, aggregate.Param ?? 10));
+            var direction = aggregate.Operator == "topk" ? "DESC" : "ASC";
+            var metricName = inner.HasMetricName ? "samples.name, " : string.Empty;
+            var sql = $"""
+                {inputAndGroups}
+                SELECT {bucket}{metricName}samples.labels, samples.value
+                FROM samples
+                QUALIFY row_number() OVER (PARTITION BY {group} ORDER BY samples.value {direction}) <= ${limit}
+                ORDER BY {group}, samples.value {direction}
+                """;
+            return new PromqlSqlPlan(sql, parameters, inner.Tables) { HasMetricName = inner.HasMetricName };
+        }
+
+        var orderBy = byBucket ? "ORDER BY samples.bucket" : string.Empty;
+        var reduction = $"""
+            {inputAndGroups}
+            SELECT {bucket}samples.group_labels AS labels, {AggregateValue(aggregate)} AS value
+            FROM samples
+            GROUP BY {group}
+            {orderBy}
+            """;
+        return new PromqlSqlPlan(reduction, parameters, inner.Tables);
+    }
+
+    private static string PackProjectedLabels(PromqlSqlPlan inner, List<DuckDBParameter> parameters, bool byBucket)
+    {
+        var columns = new List<string>();
+        if (byBucket)
+        {
+            columns.Add("bucket");
+        }
+
+        // 按列序号命名，避免名为 value 或 bucket 的分组标签与输出列冲突。
+        var arguments = new List<string>();
+        foreach (var label in inner.ProjectedLabelNames!)
+        {
+            var key = $"without_label{parameters.Count}";
+            parameters.Add(new DuckDBParameter(key, label));
+            var column = $"tag{columns.Count}";
+            columns.Add(column);
+            arguments.Add($"${key}, projected.{column}");
+        }
+
+        columns.Add("value");
+        var bucket = byBucket ? "projected.bucket, " : string.Empty;
+        return $"SELECT {bucket}json_object({string.Join(", ", arguments)})::VARCHAR AS labels, projected.value FROM ({inner.Sql}) AS projected({string.Join(", ", columns)})";
+    }
+
+    private static string AggregateValue(PromqlAggregate aggregate)
+    {
+        return aggregate.Operator switch
+        {
+            "sum" => "sum(samples.value)",
+            "avg" => "avg(samples.value)",
+            "min" => "min(samples.value)",
+            "max" => "max(samples.value)",
+            "count" => "count(samples.value)",
+            _ => throw new PromqlParseException(aggregate.Position, $"未知聚合 {aggregate.Operator}"),
+        };
     }
 
     /// <summary>
@@ -327,5 +412,9 @@ public sealed record PromqlSqlPlan(string Sql, IReadOnlyList<DuckDBParameter> Pa
     /// <summary>
     /// 聚合结果返回单独的标签列，列名使用查询指定的标签名.
     /// </summary>
-    internal bool ProjectsLabels { get; init; }
+    internal IReadOnlyList<string>? ProjectedLabelNames { get; init; }
+
+    internal bool ProjectsLabels => ProjectedLabelNames != null;
+
+    internal bool HasMetricName { get; init; }
 }

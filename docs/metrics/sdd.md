@@ -8,13 +8,13 @@
 
 ## 组件
 
-- Go：`go/internal/query/promql.go` 解析同一子集并生成绑定 SQL，单次解析天表集合，区间复用；`go/cmd/sdata/prometheus.go` 提供原 vector/matrix 与 bad_data 响应，JWT 必需。保持 C# 的 rate=(max-min)/窗口秒数、without 与 offset 的现有子集限制，不宣称完整 Prometheus 语义；单查询预算 30 秒，当前仅热表。
+- Go：`go/internal/query/promql.go` 解析原有子集并生成绑定 SQL，单次解析天表集合，区间复用；`go/cmd/sdata/prometheus.go` 提供原 vector/matrix 与 bad_data 响应，JWT 必需。沿用 rate=(max-min)/窗口秒数及实现时的 without、offset 限制；单查询预算 30 秒，当前仅热表。
 
 - `MetricsController`：既有指标查询（MetricStore 分桶聚合/序列浏览）。
 - `POST /api/metrics/search`（T311）：C1 DSL，经 IQueryDslExecutor。
 - `MetricsCoreModule`：注册 PromqlExecutor（T711）。
 - `PromqlParser/Lexer/Ast`（T710）：手写递归下降，子集 = metric 名/四 label 匹配/rate/七聚合+by without/范围向量/offset；不支持二元运算/子查询/histogram_quantile（二期）。
-- `PromqlSqlTranslator`（T711）：AST→参数化 SQL。语义约定：rate=(max-min)/range_seconds；即时=arg_max(区间末端)；by 键 AS 原标签名输出；without 降级为按序列全标签分组；冷层 read_parquet 合并；表集合由 ITableResolver 提供（>24h 查询建议走 rollup 表，见 storage-layout）。
+- `PromqlSqlTranslator`（T711）：AST→参数化 SQL。语义约定：rate=(max-min)/range_seconds；即时=arg_max(区间末端)；by 输出指定标签；without 按剩余标签分组；冷层 read_parquet 合并；表集合由 ITableResolver 提供（>24h 查询建议走 rollup 表，见 storage-layout）。
 - `PromController`（T711）：`GET /api/v1/query`、`GET /api/v1/query_range`（Prometheus JSON 形状，bad_data 错误），对接清单见 configs/grafana-note.md。
 
 ## 数据布局
@@ -37,6 +37,7 @@ metrics_{day}（name/ts/value/labels/kind）和 metrics_rollup_5m/1h（C6）。�
 - 显式正回看时长的 rate 在边界、步长和回看时长对齐到微秒时，每批计算最多 128 个窗口。SQL 按样本覆盖的桶号区间和原始标签预聚合最小值、最大值，再按桶合并极值。回看左边界截到请求起点，右边界排除，末桶使用实际结束时间。速率沿用 (最大值 − 最小值) / max(1, 回看时长的整数秒)。单桶、未指定正回看时长和亚微秒精度沿用逐桶求值。[DuckDB range 函数](https://duckdb.org/docs/1.5/sql/functions/list#range-functions) · [DuckDB UNNEST](https://duckdb.org/docs/1.5/sql/query_syntax/unnest)
 - 直接作用于选择器或合格 rate 的单层聚合复用每批结果。sum、avg、min、max、count 按桶及分组键归并，topk/bottomk 按桶独立排名。无分组的非排名聚合在每个有数据的桶合并全部序列，即时查询在空输入时也返回空结果。多层聚合沿用逐桶求值。[Prometheus 聚合运算](https://prometheus.io/docs/prometheus/latest/querying/operators/#aggregation-operators) · [DuckDB QUALIFY](https://duckdb.org/docs/1.5/sql/query_syntax/qualify)
 - 查询计划记录结果是原始序列还是独立分组标签列。原始序列会将指标名映射为 `__name__` 并展开标签对象。分组标签按查询指定的名称读取，每个值保留为原始字符串。
+- .NET without 每批对不同原始标签文本各生成一次分组键，剔除指定标签和指标名，按键名排序后关联回样本。普通聚合输出保留标签，排名使用这些分组键独立截断并返回原序列。历史无效对象按空标签读取，重复键保留最后一个字符串值。嵌套查询可按序号重建下层投影的标签对象。[PromQL 聚合运算](https://prometheus.io/docs/prometheus/latest/querying/operators/#aggregation-operators) · [DuckDB JSON 函数](https://duckdb.org/docs/1.5/data/json/json_functions)
 
 - 解析选型手写零依赖（对比见 STATE.md 决策日志 T710）。
 - PromqlParseException 定义在 Metrics.Shared（Api 层 Controller 捕获转 Prometheus error，保持 Api→Shared 单向）。
@@ -45,7 +46,7 @@ metrics_{day}（name/ts/value/labels/kind）和 metrics_rollup_5m/1h（C6）。�
 ## 已知问题
 
 - PromQL 查询未接入 rollup 分派（长区间原始表查询受 MaxQueryDays 约束兜底）。
-- without 语义降级；无 lookback delta（取窗口末端 arg_max）。
+- 无 lookback delta（取窗口末端 arg_max）。
 
 ## 指标曲线展示（2026-11-18）
 
