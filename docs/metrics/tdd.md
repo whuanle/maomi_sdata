@@ -4,3 +4,4 @@
 | @METRICS-S1 | `ui/src/design-system/__tests__/charts.test.tsx`、`Chart.test.tsx` | 2026-11-18：全量前端 209/209，构建通过；指标页缩放的浏览器交互验收待完成 |
 | @METRICS-GO1 | `go/cmd/sdata/prometheus_parity_test.go` | 2026-11-22：真实临时 DuckDB 定向通过，selector/aggregate=70、rate=0.5、bad_data 与面板毫秒精度；PromQL 仅对齐当前 C# 子集 |
 | @METRICS-SERIES1 | `MetricSeriesLabelsTests` | 2026-11-29 本地和 154 新增 9 项通过，连同已有回填和汇总回归各 22/22。实际 DI、SQLite、DuckDB 及 Parquet 验证冷热无标签合并、七种聚合、标签过滤、右边界和旧小时计数 |
+| @METRICS-SERIES2 | `MetricSeriesLabelsTests.SeriesHandlerMatchesLiteralLabelsInHotRowsAndParquet` 与 `HourlyFiltersDistinguishAnEmptyLabelFromAMissingOrNullLabel` | 基线复现 3 项。本地和 154 各 29/29，覆盖冷热同桶、完整键、数字键和数组、四条件筛选、小时汇总及空值规则 |

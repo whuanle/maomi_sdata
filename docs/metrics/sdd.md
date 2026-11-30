@@ -23,6 +23,8 @@ metrics_{day}（name/ts/value/labels/kind）和 metrics_rollup_5m/1h（C6）。�
 
 序列查询在聚合前把历史 SQL NULL 标签归入空标签对象。结果按标签与时间桶分组，取最后值时使用原始时间戳。明细与小时汇总按响应约定输出双精度数值，小时计数按汇总行的样本数累加。
 
+明细和小时汇总共用标签筛选。完整标签键绑定为一个 JSON Pointer 路径段，按规范转义 `/` 和 `~`。纯数字键使用 JSONPath 的对象属性语法，避开数组下标匹配。每个条件精确匹配字符串值，缺失键和 JSON null 不命中空字符串。四个或更多条件先判断前两个，通过后用一次列表提取处理其余条件。[DuckDB JSON 函数](https://duckdb.org/docs/1.5/data/json/json_functions) · [JSON Pointer 规范](https://www.rfc-editor.org/rfc/rfc6901.html#section-3)
+
 ## 关键决策
 
 - 解析选型手写零依赖（对比见 STATE.md 决策日志 T710）。

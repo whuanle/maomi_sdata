@@ -86,13 +86,7 @@ public class MetricStore : IMetricStore
         };
 
         var where = new List<string> { "name = $name" };
-        var labels = query.Labels.Where(x => !string.IsNullOrEmpty(x.Key)).Take(10).ToList();
-        for (var i = 0; i < labels.Count; i++)
-        {
-            parameters.Add(new DuckDBParameter($"labelPath{i}", $"$.{labels[i].Key}"));
-            parameters.Add(new DuckDBParameter($"labelValue{i}", labels[i].Value));
-            where.Add($"json_extract_string(labels, $labelPath{i}) = $labelValue{i}");
-        }
+        AddLabelFilters(query.Labels, parameters, where);
 
         var union = QueryDslCompiler.BuildBranchUnion(resolved, "name, labels, ts, value");
         var sql = $$"""
@@ -129,13 +123,7 @@ public class MetricStore : IMetricStore
         };
 
         var where = new List<string> { "name = $name", "bucket_ts >= $start", "bucket_ts < $end" };
-        var labels = query.Labels.Where(x => !string.IsNullOrEmpty(x.Key)).Take(10).ToList();
-        for (var i = 0; i < labels.Count; i++)
-        {
-            parameters.Add(new DuckDBParameter($"labelPath{i}", $"$.{labels[i].Key}"));
-            parameters.Add(new DuckDBParameter($"labelValue{i}", labels[i].Value));
-            where.Add($"json_extract_string(labels, $labelPath{i}) = $labelValue{i}");
-        }
+        AddLabelFilters(query.Labels, parameters, where);
 
         var aggregation = query.Aggregation switch
         {
@@ -158,6 +146,47 @@ public class MetricStore : IMetricStore
 
         return await ReadSeriesAsync(sql, parameters, name, cancellationToken);
     }
+
+    private static void AddLabelFilters(IReadOnlyDictionary<string, string> requested, List<DuckDBParameter> parameters, List<string> where)
+    {
+        var labels = requested.Where(label => !string.IsNullOrEmpty(label.Key)).Take(10).ToArray();
+        if (labels.Length == 0)
+        {
+            return;
+        }
+
+        if (labels.Any(label => label.Value is null))
+        {
+            where.Add("FALSE");
+            return;
+        }
+
+        // 保留前两个条件的短路过滤，其余标签在同一次 JSON 解析中读取。
+        var scalarCount = labels.Length >= 4 ? 2 : labels.Length;
+        var scalarFilters = new string[scalarCount];
+        for (var i = 0; i < scalarCount; i++)
+        {
+            parameters.Add(new DuckDBParameter($"labelPath{i}", LabelPath(labels[i].Key)));
+            parameters.Add(new DuckDBParameter($"labelValue{i}", labels[i].Value));
+            scalarFilters[i] = $"json_extract_string(labels, $labelPath{i}) = $labelValue{i}";
+        }
+
+        if (scalarCount == labels.Length)
+        {
+            where.AddRange(scalarFilters);
+            return;
+        }
+
+        var remaining = labels[scalarCount..];
+        parameters.Add(new DuckDBParameter("labelPaths", remaining.Select(label => LabelPath(label.Key)).ToArray()));
+        parameters.Add(new DuckDBParameter("labelValues", remaining.Select(label => label.Value).ToArray()));
+        where.Add($"CASE WHEN {string.Join(" AND ", scalarFilters)} THEN json_extract_string(labels, $labelPaths::VARCHAR[]) = $labelValues::VARCHAR[] ELSE FALSE END");
+    }
+
+    // 数字键用 JSONPath 的对象属性语法，避免 JSON Pointer 把它解释成数组下标。
+    private static string LabelPath(string key) => key.All(char.IsAsciiDigit)
+        ? $"$.{key}"
+        : "/" + key.Replace("~", "~0", StringComparison.Ordinal).Replace("/", "~1", StringComparison.Ordinal);
 
     private Task<SeriesResponse> ReadSeriesAsync(string sql, IReadOnlyCollection<DuckDBParameter> parameters, string name, CancellationToken cancellationToken)
     {
