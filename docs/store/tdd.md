@@ -85,4 +85,5 @@
 | @STORE-COLD27 | 32/33 对象边界、登记失败、结果提交失败、取消后已登记剩余对象 | 通过存储回调观察首个对象操作前的持久状态；SQLite 触发器阻断单条写入，以故障隔离及重新加载快照验证事务边界 |
 | @STORE-COLD28 | `S3ReadReloadTests` 的并发清理、端点切换及取消用例 | 2026-11-29 本地和 154 专项各 71/71。真实 SQLite、AWS SDK 与隔离 HTTP 端点验证 4 组上限、组内顺序、先登记、单个索引请求失败、端点切换、取消后部分提交及重启重试 |
 | @STORE-COLD29 | `ArchiveSweepIsolationTests` 的无来源变化、热表与 MQ 日表删除、历史隐藏项对账用例 | 2026-11-29 本地和 154 专项各 73/73。以读租约和 DuckDB 日表核验空轮次不取锁，验证真实删除持锁、UTC 边界保留及历史隐藏项只在发布时取锁 |
+| @STORE-COLD30 | `ArchiveSweepIsolationTests.RetentionRechecksReferencesWhenLedgerReloadsDuringReconciliation` 及同键引用、取消和部分提交回归 | 2026-11-29 本地和 154 专项各 74/74。对账查询期间重载台账，核对重新查询、保留新引用及其隐藏状态 |
 | 四类归档、迟到补报、失败重试与重启恢复 | `ArchiveLifecycleTests.cs` + Store 全量；设置页/API 测试 | 2026-11-19：Store 153/153、Metrics 46/46，前端相关 7/7，前端构建通过；未重启部署新后端，真实 S3 四类验收待部署 |

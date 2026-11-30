@@ -338,6 +338,36 @@ public sealed class ArchiveSweepIsolationTests
     }
 
     [Fact]
+    public async Task RetentionRechecksReferencesWhenLedgerReloadsDuringReconciliation()
+    {
+        var reads = new LedgerReads();
+        await using var fixture = new ArchiveFixture(reads);
+        var key = await fixture.AddLedgerRowAsync(Day);
+        var otherKey = await fixture.AddLedgerRowAsync(Day, domain: "iot");
+        await fixture.Ledger.RefreshAsync();
+        fixture.Ledger.Suppress([key]);
+        await fixture.DeleteLedgerRowAsync(key);
+        reads.BeforeObjectKeyRead = async token =>
+        {
+            if (reads.ObjectKeyReadCount == 1)
+            {
+                await fixture.AddLedgerRowAsync(Day, key);
+                await fixture.Ledger.RefreshAsync(token);
+            }
+        };
+
+        await fixture.RunRetentionAsync();
+
+        Assert.Equal(2, reads.ObjectKeyReadCount);
+        Assert.Equal(2, reads.FullReadCount);
+        var updated = await fixture.Ledger.GetSnapshotAsync("metrics", default);
+        Assert.NotNull(updated);
+        Assert.Equal(key, Assert.Single(updated.Entries).ObjectKey);
+        Assert.Empty(await fixture.Ledger.GetAsync("metrics"));
+        Assert.Equal(otherKey, Assert.Single(await fixture.Ledger.GetAsync("iot")).ObjectKey);
+    }
+
+    [Fact]
     public async Task RetentionRemovesOnlyCommittedRowsAndTheirArchiveKeys()
     {
         var reads = new LedgerReads();
@@ -598,6 +628,7 @@ public sealed class ArchiveSweepIsolationTests
         public int ExpiryReadCount => Volatile.Read(ref _expiryReadCount);
         public int ObjectKeyReadCount => Volatile.Read(ref _objectKeyReadCount);
         public bool PauseFullRead { get; init; }
+        public Func<CancellationToken, Task>? BeforeObjectKeyRead { get; set; }
         public TaskCompletionSource FullReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ResumeFullRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -610,6 +641,10 @@ public sealed class ArchiveSweepIsolationTests
                 || command.CommandText.Contains("\"ObjectKey\" = @", StringComparison.Ordinal)))
             {
                 Interlocked.Increment(ref _objectKeyReadCount);
+                if (BeforeObjectKeyRead is { } beforeRead)
+                {
+                    await beforeRead(cancellationToken);
+                }
             }
             else if (readsLedger && command.CommandText.Contains("\"s3_endpoint_key\"", StringComparison.Ordinal)
                 && !command.CommandText.Contains("instr(", StringComparison.OrdinalIgnoreCase))
