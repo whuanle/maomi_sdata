@@ -12,15 +12,27 @@ Feature: 服务状态与总览聚合
 
   @MON-PF13 @auto:xunit
   Scenario: 总览今日行数短缓存
-    Given 管理员连续刷新总览
-    When 两次请求落在缓存 TTL 内
-    Then 通道、存储和 MQ 快照仍刷新今日行数结果复用并不阻塞其他状态字段
+    Given 当前进程收到独立的总览请求
+    When 请求在五秒内先后或并发到达
+    Then 七域今日行数共享一轮统计，通道、存储和 MQ 摘要随各请求刷新
+
+  @MON-PF14 @auto:xunit
+  Scenario: 总览今日行数在过期及跨日后刷新
+    Given 今日行数已经缓存或有请求正在刷新
+    When 缓存过期、UTC 日期变化或刷新请求被取消
+    Then 后续有效请求重新统计当前 UTC 日的行数
 
   @MON-PF01 @auto:xunit
   Scenario: 性能采样区分可用与不可用数据
     Given 服务记录 Store 锁等待、摄取阶段和维护作业耗时及成功工作量，本地存储资源后台采样可能成功或失败
     When 监控系统采集服务性能指标
     Then 返回带有限定边界的累积直方图、计数器及 GC 指标，仅在存储采样可用时返回对应 DuckDB 内存与 WAL 大小
+
+  @MON-PF15 @auto:xunit
+  Scenario: 指标抓取只读取输出所需的监控数据
+    Given 四个数据域有当日数据和历史天对象
+    When 分别抓取 Prometheus 指标与查看服务状态
+    Then 指标包含四域当前日行数，服务状态同时提供历史天对象数量
 
   @MON-S8 @auto:e2e
   Scenario: 共享持久化故障恢复后不再显示提示

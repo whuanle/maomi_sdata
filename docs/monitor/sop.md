@@ -22,7 +22,8 @@
 | 总览页通道全部"有丢弃" | 接入缓冲满（写入速率 > 落库吞吐）：检查 writer 日志、`Ingest:Buffer` 容量配置及 `/metrics` 的 `sdata_ingest_append_seconds`、`sdata_ingest_commit_seconds` 直方图 |
 | 存储卡片热层字节数 0 | 数据库文件未创建（首次启动前）或路径配置变化；核对 `SData:DuckDb:Path` 与数据目录挂载 |
 | /api/overview/status 401 | 需登录态（Bearer token），总览页经统一 api client 携带 |
-| 今日行数刷新滞后最多 5 秒 | PF13 总览只缓存当日批量 count；通道、存储、MQ 摘要实时，跨 UTC 日期自动换键 |
+| 总览今日行数短时滞后 | 同一进程共享上一轮成功统计结果最多 5 秒，UTC 跨日立即重算。通道、存储和 MQ 摘要按请求刷新 |
+| 核对指标抓取与状态页行数 | 对照四域当前 UTC 日的 `sdata_today_rows` 和状态页今日行数。历史天对象数量在服务状态页核对 |
 
 ## 验收流程
 

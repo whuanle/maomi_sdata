@@ -63,9 +63,9 @@ public class IngestWriterService : BackgroundService
                 {
                     // 低水位凑批改为有界等待：凑够半批立即出发，等满 FlushIntervalMs 兜底。
                     // 固定睡满间隔会让高吞吐下批次欠满、循环空转（压测实测损失 ~10% 排水占空比）；
-                    // 5ms 轮询粒度对低流量延迟无感（每批最多多等一个轮询步长）。
+                    // 每个轮询步都检查是否有新的持久化等待者，避免回执等满整个窗口。
                     var waitedMs = 0;
-                    while (_buffer.Reader.Count < batchSize / 2 && waitedMs < _tuning.FlushIntervalMs)
+                    while (_buffer.Reader.Count < batchSize / 2 && !_buffer.HasPersistWaiters && waitedMs < _tuning.FlushIntervalMs)
                     {
                         var step = Math.Min(5, _tuning.FlushIntervalMs - waitedMs);
                         await Task.Delay(step, stoppingToken);
@@ -142,8 +142,10 @@ public class IngestWriterService : BackgroundService
         // 按（类型，天）分组；同一类型同一天复用表名，避免每条记录重复拼接字符串
         var groups = new Dictionary<(IngestKind Kind, string Table), List<object>>();
         var tableNames = new Dictionary<(IngestKind Kind, DateOnly Day), string>();
+        long reservedBytes = 0;
         foreach (var item in batch)
         {
+            reservedBytes += item.ReservedBytes;
             var time = GetTimestamp(item.Kind, item.Record);
             var day = DateOnly.FromDateTime(time.UtcDateTime);
             if (!tableNames.TryGetValue((item.Kind, day), out var table))
@@ -209,8 +211,10 @@ public class IngestWriterService : BackgroundService
 
             foreach (var group in groups)
             {
-                _buffer.MarkProcessed(group.Key.Kind, group.Value);
+                _buffer.MarkProcessed(group.Key.Kind, group.Value.Count);
             }
+
+            _buffer.ReleaseBufferedBytes(reservedBytes);
         }
         finally
         {
