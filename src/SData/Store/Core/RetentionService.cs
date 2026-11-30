@@ -142,28 +142,18 @@ public class RetentionService : BackgroundService
         }
 
         var metadataOnly = new HashSet<string>(StringComparer.Ordinal);
-        HashSet<string> newlyHidden;
-        using (await _connectionManager.ChangeSourcesAsync(cancellationToken))
+        var keysToHide = expired.Where(row => row.DeletePending || !shared.Contains(row.ObjectKey)).Select(row => row.ObjectKey);
+        var newlyHidden = new HashSet<string>(StringComparer.Ordinal);
+        if (keysToHide.Any() || FindExpiredTables().Any())
         {
-            var (mqDays, _) = ArchiveService.ResolveRetention(DataDomain.Logs, _settingsProvider.GetRetention(), _systemOptions.DuckDb);
-            if (mqDays > 0)
+            using var handoff = await _connectionManager.ChangeSourcesAsync(cancellationToken);
+            // 等待读者期间表目录或保留配置可能变化，持锁后重新确认热表。
+            foreach (var table in FindExpiredTables())
             {
-                var cutoff = new DateTimeOffset(DateTimeOffset.UtcNow.UtcDateTime.Date, TimeSpan.Zero).AddDays(-mqDays);
-                foreach (var table in _connectionManager.GetManagedTables(TimeTables.MqConsumptionPrefix))
-                {
-                    if (TimeTables.ParseDay(table) is { } day && day < cutoff)
-                        await DropTableAsync(table, cancellationToken);
-                }
+                await DropTableAsync(table, cancellationToken);
             }
 
-            await DropExpiredAsync(DataDomain.Logs, TimeTables.LogsPrefix, cancellationToken);
-            await DropExpiredAsync(DataDomain.Traces, TimeTables.TracesPrefix, cancellationToken);
-            await DropExpiredAsync(DataDomain.Metrics, TimeTables.MetricsPrefix, cancellationToken);
-            await DropExpiredAsync(DataDomain.Iot, TimeTables.IotPrefix, cancellationToken);
-            await DropExpiredAsync(DataDomain.RumSession, TimeTables.RumSessionPrefix, cancellationToken);
-            await DropExpiredAsync(DataDomain.RumEvent, TimeTables.RumEventPrefix, cancellationToken);
-            await DropExpiredAsync(DataDomain.RumReplay, TimeTables.RumReplayPrefix, cancellationToken);
-            newlyHidden = _ledgerCache.Suppress(expired.Where(row => row.DeletePending || !shared.Contains(row.ObjectKey)).Select(row => row.ObjectKey));
+            newlyHidden = _ledgerCache.Suppress(keysToHide);
             newlyHidden.ExceptWith(expired.Where(row => row.DeletePending).Select(row => row.ObjectKey));
         }
 
@@ -532,33 +522,40 @@ public class RetentionService : BackgroundService
         }
     }
 
-    private async Task DropExpiredAsync(DataDomain domain, string prefix, CancellationToken cancellationToken)
+    private IEnumerable<string> FindExpiredTables()
     {
-        var (hotDays, coldDays) = ArchiveService.ResolveRetention(domain, _settingsProvider.GetRetention(), _systemOptions.DuckDb);
-        if (hotDays <= 0)
+        var today = new DateTimeOffset(DateTimeOffset.UtcNow.UtcDateTime.Date, TimeSpan.Zero);
+        var retention = _settingsProvider.GetRetention();
+        var (mqDays, _) = ArchiveService.ResolveRetention(DataDomain.Logs, retention, _systemOptions.DuckDb);
+        if (mqDays > 0)
         {
-            return;
+            foreach (var table in FindExpiredDayTables(TimeTables.MqConsumptionPrefix, today.AddDays(-mqDays)))
+            {
+                yield return table;
+            }
         }
 
-        var today = new DateTimeOffset(DateTimeOffset.UtcNow.UtcDateTime.Date, TimeSpan.Zero);
-        var cutoff = coldDays > 0 ? today.AddDays(-(hotDays + coldDays)) : today.AddDays(-hotDays);
-        foreach (var table in _connectionManager.GetManagedTables(prefix))
+        foreach (var (domain, prefix) in ArchiveService.Domains)
         {
-            var day = TimeTables.ParseDay(table);
-            if (day == null || day.Value >= cutoff)
+            var (hotDays, coldDays) = ArchiveService.ResolveRetention(domain, retention, _systemOptions.DuckDb);
+            // 冷层开启时由归档服务清理已发布批次，保留未发布的迟到数据。
+            if (hotDays <= 0 || coldDays > 0)
             {
                 continue;
             }
 
-            // 冷层开启时由归档服务清理已发布批次；绝不删除未发布的迟到数据。
-            if (coldDays > 0 || TimeTables.IsArchive(table))
+            foreach (var table in FindExpiredDayTables(prefix, today.AddDays(-hotDays)))
             {
-                continue;
+                if (!TimeTables.IsArchive(table))
+                {
+                    yield return table;
+                }
             }
-
-            await DropTableAsync(table, cancellationToken);
         }
     }
+
+    private IEnumerable<string> FindExpiredDayTables(string prefix, DateTimeOffset cutoff) =>
+        _connectionManager.GetManagedTables(prefix).Where(table => TimeTables.ParseDay(table) is { } day && day < cutoff);
 
     private async Task DropTableAsync(string table, CancellationToken cancellationToken)
     {
