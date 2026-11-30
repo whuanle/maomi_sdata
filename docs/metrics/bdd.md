@@ -151,6 +151,20 @@ Feature: 指标查询
     When 选取前 K 或后 K 个序列
     Then NaN 排在所有可比较值之后，无穷值按数值顺序参与排名
 
+  @METRICS-PROM18 @auto:xunit
+  Scenario: PromQL 按逻辑标签集合选择最新样本
+    Given 同一指标的冷热样本拥有相同标签，JSON 属性顺序不同
+    When 查询即时值、范围桶或对选择器做聚合
+    Then 同一序列每桶只保留最近的非空样本
+    And 计数、求和和排名使用归并后的序列
+
+  @METRICS-PROM19 @auto:xunit
+  Scenario: PromQL rate 在回看窗口内合并等价标签
+    Given 同一序列的最高值和最低值来自两个标签属性顺序不同的样本
+    When 执行即时或跨批次的范围 rate
+    Then 每个有样本的窗口使用整个逻辑序列的极值计算一个速率
+    And 部分末桶使用实际结束时间
+
   @METRICS-S1 @manual
   Scenario: 指标曲线统一展示
     Given 查询返回多组标签的指标序列

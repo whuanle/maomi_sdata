@@ -889,6 +889,105 @@ public class PromqlExecutorTests : IDisposable
         Assert.Equal(3, point.Metric.Count);
     }
 
+    [Fact]
+    public async Task CanonicalSeries_PicksOneLatestSampleFromHotAndColdData()
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var from = midnight.AddMilliseconds(-750);
+        var to = midnight.AddMilliseconds(900);
+        const string rawA = """{"host":"a","region":"east"}""";
+        const string rawB = """{"region":"east","host":"a"}""";
+        Insert("canonical_fixture", from.AddMilliseconds(50), 50, rawA);
+        Insert("canonical_fixture", midnight.AddMilliseconds(100), 18, rawA);
+        Insert("canonical_fixture", midnight.AddMilliseconds(500), 1, rawB);
+        var parquet = Path.Combine(_tempDirectory, "canonical-labels.parquet");
+        var escapedPath = parquet.Replace("'", "''", StringComparison.Ordinal);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            COPY (
+                SELECT 'canonical_fixture' AS name, CAST($ts AS TIMESTAMP) + offset_ms * INTERVAL '1 millisecond' AS ts,
+                       sample::DOUBLE AS value, labels
+                FROM (VALUES (0, 10, $labels_b), (200, NULL, $labels_b), (600, 2, $labels_a)) v(offset_ms, sample, labels)
+            ) TO '{{escapedPath}}' (FORMAT PARQUET)
+            """, [new DuckDBParameter("ts", midnight.UtcDateTime), new DuckDBParameter("labels_a", rawA), new DuckDBParameter("labels_b", rawB)]);
+        var executor = new PromqlExecutor(_connectionManager, new LocalOnlyResolver(_connectionManager, parquet),
+            SystemSettingsProvider.FileOnly(new SystemOptions()));
+
+        var instant = await executor.ExecuteAsync("canonical_fixture", from, to, null);
+        var point = Assert.Single(instant.Result);
+        Assert.Equal((to.AddMilliseconds(-1), 2d), point.Value);
+        var before = QueryCount();
+        var matrix = await executor.ExecuteAsync("canonical_fixture", from, to, TimeSpan.FromSeconds(1));
+
+        var series = Assert.Single(matrix.Result);
+        Assert.Equal("a", series.Metric["host"]);
+        Assert.Equal("east", series.Metric["region"]);
+        Assert.Equal([(from.AddMilliseconds(999), 18d), (to.AddMilliseconds(-1), 2d)], series.Values);
+        Assert.Equal(1, QueryCount() - before);
+    }
+
+    [Fact]
+    public async Task CanonicalSeries_MergesRateExtremaAcrossRawLabelsAndBatches()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var to = from.AddMilliseconds(130500);
+        var step = TimeSpan.FromSeconds(1);
+        var window = TimeSpan.FromMilliseconds(2500);
+        var input = new (int Offset, double Value, string Labels)[]
+        {
+            (0, 10d, """{"host":"a","region":"east"}"""),
+            (500, 18d, """{"region":"east","host":"a"}"""),
+            (1700, 15d, """{"host":"a","region":"east"}"""),
+            (127200, 2d, """{"region":"east","host":"a"}"""),
+            (128100, 24d, """{"host":"a","region":"east"}"""),
+            (129200, 4d, """{"region":"east","host":"a"}"""),
+            (130300, 60d, """{"host":"a","region":"east"}"""),
+            (130500, 999d, """{"region":"east","host":"a"}"""),
+        };
+        foreach (var (offset, value, labels) in input)
+        {
+            Insert("canonical_rate", from.AddMilliseconds(offset), value, labels);
+        }
+
+        var instant = await _executor.ExecuteAsync("rate(canonical_rate[2500ms])", from, from.AddSeconds(1), null);
+        Assert.Equal(4d, Assert.Single(instant.Result).Value!.Value.Value);
+        var before = QueryCount();
+        var matrix = await _executor.ExecuteAsync("rate(canonical_rate[2500ms])", from, to, step);
+        var item = Assert.Single(matrix.Result);
+        Assert.Equal("east", item.Metric["region"]);
+        Assert.Equal(ExpectedRates(input.Select(sample => (from.AddMilliseconds(sample.Offset), sample.Value)).ToArray(), from, to, step, window), item.Values);
+        Assert.Equal(2, QueryCount() - before);
+    }
+
+    [Theory]
+    [InlineData("count(canonical_aggregate)", 2d)]
+    [InlineData("sum(canonical_aggregate)", 48d)]
+    [InlineData("topk(1, canonical_aggregate)", 30d)]
+    public async Task CanonicalSeries_AggregatesLogicalSeriesAfterSelection(string expression, double expected)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("canonical_aggregate", from, 50, """{"region":"east","host":"a"}""");
+        Insert("canonical_aggregate", from.AddMilliseconds(500), 18, """{"host":"a","region":"east"}""");
+        Insert("canonical_aggregate", from.AddMilliseconds(600), 30, """{"host":"b","region":"east"}""");
+
+        var vector = await _executor.ExecuteAsync(expression, from, from.AddSeconds(1), null);
+        var matrix = await _executor.ExecuteAsync(expression, from, from.AddSeconds(2), TimeSpan.FromSeconds(1));
+
+        Assert.Equal(expected, Assert.Single(vector.Result).Value!.Value.Value);
+        Assert.Equal((from.AddMilliseconds(999), expected), Assert.Single(Assert.Single(matrix.Result).Values));
+    }
+
+    [Fact]
+    public async Task CanonicalSeries_KeepsHistoricalDuplicateKeysDistinct()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("canonical_legacy", from, 2, """{"host":"old","host":"a","region":"east"}""");
+        Insert("canonical_legacy", from.AddMilliseconds(300), 8, """{"region":"east","host":"a"}""");
+        var instant = await _executor.ExecuteAsync("canonical_legacy", from, from.AddSeconds(1), null);
+
+        Assert.Equal([2d, 8d], instant.Result.Select(series => series.Value!.Value.Value).Order());
+        Assert.All(instant.Result, series => Assert.Equal("a", series.Metric["host"]));
+    }
+
     private static List<(DateTimeOffset Time, double Value)> ExpectedRates(
         (DateTimeOffset Time, double Value)[] samples, DateTimeOffset from, DateTimeOffset to, TimeSpan step, TimeSpan window)
     {
