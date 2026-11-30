@@ -12,9 +12,15 @@ Feature: 服务状态与总览聚合
 
   @MON-PF13 @auto:xunit
   Scenario: 总览今日行数短缓存
-    Given 管理员连续刷新总览
-    When 两次请求落在缓存 TTL 内
-    Then 通道、存储和 MQ 快照仍刷新今日行数结果复用并不阻塞其他状态字段
+    Given 当前进程收到独立的总览请求
+    When 请求在五秒内先后或并发到达
+    Then 七域今日行数共享一轮统计，通道、存储和 MQ 摘要随各请求刷新
+
+  @MON-PF14 @auto:xunit
+  Scenario: 总览今日行数在过期及跨日后刷新
+    Given 今日行数已经缓存或有请求正在刷新
+    When 缓存过期、UTC 日期变化或刷新请求被取消
+    Then 后续有效请求重新统计当前 UTC 日的行数
 
   @MON-PF01 @auto:xunit
   Scenario: 性能采样区分可用与不可用数据
