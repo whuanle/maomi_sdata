@@ -313,6 +313,13 @@ Feature: 数据接入
     When 管理器读取实例列表计算期望集（指纹 = 配置 JSON）
     Then 仅可运行实例进入期望集且指纹稳定；配置变化产生新指纹触发对应实例消费者重启，其余实例不受影响
 
+  @INGEST-MQ-SHUTDOWN-BATCH @auto:xunit
+  Scenario: 多个消费者同时停止时独立处理已退出的实例
+    Given 两个消费者在收到取消后仍未退出，另一个实例更新配置，并有新实例加入
+    When 管理器协调立即重试和配置变更
+    Then 本轮发出全部取消请求，按一轮共享期限等待
+    And 新实例和已经退出的实例及时启动，未退出的实例在后续轮次退出后才重建
+
   @INGEST-MQ-SAVED-CONFIG @auto:xunit
   Scenario: 复用未变的已保存配置并按实例更新消费者
     Given SQLite 已保存两个运行中的消费实例和它们的主题解析规则

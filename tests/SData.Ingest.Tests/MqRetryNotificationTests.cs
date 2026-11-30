@@ -1036,6 +1036,86 @@ public class MqRetryNotificationTests
     }
 
     [Fact]
+    public async Task ReconcileRestartsReadyConsumersWhileOthersAreStillStopping()
+    {
+        const long firstId = 8_700_000_000_000_000_570;
+        var options = new SystemOptions { Mq = Enumerable.Range(0, 3).Select(CreateInstance).ToList() };
+        using var manager = new MqConsumerManagerService(SystemSettingsProvider.FileOnly(options),
+            new SData.Store.IngestBuffer(new SData.Store.TuningState()), new MqLogDecoder(new SData.Ingest.Services.OtlpProtoParserService()),
+            NullLogger<MqConsumerManagerService>.Instance);
+        var entries = (Dictionary<string, Func<MqInstanceOptions, CancellationToken, Task>>)typeof(MqConsumerManagerService)
+            .GetField("_consumerEntries", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(manager)!;
+        var started = Signals();
+        var restarted = Signals();
+        var cancelled = Signals();
+        var launches = new int[4];
+        var releaseConsumers = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseCallback = new ManualResetEventSlim();
+        entries["kafka"] = async (instance, token) =>
+        {
+            var index = (int)(instance.Id - firstId);
+            var generation = Interlocked.Increment(ref launches[index]);
+            if (generation == 1 && index < 2)
+            {
+                using var registration = token.Register(() =>
+                {
+                    cancelled[index].TrySetResult();
+                    if (index == 0) releaseCallback.Wait();
+                });
+                started[index].TrySetResult();
+                await releaseConsumers.Task;
+                return;
+            }
+
+            (generation == 1 ? started : restarted)[index].TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+        };
+        Task? reconcile = null;
+        try
+        {
+            await manager.ReconcileAsync();
+            await Task.WhenAll(started.Take(3).Select(signal => signal.Task)).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(manager.RequestRetry(firstId));
+            Assert.True(manager.RequestRetry(firstId));
+            options.Mq[1].GroupId = "changed";
+            options.Mq[2].GroupId = "changed";
+            options.Mq.Add(CreateInstance(3));
+
+            reconcile = Task.Run(manager.ReconcileAsync);
+            await Task.WhenAll(cancelled[0].Task, cancelled[1].Task, restarted[2].Task, started[3].Task)
+                .WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(restarted[0].Task.IsCompleted);
+            Assert.False(restarted[1].Task.IsCompleted);
+            await reconcile.WaitAsync(TimeSpan.FromSeconds(7));
+            Assert.False(restarted[0].Task.IsCompleted);
+            Assert.False(restarted[1].Task.IsCompleted);
+
+            releaseCallback.Set();
+            releaseConsumers.TrySetResult();
+            await manager.ReconcileAsync();
+            await Task.WhenAll(restarted[0].Task, restarted[1].Task).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(new[] { 2, 2, 2, 1 }, launches);
+        }
+        finally
+        {
+            releaseCallback.Set();
+            releaseConsumers.TrySetResult();
+            if (reconcile != null) await reconcile;
+            options.Mq.Clear();
+            await manager.ReconcileAsync();
+        }
+
+        static TaskCompletionSource[] Signals() => Enumerable.Range(0, 4)
+            .Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+
+        static MqInstanceOptions CreateInstance(int index) => new()
+        {
+            Id = firstId + index, Enabled = true, BootstrapServers = "unused",
+            Topics = [new() { Name = "logs" }],
+        };
+    }
+
+    [Fact]
     public async Task ImmediateRetryCoalescesRequestsAndNeverOverlapsConsumers()
     {
         var id = Random.Shared.NextInt64(1_000_000, long.MaxValue);
