@@ -217,6 +217,34 @@ public sealed class S3ReadReloadTests
     }
 
     [Fact]
+    public async Task PendingRetentionWaitsForTheOriginalS3EndpointAfterRestart()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        var previousRoot = AppConst.ContentRoot;
+        AppConst.ContentRoot = fixture.Root.FullName;
+        try
+        {
+            await fixture.AddExpiredArchiveAsync(ObjectKey, fixture.Previous.Endpoint);
+            await fixture.MarkArchiveDeletePendingAsync(ObjectKey);
+            await fixture.SaveAsync(fixture.Replacement.Endpoint, "fixture-key");
+            await fixture.RunRetentionAfterRestartAsync();
+            Assert.Equal(0, fixture.Replacement.DeleteCount);
+            Assert.Equal(0, fixture.Previous.DeleteCount);
+            Assert.Equal(ObjectKey, Assert.Single(await fixture.ReadArchiveKeysAsync()));
+
+            await fixture.SaveAsync(fixture.Previous.Endpoint, "fixture-key");
+            await fixture.RunRetentionAfterRestartAsync();
+            Assert.Equal(2, fixture.Previous.DeleteCount);
+            Assert.Equal(0, fixture.Replacement.DeleteCount);
+            Assert.Empty(await fixture.ReadArchiveKeysAsync());
+        }
+        finally
+        {
+            AppConst.ContentRoot = previousRoot;
+        }
+    }
+
+    [Fact]
     public async Task ArchiveChecksAppliedRouteBeforeUploadAndRecordsActualEndpoint()
     {
         await using var fixture = await Fixture.StartAsync();
@@ -856,6 +884,14 @@ public sealed class S3ReadReloadTests
                     Assert.True(await reader.ReadAsync(Token));
                     return reader.GetString(0);
                 }, Token);
+
+        public async Task MarkArchiveDeletePendingAsync(string key)
+        {
+            await using var scope = _services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"""UPDATE "ColdArchives" SET "delete_pending" = 1 WHERE "ObjectKey" = {key}""", Token);
+        }
 
         public async Task RunRetentionAfterRestartAsync()
         {

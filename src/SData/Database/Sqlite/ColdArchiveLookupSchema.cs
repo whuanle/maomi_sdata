@@ -48,7 +48,7 @@ internal static class ColdArchiveLookupSchema
         }
 
         command.Parameters.Clear();
-        foreach (var secondaryIndex in new[] { DatabaseContext.ColdArchiveExpiryIndexName, DatabaseContext.ColdArchiveObjectKeyIndexName })
+        foreach (var secondaryIndex in new[] { DatabaseContext.ColdArchiveExpiryIndexName, DatabaseContext.ColdArchiveObjectKeyIndexName, DatabaseContext.ColdArchivePendingDeleteIndexName })
         {
             var statement = FindIndexStatement(statements, secondaryIndex);
             if (statement is not null)

@@ -307,12 +307,17 @@ public sealed class ColdLedgerCache
             await using var scope = _scopeFactory.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
             var rows = await db.ColdArchives
-                .Select(x => new { x.Id, x.Domain, x.Day, x.ObjectKey, x.RowCount, x.S3EndpointKey })
+                .Select(x => new { x.Id, x.Domain, x.Day, x.ObjectKey, x.RowCount, x.S3EndpointKey, x.DeletePending })
                 .ToListAsync(cancellationToken);
 
             var domains = new Dictionary<string, (List<ShardEntry> Entries, Dictionary<string, List<string>> Archives)>(StringComparer.Ordinal);
             foreach (var row in rows)
             {
+                if (row.DeletePending)
+                {
+                    _suppressedObjectKeys.TryAdd(row.ObjectKey, 0);
+                }
+
                 var entry = CreateEntry(row.Id, row.Day, row.ObjectKey, row.RowCount, row.S3EndpointKey, out var parts);
                 if (entry is null)
                 {

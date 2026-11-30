@@ -12,6 +12,7 @@ public partial class DatabaseContext
     internal const string ColdArchiveBatchLookupIndexName = "IX_ColdArchives_Domain_lookup_batch_id";
     internal const string ColdArchiveExpiryIndexName = "IX_ColdArchives_Domain_Day";
     internal const string ColdArchiveObjectKeyIndexName = "IX_ColdArchives_ObjectKey";
+    internal const string ColdArchivePendingDeleteIndexName = "IX_ColdArchives_DeletePending";
 
     private void ConfigureAudit(ModelBuilder modelBuilder)
     {
@@ -187,9 +188,11 @@ public partial class DatabaseContext
 
         modelBuilder.Entity<ColdArchiveEntity>(e =>
         {
+            e.Property(x => x.DeletePending).HasDefaultValue(false);
             e.HasIndex(x => new { x.Domain, x.LookupBatchId }).HasDatabaseName(ColdArchiveBatchLookupIndexName);
             e.HasIndex(x => new { x.Domain, x.Day }).HasDatabaseName(ColdArchiveExpiryIndexName);
             e.HasIndex(x => x.ObjectKey).HasDatabaseName(ColdArchiveObjectKeyIndexName);
+            e.HasIndex(x => x.DeletePending).HasDatabaseName(ColdArchivePendingDeleteIndexName).HasFilter("\"delete_pending\" = 1");
         });
     }
 }

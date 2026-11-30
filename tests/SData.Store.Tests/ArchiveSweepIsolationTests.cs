@@ -310,7 +310,7 @@ public sealed class ArchiveSweepIsolationTests
         await fixture.RunRetentionAsync();
 
         Assert.Equal(1, reads.FullReadCount);
-        Assert.Equal(1, reads.ObjectKeyReadCount);
+        Assert.Equal(2, reads.ObjectKeyReadCount);
         Assert.Same(unrelated, await fixture.Ledger.GetSnapshotAsync("iot", default));
         Assert.NotNull(previous);
         Assert.Equal(2, previous.Entries.Length);
@@ -326,7 +326,7 @@ public sealed class ArchiveSweepIsolationTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task RetentionKeepsDuplicateKeyHiddenWhileAnotherDomainReferencesIt(bool cached)
+    public async Task RetentionPreservesSharedObjectWhileAnotherDomainReferencesIt(bool cached)
     {
         var reads = new LedgerReads();
         await using var fixture = new ArchiveFixture(reads);
@@ -349,15 +349,21 @@ public sealed class ArchiveSweepIsolationTests
         Assert.Equal(key, Assert.Single(await fixture.ReadPersistedKeysAsync()));
         Assert.Null(await fixture.Ledger.GetSnapshotAsync("metrics", default));
         Assert.NotNull(await fixture.Ledger.GetSnapshotAsync("iot", default));
-        Assert.Empty(await fixture.Ledger.GetAsync("iot"));
+        Assert.True(await new LocalObjectStore().ExistsAsync(key));
+        if (cached)
+        {
+            Assert.Equal(key, Assert.Single(await fixture.Ledger.GetAsync("iot")).ObjectKey);
+        }
+
+        Assert.Equal(key, Assert.Single(await fixture.CreateLedger().GetAsync("iot")).ObjectKey);
         await fixture.DeleteLedgerRowAsync(key);
+        await fixture.Ledger.RefreshAsync();
         await fixture.RunRetentionAsync();
         Assert.Null(await fixture.Ledger.GetSnapshotAsync("iot", default));
-        Assert.Equal(1, reads.FullReadCount);
     }
 
     [Fact]
-    public async Task RetentionDatabaseFailureKeepsDeletedObjectHiddenUntilRetryCommits()
+    public async Task RetentionDatabaseFailureKeepsDeletedObjectHiddenAcrossCacheRestart()
     {
         var reads = new LedgerReads();
         await using var fixture = new ArchiveFixture(reads);
@@ -366,17 +372,39 @@ public sealed class ArchiveSweepIsolationTests
         await fixture.Ledger.RefreshAsync();
         await fixture.SetLedgerDeleteFailureAsync(true);
 
-        await fixture.RunRetentionAsync();
+        await fixture.RunRetentionAsync(new ObserveDelete(async deleting =>
+        {
+            Assert.Equal(key, deleting);
+            Assert.True(await fixture.IsDeletePendingAsync(key));
+        }));
 
         Assert.Equal(key, Assert.Single(await fixture.ReadPersistedKeysAsync()));
         Assert.NotNull(await fixture.Ledger.GetSnapshotAsync("metrics", default));
         Assert.Empty(await fixture.Ledger.GetAsync("metrics"));
         Assert.False(await new LocalObjectStore().ExistsAsync(key));
+        var restarted = fixture.CreateLedger();
+        Assert.NotNull(await restarted.GetSnapshotAsync("metrics", default));
+        Assert.Empty(await restarted.GetAsync("metrics"));
         await fixture.SetLedgerDeleteFailureAsync(false);
-        await fixture.RunRetentionAsync();
+        fixture.Options.Retention.Metrics.ColdDays = 0;
+        await fixture.RunRetentionAsync(ledger: restarted);
         Assert.Empty(await fixture.ReadPersistedKeysAsync());
-        Assert.Null(await fixture.Ledger.GetSnapshotAsync("metrics", default));
-        Assert.Equal(1, reads.FullReadCount);
+        Assert.Null(await restarted.GetSnapshotAsync("metrics", default));
+    }
+
+    [Fact]
+    public async Task RetentionLeavesPrimaryObjectIntactWhenPendingRecordCannotBeWritten()
+    {
+        await using var fixture = new ArchiveFixture();
+        var key = await fixture.AddLedgerRowAsync(Day.AddDays(-40));
+        await fixture.WriteColdObjectAsync(key);
+        await fixture.BlockPendingWriteAsync();
+
+        await fixture.RunRetentionAsync();
+
+        Assert.True(await new LocalObjectStore().ExistsAsync(key));
+        Assert.False(await fixture.IsDeletePendingAsync(key));
+        Assert.Equal(key, Assert.Single(await fixture.CreateLedger().GetAsync("metrics")).ObjectKey);
     }
 
     [Fact]
@@ -470,6 +498,21 @@ public sealed class ArchiveSweepIsolationTests
         }
     }
 
+    private sealed class ObserveDelete(Func<string, Task> beforeDelete) : IObjectStore
+    {
+        private readonly LocalObjectStore _inner = new();
+
+        public Task<bool> ExistsAsync(string key, CancellationToken token = default) => _inner.ExistsAsync(key, token);
+
+        public Task DownloadAsync(string key, string path, CancellationToken token = default) => _inner.DownloadAsync(key, path, token);
+
+        public async Task DeleteAsync(string key, CancellationToken token = default)
+        {
+            await beforeDelete(key);
+            await _inner.DeleteAsync(key, token);
+        }
+    }
+
     private sealed class CancelAfterSave(CancellationTokenSource cancellation) : SaveChangesInterceptor
     {
         public override async ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData eventData, int result, CancellationToken cancellationToken = default)
@@ -542,13 +585,15 @@ public sealed class ArchiveSweepIsolationTests
             return key;
         }
 
-        public async Task RunRetentionAsync(IObjectStore? objects = null, CancellationToken cancellationToken = default)
+        public ColdLedgerCache CreateLedger() => new(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<ColdLedgerCache>.Instance);
+
+        public async Task RunRetentionAsync(IObjectStore? objects = null, CancellationToken cancellationToken = default, ColdLedgerCache? ledger = null)
         {
             await new DuckDbSchemaBootstrapper(Manager, NullLogger<DuckDbSchemaBootstrapper>.Instance).ApplyAsync(cancellationToken);
             var settings = SystemSettingsProvider.FileOnly(Options);
             objects ??= new LocalObjectStore();
             using var cache = new ColdCacheService(settings, new TuningState(), objects, NullLogger<ColdCacheService>.Instance);
-            using var retention = new RetentionService(Manager, Options, settings, objects, cache, Ledger,
+            using var retention = new RetentionService(Manager, Options, settings, objects, cache, ledger ?? Ledger,
                 _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<RetentionService>.Instance);
             await retention.RunOnceAsync(cancellationToken);
         }
@@ -575,6 +620,25 @@ public sealed class ArchiveSweepIsolationTests
             {
                 await db.Database.ExecuteSqlRawAsync("""DROP TRIGGER "fixture_block_archive_delete" """);
             }
+        }
+
+        public async Task<bool> IsDeletePendingAsync(string key)
+        {
+            await using var scope = _services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            return await db.Database.SqlQuery<int>(
+                $"""SELECT "delete_pending" AS "Value" FROM "ColdArchives" WHERE "ObjectKey" = {key}""")
+                .SingleAsync() != 0;
+        }
+
+        public async Task BlockPendingWriteAsync()
+        {
+            await using var scope = _services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
+            await db.Database.ExecuteSqlRawAsync("""
+                CREATE TRIGGER "fixture_block_pending" BEFORE UPDATE OF "delete_pending" ON "ColdArchives"
+                BEGIN SELECT RAISE(ABORT, 'fixture'); END
+                """);
         }
 
         public async Task<List<string>> ReadPersistedKeysAsync()

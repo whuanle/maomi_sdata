@@ -183,6 +183,27 @@ public class ColdArchiveTests : IDisposable
             .SingleAsync();
     }
 
+    [Fact]
+    public async Task SchemaReconcilerAddsDeletionStateAndPartialIndexToOldLedger()
+    {
+        await _dbContext.Database.ExecuteSqlRawAsync("""DROP INDEX "IX_ColdArchives_DeletePending" """);
+        await _dbContext.Database.ExecuteSqlRawAsync("""ALTER TABLE "ColdArchives" DROP COLUMN "delete_pending" """);
+        await _dbContext.Database.ExecuteSqlRawAsync("""
+            INSERT INTO "ColdArchives" ("Domain", "Day", "ObjectKey", "RowCount", "ArchivedTime", "CreateUserId", "CreateTime", "UpdateUserId", "UpdateTime", "IsDeleted")
+            VALUES ('logs', '20210101', 'data/cold/logs/20210101.parquet', 1, '2021-01-01', 0, '2021-01-01', 0, '2021-01-01', 0)
+            """);
+
+        SchemaReconciler.Apply(_dbContext, NullLogger.Instance);
+        SchemaReconciler.Apply(_dbContext, NullLogger.Instance);
+
+        var pending = await _dbContext.Database.SqlQueryRaw<int>("""SELECT "delete_pending" AS "Value" FROM "ColdArchives" """).SingleAsync();
+        Assert.Equal(0, pending);
+        const string indexName = "IX_ColdArchives_DeletePending";
+        var indexCount = await _dbContext.Database.SqlQuery<int>(
+            $"""SELECT COUNT(*) AS "Value" FROM pragma_index_list('ColdArchives') WHERE name = {indexName} AND partial = 1""").SingleAsync();
+        Assert.Equal(1, indexCount);
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
