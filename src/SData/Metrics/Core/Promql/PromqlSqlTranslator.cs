@@ -210,7 +210,15 @@ public static class PromqlSqlTranslator
         }
 
         var parameters = new List<DuckDBParameter>(inner.Parameters);
-        var op = aggregate.Operator;
+        if (aggregate.Operator is "topk" or "bottomk")
+        {
+            var input = inner.ProjectedLabelNames == null ? inner.Sql : PackProjectedLabels(inner, parameters, byBucket);
+            var groupKey = aggregate.GroupingLabels is { Count: > 0 } labels
+                ? RankingGroupKey(labels, inner.HasMetricName, parameters)
+                : null;
+            return BuildRanking(aggregate, inner, parameters, input, groupKey, byBucket);
+        }
+
         var projectsLabels = aggregate.GroupingLabels is { Count: > 0 };
 
         var keys = projectsLabels
@@ -221,46 +229,82 @@ public static class PromqlSqlTranslator
             }).ToArray()
             : [];
 
-        string outerSql;
-        if (op is "topk" or "bottomk")
+        var groups = new List<string>(keys.Length + 1);
+        if (byBucket)
         {
-            parameters.Add(new DuckDBParameter("topn", aggregate.Param ?? 10));
-            var direction = op == "topk" ? "DESC" : "ASC";
-            var keyOut = projectsLabels
-                ? KeyProjections(aggregate.GroupingLabels!, keys)
-                : "ranked.labels";
-            // 按源样本值排序，避免按投影出的同名 value 标签排序。
-            outerSql = byBucket
-                ? $"""
-                    SELECT ranked.bucket, {keyOut}, ranked.value
-                    FROM (
-                        SELECT bucket, labels, value FROM ({inner.Sql})
-                        QUALIFY row_number() OVER (PARTITION BY bucket ORDER BY value {direction}) <= $topn
-                    ) AS ranked
-                    ORDER BY ranked.bucket, ranked.value {direction}
-                    """
-                : $"SELECT {keyOut}, ranked.value FROM ({inner.Sql}) AS ranked ORDER BY ranked.value {direction} LIMIT $topn";
-        }
-        else
-        {
-            var groups = new List<string>(keys.Length + 1);
-            if (byBucket)
-            {
-                groups.Add("samples.bucket");
-            }
-
-            groups.AddRange(keys);
-            var groupClause = groups.Count > 0 ? $"GROUP BY {string.Join(", ", groups)}" : "HAVING count(*) > 0";
-            var labelOut = projectsLabels ? KeyProjections(aggregate.GroupingLabels!, keys) : "NULL AS labels";
-            var bucketOut = byBucket ? "samples.bucket, " : string.Empty;
-            var orderBy = byBucket ? "ORDER BY samples.bucket" : string.Empty;
-            outerSql = $"SELECT {bucketOut}{labelOut}, {AggregateValue(aggregate)} AS value FROM ({inner.Sql}) AS samples {groupClause} {orderBy}";
+            groups.Add("samples.bucket");
         }
 
+        groups.AddRange(keys);
+        var groupClause = groups.Count > 0 ? $"GROUP BY {string.Join(", ", groups)}" : "HAVING count(*) > 0";
+        var labelOut = projectsLabels ? KeyProjections(aggregate.GroupingLabels!, keys) : "NULL AS labels";
+        var bucketOut = byBucket ? "samples.bucket, " : string.Empty;
+        var orderBy = byBucket ? "ORDER BY samples.bucket" : string.Empty;
+        var outerSql = $"SELECT {bucketOut}{labelOut}, {AggregateValue(aggregate)} AS value FROM ({inner.Sql}) AS samples {groupClause} {orderBy}";
         return new PromqlSqlPlan(outerSql, parameters, inner.Tables)
         {
             ProjectedLabelNames = projectsLabels ? aggregate.GroupingLabels : null,
         };
+    }
+
+    private static string RankingGroupKey(IReadOnlyList<string> labels, bool hasMetricName, List<DuckDBParameter> parameters)
+    {
+        var paths = $"rank_paths{parameters.Count}";
+        var keys = labels.ToArray();
+        parameters.Add(new DuckDBParameter(paths, keys.Select(key => $"$.{key}").ToArray()));
+        var metricNameFallback = string.Empty;
+        var metricIndex = hasMetricName ? Array.IndexOf(keys, "__name__") : -1;
+        if (metricIndex >= 0)
+        {
+            var position = $"rank_name_index{parameters.Count}";
+            parameters.Add(new DuckDBParameter(position, metricIndex + 1));
+            metricNameFallback = $"WHEN position = ${position} THEN samples.name";
+        }
+
+        // 一次提取所有分组路径。无效标签对象按缺失值处理。
+        return $"""
+            list_transform(
+                coalesce(try(json_extract(samples.labels, ${paths}::VARCHAR[])),
+                         list_resize([]::JSON[], len(${paths}::VARCHAR[]))),
+                lambda tag, position: CASE WHEN json_type(tag) = 'VARCHAR' THEN json_extract_string(tag, '$')
+                                           {metricNameFallback} END
+            )
+            """;
+    }
+
+    private static PromqlSqlPlan BuildRanking(PromqlAggregate aggregate, PromqlSqlPlan inner, List<DuckDBParameter> parameters, string input, string? groupKey, bool byBucket)
+    {
+        var limit = $"rank_topn{parameters.Count}";
+        parameters.Add(new DuckDBParameter(limit, aggregate.Param ?? 10));
+        var direction = aggregate.Operator == "topk" ? "DESC" : "ASC";
+        // 将 NaN 置于最后，并用同一个数值键完成排名及输出排序。
+        var order = $"(CASE WHEN isnan(samples.value) THEN NULL ELSE samples.value END) {direction} NULLS LAST";
+        var bucket = byBucket ? "samples.bucket, " : string.Empty;
+        var metricName = inner.HasMetricName ? "samples.name, " : string.Empty;
+        var columns = $"{bucket}{metricName}samples.labels, samples.value";
+        string sql;
+        if (!byBucket && groupKey == null)
+        {
+            sql = $"SELECT {columns} FROM ({input}) AS samples ORDER BY {order} LIMIT ${limit}";
+        }
+        else
+        {
+            var partition = "samples.bucket";
+            if (groupKey != null)
+            {
+                input = $"SELECT samples.*, {groupKey} AS rank_group FROM ({input}) AS samples";
+                partition = $"{bucket}samples.rank_group";
+            }
+
+            sql = $"""
+                SELECT {columns}
+                FROM ({input}) AS samples
+                QUALIFY row_number() OVER (PARTITION BY {partition} ORDER BY {order}) <= ${limit}
+                ORDER BY {partition}, {order}
+                """;
+        }
+
+        return new PromqlSqlPlan(sql, parameters, inner.Tables) { HasMetricName = inner.HasMetricName };
     }
 
     private static PromqlSqlPlan BuildWithoutAggregate(PromqlAggregate aggregate, PromqlSqlPlan inner, bool byBucket)
@@ -272,9 +316,8 @@ public static class PromqlSqlTranslator
         var input = inner.ProjectedLabelNames == null ? inner.Sql : PackProjectedLabels(inner, parameters, byBucket);
 
         // DuckDB 按标签文本去相关。排序后，属性顺序不影响分组。
-        var inputAndGroups = $"""
-            WITH samples AS (
-                SELECT original.*, coalesce((
+        var groupedInput = $"""
+            SELECT original.*, coalesce((
                     SELECT to_json(map_from_entries(list(struct_pack(key := label_key, value := label_value) ORDER BY label_key)))::VARCHAR
                     FROM (
                         SELECT properties.key AS label_key,
@@ -286,32 +329,19 @@ public static class PromqlSqlTranslator
                         GROUP BY properties.key
                     ) AS remaining
                 ), json_object()::VARCHAR) AS group_labels
-                FROM ({input}) AS original
-            )
+            FROM ({input}) AS original
             """;
         var bucket = byBucket ? "samples.bucket, " : string.Empty;
         var group = $"{bucket}samples.group_labels";
         if (aggregate.Operator is "topk" or "bottomk")
         {
-            var limit = $"without_topn{parameters.Count}";
-            parameters.Add(new DuckDBParameter(limit, aggregate.Param ?? 10));
-            var direction = aggregate.Operator == "topk" ? "DESC" : "ASC";
-            var metricName = inner.HasMetricName ? "samples.name, " : string.Empty;
-            var sql = $"""
-                {inputAndGroups}
-                SELECT {bucket}{metricName}samples.labels, samples.value
-                FROM samples
-                QUALIFY row_number() OVER (PARTITION BY {group} ORDER BY samples.value {direction}) <= ${limit}
-                ORDER BY {group}, samples.value {direction}
-                """;
-            return new PromqlSqlPlan(sql, parameters, inner.Tables) { HasMetricName = inner.HasMetricName };
+            return BuildRanking(aggregate, inner, parameters, groupedInput, "samples.group_labels", byBucket);
         }
 
         var orderBy = byBucket ? "ORDER BY samples.bucket" : string.Empty;
         var reduction = $"""
-            {inputAndGroups}
             SELECT {bucket}samples.group_labels AS labels, {AggregateValue(aggregate)} AS value
-            FROM samples
+            FROM ({groupedInput}) AS samples
             GROUP BY {group}
             {orderBy}
             """;
@@ -330,7 +360,7 @@ public static class PromqlSqlTranslator
         var arguments = new List<string>();
         foreach (var label in inner.ProjectedLabelNames!)
         {
-            var key = $"without_label{parameters.Count}";
+            var key = $"packed_label{parameters.Count}";
             parameters.Add(new DuckDBParameter(key, label));
             var column = $"tag{columns.Count}";
             columns.Add(column);

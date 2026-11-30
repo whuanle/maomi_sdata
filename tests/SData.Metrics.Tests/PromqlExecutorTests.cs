@@ -343,26 +343,31 @@ public class PromqlExecutorTests : IDisposable
     [Theory]
     [InlineData("bucket", "right")]
     [InlineData("value", "a")]
-    public async Task RankedQueries_SortBySamplesWhenProjectedLabelSharesAColumnName(string label, string expected)
+    public async Task RankedQueries_SortBySamplesWhenGroupLabelSharesAColumnName(string label, string expected)
     {
         var from = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         const string low = """{"bucket":"left","value":"z","host":"low"}""";
         const string high = """{"bucket":"right","value":"a","host":"high"}""";
+        const string weaker = """{"bucket":"right","value":"a","host":"weaker"}""";
         Insert("project_fixture", from, 10, low);
         Insert("project_fixture", from, 20, high);
         Insert("project_fixture", from.AddSeconds(1), 11, low);
         Insert("project_fixture", from.AddSeconds(1), 21, high);
+        Insert("project_fixture", from, 2, weaker);
+        Insert("project_fixture", from.AddSeconds(1), 3, weaker);
         var expression = $"topk by ({label})(1, project_fixture)";
 
         var instant = await _executor.ExecuteAsync(expression, from, from.AddSeconds(2), null);
         var matrix = await _executor.ExecuteAsync(expression, from, from.AddSeconds(2), TimeSpan.FromSeconds(1));
 
-        var instantSeries = Assert.Single(instant.Result);
-        Assert.Equal(expected, instantSeries.Metric[label]);
+        Assert.Equal(2, instant.Result.Count);
+        Assert.Equal(2, matrix.Result.Count);
+        var instantSeries = Assert.Single(instant.Result, item => item.Metric[label] == expected);
+        Assert.Equal("high", instantSeries.Metric["host"]);
         Assert.Equal(21d, instantSeries.Value!.Value.Value);
-        var matrixSeries = Assert.Single(matrix.Result);
-        Assert.Equal(expected, matrixSeries.Metric[label]);
-        Assert.Single(matrixSeries.Metric);
+        var matrixSeries = Assert.Single(matrix.Result, item => item.Metric[label] == expected);
+        Assert.Equal("high", matrixSeries.Metric["host"]);
+        Assert.Equal("project_fixture", matrixSeries.Metric["__name__"]);
         Assert.Equal([20d, 21d], matrixSeries.Values.Select(point => point.Value));
     }
 
@@ -732,6 +737,156 @@ public class PromqlExecutorTests : IDisposable
         var distinct = await _executor.ExecuteAsync("sum without ()(nested_without)", from, from.AddSeconds(1), null);
         Assert.Equal(new[] { "a", "b" }, distinct.Result.Select(series => series.Metric["host"]).Order());
         Assert.All(distinct.Result, series => Assert.Equal(3, series.Metric.Count));
+    }
+
+    [Theory]
+    [InlineData("topk", "api-b", 7d, "worker-b", 9d, "api-a", 11d)]
+    [InlineData("bottomk", "api-a", 2d, "worker-a", 4d, "api-b", 3d)]
+    public async Task RankedBy_SelectsKPerLabelGroupAcrossColdData(
+        string op, string firstApiHost, double firstApi, string workerHost, double worker, string lastApiHost, double lastApi)
+    {
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1), TimeSpan.Zero);
+        var from = midnight.AddSeconds(-2);
+        var to = midnight.AddMilliseconds(500);
+        const string apiA = """{"service":"api","region":"east","host":"api-a"}""";
+        const string apiB = """{"region":"east","host":"api-b","service":"api"}""";
+        Insert("ranked_by", from, 99, apiA);
+        Insert("ranked_by", from.AddMilliseconds(200), 2, apiA);
+        Insert("ranked_by", from, 7, apiB);
+        Insert("ranked_by", from, 4, """{"service":"worker","region":"east","host":"worker-a"}""");
+        Insert("ranked_by", from, 9, """{"service":"worker","region":"east","host":"worker-b"}""");
+        Insert("ranked_by", from, 5, """{"service":"api","region":"west","host":"api-west"}""");
+        Insert("ranked_by", midnight.AddMilliseconds(300), 3, apiB);
+        Insert("ranked_by", to, 999, apiB);
+        var parquet = Path.Combine(_tempDirectory, "ranked-by.parquet");
+        var escapedPath = parquet.Replace("'", "''", StringComparison.Ordinal);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            COPY (SELECT 'ranked_by' AS name, CAST($ts AS TIMESTAMP) AS ts,
+                         11::DOUBLE AS value, $labels::VARCHAR AS labels)
+            TO '{{escapedPath}}' (FORMAT PARQUET)
+            """, [new DuckDBParameter("ts", midnight.UtcDateTime), new DuckDBParameter("labels", apiA)]);
+        var executor = new PromqlExecutor(_connectionManager, new LocalOnlyResolver(_connectionManager, parquet),
+            SystemSettingsProvider.FileOnly(new SystemOptions()));
+        var query = $"{op} by (service, region)(1, ranked_by)";
+        var vector = await executor.ExecuteAsync(query, from, from.AddSeconds(1), null);
+        var before = QueryCount();
+        var matrix = await executor.ExecuteAsync(query, from, to, TimeSpan.FromSeconds(1));
+
+        Assert.Equal(3, vector.Result.Count);
+        Assert.All(vector.Result.Concat(matrix.Result), item => Assert.Equal("ranked_by", item.Metric["__name__"]));
+        Assert.Equal(new[] { (firstApiHost, firstApi), ("api-west", 5d), (workerHost, worker) }.OrderBy(point => point.Item1),
+            vector.Result.Select(item => (item.Metric["host"], item.Value!.Value.Value)).OrderBy(point => point.Item1));
+        var completed = from.AddMilliseconds(999);
+        var expected = new[] { (completed, firstApiHost, firstApi), (completed, "api-west", 5d), (completed, workerHost, worker),
+            (to.AddMilliseconds(-1), lastApiHost, lastApi) };
+        Assert.Equal(expected.OrderBy(point => point.Item1).ThenBy(point => point.Item2), matrix.Result
+            .SelectMany(item => item.Values.Select(point => (point.Time, item.Metric["host"], point.Value)))
+            .OrderBy(point => point.Time).ThenBy(point => point.Item2));
+        Assert.Equal(1, QueryCount() - before);
+    }
+
+    [Fact]
+    public async Task RankedBy_BatchesRateAcrossWindowsAndRanksEachService()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var table = TimeTables.Name(TimeTables.MetricsPrefix, from);
+        await _connectionManager.ExecuteWriteAsync($$"""
+            INSERT INTO {{table}} (name, ts, value, labels, kind)
+            SELECT 'ranked_by_rate', CAST($ts AS TIMESTAMP) + slot * INTERVAL '1 second', slot * scale, labels, 'counter'
+            FROM range(131) AS samples(slot), (VALUES
+                (0, 6,  '{"service":"api","host":"a"}'),
+                (1, 9,  '{"service":"api","host":"b"}'),
+                (0, 3,  '{"service":"worker","host":"c"}'),
+                (1, 12, '{"service":"worker","host":"d"}')
+            ) AS series(first_slot, scale, labels)
+            WHERE slot >= first_slot
+            """, [new DuckDBParameter("ts", from.UtcDateTime)]);
+        var end = from.AddMilliseconds(130500);
+        var before = QueryCount();
+        var matrix = await _executor.ExecuteAsync("topk by (service)(1, rate(ranked_by_rate[3s]))", from, end, TimeSpan.FromSeconds(1));
+
+        Assert.Equal(4, matrix.Result.Count);
+        foreach (var (service, first, second, switchAt, earlyValue, fullValue) in new[]
+        {
+            ("api", "a", "b", 3, 2d, 6d),
+            ("worker", "c", "d", 2, 1d, 8d),
+        })
+        {
+            var points = matrix.Result.Where(item => item.Metric["service"] == service)
+                .SelectMany(item => item.Values.Select(point => (point.Time, item.Metric["host"], point.Value))).OrderBy(point => point.Time).ToArray();
+            Assert.Equal(131, points.Length);
+            for (var i = 0; i < points.Length; i++)
+            {
+                var stamp = (i == 130 ? end : from.AddSeconds(i + 1)).AddMilliseconds(-1);
+                var value = i < switchAt ? i * earlyValue : fullValue;
+                if (service == "worker" && i == 2)
+                {
+                    value = 4d;
+                }
+
+                Assert.Equal((stamp, i < switchAt ? first : second, value), points[i]);
+            }
+        }
+
+        Assert.Equal(2, QueryCount() - before);
+    }
+
+    [Theory]
+    [InlineData("topk", double.PositiveInfinity, double.NegativeInfinity)]
+    [InlineData("bottomk", double.NegativeInfinity, double.PositiveInfinity)]
+    public async Task Rankings_PlaceNanAfterComparableSamples(string op, double first, double second)
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("rank_special", from, double.NaN, """{"host":"nan","service":"api"}""");
+        Insert("rank_special", from, double.NegativeInfinity, """{"host":"low","service":"api"}""");
+        Insert("rank_special", from, double.PositiveInfinity, """{"host":"high","service":"api"}""");
+        foreach (var grouping in new[] { string.Empty, " by (service)", " without (host)" })
+        {
+            var vector = await _executor.ExecuteAsync($"{op}{grouping}(3, rank_special)", from, from.AddSeconds(1), null);
+            Assert.Equal(3, vector.Result.Count);
+            Assert.Equal(first, vector.Result[0].Value!.Value.Value);
+            Assert.Equal(second, vector.Result[1].Value!.Value.Value);
+            Assert.Equal("nan", vector.Result[2].Metric["host"]);
+            Assert.True(double.IsNaN(vector.Result[2].Value!.Value.Value));
+            var matrix = await _executor.ExecuteAsync($"{op}{grouping}(2, rank_special)", from, from.AddSeconds(2), TimeSpan.FromSeconds(1));
+            Assert.Equal([first, second], matrix.Result.Select(series => Assert.Single(series.Values).Value));
+        }
+    }
+
+    [Fact]
+    public async Task RankedBy_UsesMetricNameAndHandlesMissingGroupKeys()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("rank_metric_a", from, 10, """{"host":"a","service":1}""");
+        Insert("rank_metric_a", from, 9, """{"host":"a-missing"}""");
+        Insert("rank_metric_a", from, 8, """{"host":"a-malformed","service":{""");
+        Insert("rank_metric_a", from, 7, """{"host":"a-empty","service":""}""");
+        Insert("rank_metric_a", from, 20, """{"host":"b","__name__":"stored_other"}""");
+        Insert("rank_metric_a", from, 6, """{"host":"same-name","__name__":"rank_metric_a"}""");
+        var query = """topk by (__name__, service)(1, rank_metric_a{host=~".*"})""";
+        var vector = await _executor.ExecuteAsync(query, from, from.AddSeconds(1), null);
+
+        Assert.Equal(3, vector.Result.Count);
+        Assert.Equal(["a", "a-empty", "b"], vector.Result.Select(item => item.Metric["host"]).Order());
+        Assert.Equal(2, vector.Result.Count(item => item.Metric["__name__"] == "rank_metric_a"));
+        Assert.Single(vector.Result, item => item.Metric["__name__"] == "stored_other");
+    }
+
+    [Fact]
+    public async Task RankedBy_KeepsNestedProjectedLabels()
+    {
+        var from = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        Insert("rank_projected", from, 4, """{"host":"a","service":"api","value":"first"}""");
+        Insert("rank_projected", from, 7, """{"host":"b","service":"api","value":"second"}""");
+        var query = "topk by (service)(1, sum by (service, host, value)(rank_projected))";
+        var result = await _executor.ExecuteAsync(query, from, from.AddSeconds(1), null);
+
+        var point = Assert.Single(result.Result);
+        Assert.Equal(7d, point.Value!.Value.Value);
+        Assert.Equal("b", point.Metric["host"]);
+        Assert.Equal("api", point.Metric["service"]);
+        Assert.Equal("second", point.Metric["value"]);
+        Assert.Equal(3, point.Metric.Count);
     }
 
     private static List<(DateTimeOffset Time, double Value)> ExpectedRates(

@@ -4,13 +4,15 @@
 | @METRICS-PROM4 | `PromqlExecutorTests.LabelMatchers_UseEmptyAndWholeValueSemantics`、`RangeLabelMatchers_ReturnEachNonMatchingValueInItsOwnSeries` 与 `LabelMatchers_TreatHistoricalNonObjectsAndInvalidJsonAsAbsent` | 基线复现 15 项，本地及 154 各 65/65。覆盖真实 DuckDB 即时与范围查询、四种匹配器、完整正则、空值及历史数据形状 |
 | @METRICS-PROM5 | `PromqlExecutorTests.RangeSeries_UseCompleteLabelSetsAndKeepFirstAppearanceOrder` | 基线契约通过，候选本地和 154 各 66/66。覆盖键顺序、大小写、缺失和空值边界，逐一校验序列顺序和时间戳 |
 | @METRICS-PROM6 | `PromqlExecutorTests.SelectorRange_*` 和 `RangeRateAndTopk_PreserveLookbackAndPerBucketTopResults` | 131 桶用例查询次数 131→2。本地及 154 各 70/70，覆盖跨日冷热、空桶、末尾半桶、批次边界、亚微秒范围及逐桶运算 |
-| @METRICS-PROM7 | `PromqlExecutorTests.RankedRange_*` 和 `RankedQueries_SortBySamplesWhenProjectedLabelSharesAColumnName` | 基线复现 3 项，本地及 154 各 77/77，覆盖上下排名、跨日、空桶、部分末桶、并列、K=0 及同名投影 |
+| @METRICS-PROM7 | `PromqlExecutorTests.RankedRange_*` 和 `RankedQueries_SortBySamplesWhenGroupLabelSharesAColumnName` | 基线复现 3 项，本地及 154 各 77/77，覆盖上下排名、跨日、空桶、部分末桶、并列、K=0 及同名标签 |
 | @METRICS-PROM8 | `PromqlExecutorTests.RateRange_*` | 基线四项返回值校验通过，查询次数分别为 6、6、6、131。候选降为 1、1、1、2，本地及 154 各 81/81，覆盖跨日冷热、重叠及间隔窗口、部分末桶和批次交界 |
 | @METRICS-PROM11 | `PromqlExecutorTests.AggregateWithoutGrouping_CombinesSeriesAndKeepsEmptyWindows` | 2026-11-30：基线五种运算各复现两个同标签结果。候选本地及 154 Metrics 各 93/93，验证单值、空桶及空即时结果 |
 | @METRICS-PROM12 | `PromqlExecutorTests.AggregateRange_*` | 2026-11-30：冷热分组五项查询次数 5→1，两项聚合 rate 由 131→2。候选本地及 154 Metrics 各 93/93，覆盖分组别名、跨批次及部分末桶 |
 | @METRICS-PROM13 | `PromqlExecutorTests.AggregateProjection_PreservesLabelsWithPhysicalColumnNames` | 2026-11-30：sum 与 topk 的基线用例均复现标签错误。候选本地及 154 Metrics 各 95/95，覆盖即时、范围、普通字符串和 JSON 文本 |
 | @METRICS-PROM14 | `PromqlExecutorTests.WithoutAggregate_*` | 2026-11-30：基线七项失败，候选本地及 154 Metrics 各 104/104，覆盖五种聚合、实际 Parquet、空桶、部分末桶、属性顺序、历史标签及嵌套投影 |
 | @METRICS-PROM15 | `PromqlExecutorTests.RankedWithout_SelectsKPerGroupAndKeepsInputLabels` | 2026-11-30：基线两个排名用例只返回一个全局结果，候选验证即时和范围每组各选一个，保留原序列标签。纳入同一 104 项回归 |
+| @METRICS-PROM16 | `PromqlExecutorTests.RankedBy_*` 和 `RankedQueries_SortBySamplesWhenGroupLabelSharesAColumnName` | 2026-11-30：本地及 154 Metrics 各 111/111，覆盖按组排序、原标签、Parquet、部分末桶、跨批次 rate、缺失标签和嵌套投影 |
+| @METRICS-PROM17 | `PromqlExecutorTests.Rankings_PlaceNanAfterComparableSamples` | 2026-11-30：即时和范围的全局、by、without 排名验证 NaN 与正负无穷，纳入同一 111 项回归 |
 | @METRICS-S1 | `ui/src/design-system/__tests__/charts.test.tsx`、`Chart.test.tsx` | 2026-11-18：全量前端 209/209，构建通过；指标页缩放的浏览器交互验收待完成 |
 | @METRICS-GO1 | `go/cmd/sdata/prometheus_parity_test.go` | 2026-11-22：真实临时 DuckDB 定向通过，selector/aggregate=70、rate=0.5、bad_data 与面板毫秒精度；PromQL 仅对齐当前 C# 子集 |
 | @METRICS-SERIES1 | `MetricSeriesLabelsTests` | 2026-11-29 本地和 154 新增 9 项通过，连同已有回填和汇总回归各 22/22。实际 DI、SQLite、DuckDB 及 Parquet 验证冷热无标签合并、七种聚合、标签过滤、右边界和旧小时计数 |
