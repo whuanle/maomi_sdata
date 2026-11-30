@@ -16,7 +16,7 @@ public static class MqConsumerSupport
     {
         var rule = MqTopicMatcher.Match(instance.Topics, topic.Name) ?? topic;
         MqRuntime.Received(instance.Id, rule.Name, rule.MatchMode, topic.Name, payload.Length);
-        var token = Guid.NewGuid();
+        var blockedToken = Guid.Empty;
         try
         {
             while (true)
@@ -36,7 +36,7 @@ public static class MqConsumerSupport
                 if (!decoded || error != null || records.Count == 0
                     || records.Any(record => MqLogDecoder.GetParseError(record) != null))
                 {
-                    MqRuntime.Blocked(instance.Id, rule.Name, rule.MatchMode, token);
+                    MqRuntime.Blocked(instance.Id, rule.Name, rule.MatchMode, GetBlockedToken(ref blockedToken));
                     RecordDecode(instance, topic, rule, true, error);
                     Microsoft.Extensions.Logging.LoggerExtensions.LogWarning(logger,
                         "MQ 消息解析失败，保持未确认并退避重试（实例={Instance}，topic={Topic}，格式={Format}）",
@@ -54,7 +54,7 @@ public static class MqConsumerSupport
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
                 catch (IngestRecordTooLargeException exception)
                 {
-                    MqRuntime.Blocked(instance.Id, rule.Name, rule.MatchMode, token);
+                    MqRuntime.Blocked(instance.Id, rule.Name, rule.MatchMode, GetBlockedToken(ref blockedToken));
                     Microsoft.Extensions.Logging.LoggerExtensions.LogWarning(logger,
                         "MQ 单条记录估算 {EstimatedBytes} B 超过接入缓冲硬上限 {CeilingBytes} B，保持消息未确认（实例={Instance}，topic={Topic}）",
                         exception.EstimatedBytes, exception.CeilingBytes, instance.Name, topic.Name);
@@ -63,14 +63,30 @@ public static class MqConsumerSupport
                 }
                 catch (Exception exception)
                 {
-                    MqRuntime.Blocked(instance.Id, rule.Name, rule.MatchMode, token);
+                    MqRuntime.Blocked(instance.Id, rule.Name, rule.MatchMode, GetBlockedToken(ref blockedToken));
                     Microsoft.Extensions.Logging.LoggerExtensions.LogWarning(logger, exception,
                         "MQ 消息持久化失败，保持未确认并退避重试（实例={Instance}，topic={Topic}）", instance.Name, topic.Name);
                     await MqRetry.WaitAsync(instance, cancellationToken);
                 }
             }
         }
-        finally { MqRuntime.Unblocked(instance.Id, rule.Name, rule.MatchMode, token); }
+        finally
+        {
+            if (blockedToken != Guid.Empty)
+            {
+                MqRuntime.Unblocked(instance.Id, rule.Name, rule.MatchMode, blockedToken);
+            }
+        }
+    }
+
+    private static Guid GetBlockedToken(ref Guid blockedToken)
+    {
+        if (blockedToken == Guid.Empty)
+        {
+            blockedToken = Guid.NewGuid();
+        }
+
+        return blockedToken;
     }
 
     /// <summary>附加受信任来源属性并等待日志持久化.</summary>

@@ -64,6 +64,7 @@ public class MqMessageBlockingTests
             var processing = MqConsumerSupport.ProcessMessageAsync(instance, instance.Topics[0], payload,
                 "test:logs", buffer, decoder, NullLogger.Instance, stop.Token);
             Assert.Equal(0, buffer.Writes);
+            Assert.Equal(1, MqRuntime.Snapshot().Single(x => x.InstanceId == instance.Id).Topics[0].BlockedMessages);
             await processing;
             Assert.Equal(2, decoder.Payloads.Count);
             Assert.All(decoder.Payloads, actual => Assert.Same(payload, actual));
@@ -77,6 +78,51 @@ public class MqMessageBlockingTests
             Assert.Equal(0, topic.BlockedMessages);
         }
         finally { MqRuntime.Remove(instance.Id); MqRetry.Remove(instance.Id); }
+    }
+
+    [Fact]
+    public async Task SuccessfulMessageLeavesAnotherMessagesBlockInPlace()
+    {
+        var instance = Instance("json");
+        var rule = instance.Topics[0];
+        var buffer = new Buffer();
+        var decoder = new MqLogDecoder(new OtlpProtoParserService());
+        MqRuntime.Start(instance.Id, [(rule.Name, rule.MatchMode)]);
+        MqRuntime.Connected(instance.Id);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var blocked = MqConsumerSupport.ProcessMessageAsync(instance, rule, Encoding.UTF8.GetBytes("{bad"),
+            "test:logs", buffer, decoder, NullLogger.Instance, stop.Token);
+        try
+        {
+            var before = CurrentTopic();
+            Assert.Equal(1, before.BlockedMessages);
+            Assert.NotNull(before.BlockedSince);
+
+            await MqConsumerSupport.ProcessMessageAsync(instance, rule, Encoding.UTF8.GetBytes("""{"body":"valid"}"""),
+                "test:logs", buffer, decoder, NullLogger.Instance, CancellationToken.None);
+            var afterSuccess = CurrentTopic();
+            Assert.Equal(1, afterSuccess.BlockedMessages);
+            Assert.Equal(before.BlockedSince, afterSuccess.BlockedSince);
+            Assert.Equal(1, afterSuccess.PersistedRecords);
+            Assert.Equal(1, afterSuccess.PendingConfirmation);
+
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocked);
+            var afterCancellation = CurrentTopic();
+            Assert.Equal(0, afterCancellation.BlockedMessages);
+            Assert.Null(afterCancellation.BlockedSince);
+            Assert.Equal(1, afterCancellation.PendingConfirmation);
+            Assert.Equal(1, buffer.Writes);
+        }
+        finally
+        {
+            stop.Cancel();
+            await blocked.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            MqRuntime.Remove(instance.Id);
+            MqRetry.Remove(instance.Id);
+        }
+
+        MqTopicRuntimeItem CurrentTopic() => Assert.Single(MqRuntime.Snapshot().Single(x => x.InstanceId == instance.Id).Topics);
     }
 
     [Fact]

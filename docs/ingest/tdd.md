@@ -42,6 +42,8 @@
 | @INGEST-MQ18 | `MqByteCeilingTests.Consumer_ReportsTheHardLimitAndKeepsTheBrokerMessageUnconfirmed` | 2026-11-30 本地和 154 均通过。真实解码和接入缓冲验证 persist 阻塞、未确认和取消；未连接真实 broker |
 | @INGEST-MQ3 | `MqLogDecoderTests.EnqueueAllAsync_BufferFull_RetriesUntilAccepted`（假缓冲前 N 次拒绝后退避重试） | 通过（2026-11-17） |
 | @INGEST-MQ2 / @INGEST-MQ-SOURCE-ATTRIBUTES | `MqMessageBlockingTests` | 2026-11-30 覆盖转义的根级失败标记阻塞整条消息，可信来源覆盖、空属性及嵌套业务属性保留 |
+| @INGEST-MQ-BLOCK-ISOLATION | `MqMessageBlockingTests.SuccessfulMessageLeavesAnotherMessagesBlockInPlace` | 2026-11-30 覆盖同主题成功与阻塞隔离、阻塞时间保留和取消清理 |
+| @INGEST-MQ-PERSISTENCE-OLDEST | `MqRuntimeTests.PersistenceDiagnosticsAdvanceAfterTheOldestWaitEnds`、`MqRuntimeTests.LegacyPersistenceDeltaPreservesStageTimeUntilTrackedWaitsReplaceIt` | 2026-11-30 覆盖状态与采样、乱序结束、最后一条清理和既有增减计数入口 |
 | @INGEST-MQ4 | 宿主启动日志：管理器「未启用实例不建连接」+ 无 broker 连接（本地烟雾验证） | 通过（2026-11-16，多实例改造后待复验） |
 | @INGEST-MQ7 | 8 种解析规则样例：`MqLogDecoderTests`（log4j regex + 堆栈续行、csv 列映射、logfmt、syslog 5424/3164、json 映射、级别别名/时间格式/epoch 单测） | 通过（2026-11-17） |
 | @INGEST-MQ8 | `MqConsumerManagerTests` | 2026-11-30 核对可运行过滤、稳定指纹、混合规则筛选和订阅顺序 |

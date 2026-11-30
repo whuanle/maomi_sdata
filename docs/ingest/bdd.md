@@ -288,6 +288,20 @@ Feature: 数据接入
     Then 整条原消息保持未确认并退避重试，不入库保底记录也不推进后续消费
     And 转义写法的根级解析失败标记同样阻塞整条消息
 
+  @INGEST-MQ-BLOCK-ISOLATION @auto:xunit
+  Scenario: 阻塞状态按原消息隔离
+    Given 同一主题有一条失败消息正在等待重试
+    When 另一条消息成功提交，随后取消第一条消息
+    Then 成功提交只增加自己的计数，第一条消息的阻塞和起始时间保留
+    And 取消后清理第一条消息的阻塞状态
+
+  @INGEST-MQ-PERSISTENCE-OLDEST @auto:xunit
+  Scenario: 按仍在等待的消息显示持久化起始时间
+    Given 同一主题有多条消息正在等待持久化
+    When 较晚的消息先结束等待，随后最早的消息也结束等待
+    Then 状态和历史采样先保留最早起始时间，再更新为仍在等待的最早起始时间
+    And 最后一条结束等待后清理持久化起始时间
+
   @INGEST-MQ-SOURCE-ATTRIBUTES @auto:xunit
   Scenario: 写入规则来源并保留业务属性
     Given 一条消息包含无业务属性的记录和已有来源字段的记录
