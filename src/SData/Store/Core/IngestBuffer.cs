@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Threading.Channels;
 using DuckDB.NET.Data;
 using SData.Store.Models;
@@ -48,25 +49,29 @@ public readonly struct IngestItem
     /// <param name="persisted">可选的持久化完成回执.</param>
     /// <param name="counted">是否占用条数闸门（MQ 持久化路径仅受字节预算约束，不占条数）.</param>
     public IngestItem(IngestKind kind, object record, TaskCompletionSource? persisted = null, bool counted = true)
+        : this(kind, record, 0, persisted, counted)
     {
-        Kind = kind;
+    }
+
+    internal IngestItem(IngestKind kind, object record, long reservedBytes, TaskCompletionSource? persisted = null, bool counted = true)
+    {
         Record = record;
         Persisted = persisted;
+        ReservedBytes = reservedBytes;
+        Kind = kind;
         Counted = counted;
     }
 
-    /// <summary>
-    /// 类型.
-    /// </summary>
-    public IngestKind Kind { get; }
-
-    /// <summary>
-    /// 记录.
-    /// </summary>
+    /// <summary>记录.</summary>
     public object Record { get; }
 
     /// <summary>可选的持久化完成回执.</summary>
     public TaskCompletionSource? Persisted { get; }
+
+    internal long ReservedBytes { get; }
+
+    /// <summary>类型.</summary>
+    public IngestKind Kind { get; }
 
     /// <summary>是否占用条数闸门（写入器读出后按此释放）.</summary>
     public bool Counted { get; }
@@ -192,114 +197,147 @@ public class IngestBuffer : IIngestBuffer
 
     private (long Accepted, long Dropped, IReadOnlyList<T> Rejected) TryEnqueueBatch<T>(IngestKind kind, IReadOnlyList<T> records)
     {
-        long accepted = 0;
-        long dropped = 0;
-        var rejected = new List<T>();
-        if (records.Count == 0)
+        var count = records.Count;
+        if (count == 0)
         {
-            return (0, 0, rejected);
+            return (0, 0, Array.Empty<T>());
         }
 
-        if (records.Count >= Capacity)
+        if (count >= Capacity)
         {
-            // 批次不小于动态容量：永远无法整批接受，退回逐条语义避免客户端无限重试
-            for (var i = 0; i < records.Count; i++)
+            // 无法整批容纳的请求沿用逐条接收语义。
+            List<T>? rejected = null;
+            for (var i = 0; i < count; i++)
             {
-                if (TryEnqueue(kind, records[i]!))
+                var record = records[i];
+                if (!TryEnqueue(kind, record!))
                 {
-                    accepted++;
-                }
-                else
-                {
-                    dropped++;
-                    rejected.Add(records[i]!);
+                    (rejected ??= []).Add(record);
                 }
             }
 
-            return (accepted, dropped, rejected);
+            var dropped = rejected?.Count ?? 0;
+            return (count - dropped, dropped, rejected is null ? Array.Empty<T>() : rejected);
         }
 
-        // 先在闸门外估算字节（EstimateRecord 结果缓存在记录上，纯计算）
-        var estimates = new long[records.Count];
-        long totalEstimated = 0;
-        for (var i = 0; i < records.Count; i++)
+        // 水位已放不下时先拒绝，避免扫描整批正文。CAS 仍负责最终准入。
+        if (count > Capacity - ApproximateBufferedCount)
         {
-            estimates[i] = EstimateRecord(records[i]!);
-            totalEstimated += estimates[i];
+            return RejectBatch(kind, records, count);
         }
 
-        // 整批原子：名额与字节都放得下才入队；否则整批拒绝（accepted=0）。
-        // 客户端对 429 整批重试时不会与已接受部分重复（压测实测消除 0.68% 的重复落库）。
-        if (!TryReserveSlots(records.Count))
+        var estimates = ArrayPool<long>.Shared.Rent(count);
+        try
         {
-            Interlocked.Add(ref _dropped[(int)kind], records.Count);
-            rejected.AddRange(records);
-            return (0, records.Count, rejected);
-        }
-
-        if (!TryReserveBytes(totalEstimated))
-        {
-            ReleaseSlots(records.Count);
-            Interlocked.Add(ref _dropped[(int)kind], records.Count);
-            rejected.AddRange(records);
-            return (0, records.Count, rejected);
-        }
-
-        for (var i = 0; i < records.Count; i++)
-        {
-            if (!TryWriteBuffered(new IngestItem(kind, records[i]!)))
+            long totalEstimated = 0;
+            for (var i = 0; i < count; i++)
             {
-                // 通道硬顶为容量×2，名额已预留时理论不可达；防御性回滚
-                ReleaseSlot();
-                ReleaseBufferedBytes(estimates[i]);
-                Interlocked.Increment(ref _dropped[(int)kind]);
-                dropped++;
-                rejected.Add(records[i]!);
-                continue;
+                estimates[i] = EstimateRecord(records[i]!);
+                totalEstimated += estimates[i];
             }
 
-            accepted++;
-        }
+            if (!TryReserveSlots(count))
+            {
+                return RejectBatch(kind, records, count);
+            }
 
-        return (accepted, dropped, rejected);
+            if (!TryReserveBytes(totalEstimated))
+            {
+                ReleaseSlots(count);
+                return RejectBatch(kind, records, count);
+            }
+
+            List<T>? rejected = null;
+            for (var i = 0; i < count; i++)
+            {
+                var record = records[i];
+                if (!TryWriteBuffered(new IngestItem(kind, record!, estimates[i])))
+                {
+                    // 通道已满时只回滚该条尚未提交的预留。
+                    ReleaseSlot();
+                    ReleaseBufferedBytes(estimates[i]);
+                    Interlocked.Increment(ref _dropped[(int)kind]);
+                    (rejected ??= []).Add(record);
+                }
+            }
+
+            var dropped = rejected?.Count ?? 0;
+            return (count - dropped, dropped, rejected is null ? Array.Empty<T>() : rejected);
+        }
+        finally
+        {
+            ArrayPool<long>.Shared.Return(estimates);
+        }
+    }
+
+    private (long Accepted, long Dropped, IReadOnlyList<T> Rejected) RejectBatch<T>(IngestKind kind, IReadOnlyList<T> records, int count)
+    {
+        Interlocked.Add(ref _dropped[(int)kind], count);
+        return (0, count, new List<T>(records));
     }
 
     /// <inheritdoc/>
     public async Task PersistLogsAsync(IReadOnlyList<LogRecord> records, CancellationToken cancellationToken)
     {
-        if (records.Count == 0)
+        var count = records.Count;
+        if (count == 0)
         {
             return;
         }
 
-        Interlocked.Increment(ref _persistWaiters);
+        cancellationToken.ThrowIfCancellationRequested();
+        var budget = RecordAdmissionBudgetBytes;
+        var estimates = ArrayPool<long>.Shared.Rent(count);
         try
         {
-            // 单读者 FIFO 且批次顺序落库：最后一条落库即代表整批已提交，只需一个回执
-            var receipt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            for (var i = 0; i < records.Count; i++)
+            // 先逐条检查能否在空缓冲下容纳，避免前缀落库后被超限记录阻断。
+            long requiredBudget = 0;
+            for (var i = 0; i < count; i++)
             {
                 var estimated = EstimateRecord(records[i]);
-                await WaitReserveBytesAsync(estimated, cancellationToken);
-                var item = i == records.Count - 1
-                    ? new IngestItem(IngestKind.Log, records[i], receipt, counted: false)
-                    : new IngestItem(IngestKind.Log, records[i], counted: false);
-                try
-                {
-                    await WriteBufferedAsync(item, cancellationToken);
-                }
-                catch
-                {
-                    ReleaseBufferedBytes(estimated);
-                    throw;
-                }
+                estimates[i] = estimated;
+                requiredBudget = Math.Max(requiredBudget, estimated);
             }
 
-            await receipt.Task.WaitAsync(cancellationToken);
+            if (requiredBudget > budget)
+            {
+                throw new IngestRecordBudgetException(requiredBudget, budget);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            Interlocked.Increment(ref _persistWaiters);
+            try
+            {
+                // 单读者 FIFO 且批次顺序落库，最后一条落库即代表整批已提交。
+                var receipt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                for (var i = 0; i < count; i++)
+                {
+                    var estimated = estimates[i];
+                    await WaitReserveBytesAsync(estimated, cancellationToken);
+                    var item = i == count - 1
+                        ? new IngestItem(IngestKind.Log, records[i], estimated, receipt, counted: false)
+                        : new IngestItem(IngestKind.Log, records[i], estimated, counted: false);
+                    try
+                    {
+                        await WriteBufferedAsync(item, cancellationToken);
+                    }
+                    catch
+                    {
+                        ReleaseBufferedBytes(estimated);
+                        throw;
+                    }
+                }
+
+                await receipt.Task.WaitAsync(cancellationToken);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _persistWaiters);
+            }
         }
         finally
         {
-            Interlocked.Decrement(ref _persistWaiters);
+            ArrayPool<long>.Shared.Return(estimates);
         }
     }
 
@@ -412,6 +450,9 @@ public class IngestBuffer : IIngestBuffer
     public int ApproximateBufferedCount => Volatile.Read(ref _count);
 
     /// <inheritdoc/>
+    public long RecordAdmissionBudgetBytes => Volatile.Read(ref _byteBudgetBytes);
+
+    /// <inheritdoc/>
     public int Capacity => Volatile.Read(ref _capacity);
 
     /// <summary>条数闸门 CAS 预留（满即拒绝；容量动态可调）.</summary>
@@ -450,7 +491,7 @@ public class IngestBuffer : IIngestBuffer
         }
     }
 
-    private bool TryReserveBytes(long bytes)
+    private bool TryReserveBytes(long bytes, long minimumBudget = 0)
     {
         if (bytes <= 0)
         {
@@ -459,7 +500,7 @@ public class IngestBuffer : IIngestBuffer
 
         while (true)
         {
-            var budget = Volatile.Read(ref _byteBudgetBytes);
+            var budget = Math.Max(Volatile.Read(ref _byteBudgetBytes), minimumBudget);
             var current = Volatile.Read(ref _estimatedBytes);
             if (current > budget || bytes > budget - current)
             {
@@ -476,13 +517,14 @@ public class IngestBuffer : IIngestBuffer
 
     private async Task WaitReserveBytesAsync(long bytes, CancellationToken cancellationToken)
     {
-        while (!TryReserveBytes(bytes))
+        // 缩容只约束新准入。已经通过检查的较大记录在旧字节排空后仍能入队。
+        while (!TryReserveBytes(bytes, minimumBudget: bytes))
         {
             await Task.Delay(TimeSpan.FromMilliseconds(10), cancellationToken);
         }
     }
 
-    private void ReleaseBufferedBytes(long bytes)
+    internal void ReleaseBufferedBytes(long bytes)
     {
         if (bytes > 0)
         {
@@ -493,16 +535,7 @@ public class IngestBuffer : IIngestBuffer
     private static long EstimateRecord(object record)
     {
         const long fixedCost = 64;
-        if (record is IEstimatedSize cached)
-        {
-            var cachedValue = cached.EstimatedBytesCache;
-            if (cachedValue >= 0)
-            {
-                return cachedValue;
-            }
-        }
-
-        var estimated = record switch
+        return record switch
         {
             LogRecord log => fixedCost
                 + Utf8(log.Service) + Utf8(log.Severity) + Utf8(log.Body)
@@ -518,19 +551,6 @@ public class IngestBuffer : IIngestBuffer
                 + Utf8(telemetry.Signal) + Utf8(telemetry.StrValue),
             _ => fixedCost + 128,
         };
-        if (record is IEstimatedSize cacheable)
-        {
-            cacheable.EstimatedBytesCache = estimated;
-        }
-
-        return estimated;
-    }
-
-    /// <summary>缓冲字节估算可缓存的记录.</summary>
-    private interface IEstimatedSize
-    {
-        /// <summary>估算缓存；-1 = 未计算.</summary>
-        long EstimatedBytesCache { get; set; }
     }
 
     private static long Utf8(string? value)
@@ -555,7 +575,7 @@ public class IngestBuffer : IIngestBuffer
         }
 
         stats.BufferedBytes = Volatile.Read(ref _estimatedBytes);
-        stats.ByteBudgetBytes = Volatile.Read(ref _byteBudgetBytes);
+        stats.ByteBudgetBytes = RecordAdmissionBudgetBytes;
 
         return stats;
     }

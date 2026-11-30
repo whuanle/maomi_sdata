@@ -55,11 +55,19 @@ public interface ISystemSettingsProvider
     /// <returns>合并后的运行参数.</returns>
     RuntimeSettings GetRuntime();
 
+    /// <summary>冷缓存开关的当前生效值.</summary>
+    /// <returns>启用时为 true.</returns>
+    bool IsColdCacheEnabled() => GetRuntime().ColdCache.Enabled;
+
     /// <summary>
     /// 三段保留合并配置.
     /// </summary>
     /// <returns>合并后的保留计划.</returns>
     RetentionPlanOptions GetRetention();
+
+    /// <summary>本地冷缓存使用的当前 S3 端点，未配置时为 null.</summary>
+    /// <returns>当前配置的端点.</returns>
+    string? GetS3CacheEndpoint() => GetS3().GetConfiguredEndpoint();
 
     /// <summary>
     /// 数据压缩合并配置（编码不在白名单时回退 snappy）.
@@ -104,6 +112,13 @@ public interface IS3SecretManager
     /// <param name="cancellationToken">取消.</param>
     /// <returns>Task.</returns>
     Task ApplyS3SecretAsync(S3Options s3, CancellationToken cancellationToken);
+
+    /// <summary>按顺序更新运行 SECRET 与保存配置，等待查询时可以取消.</summary>
+    /// <param name="buildOptions">在设置更新锁内合并本次配置.</param>
+    /// <param name="persist">保存配置。进入提交阶段后独立于请求生命周期.</param>
+    /// <param name="cancellationToken">取消等待提交.</param>
+    /// <returns>已保存并生效的配置.</returns>
+    Task<S3Options> SaveAndApplyS3SecretAsync(Func<S3Options> buildOptions, Func<S3Options, Task> persist, CancellationToken cancellationToken);
 
     /// <summary>
     /// 连接测试：以临时 SECRET 写入测试对象验证连通性（对象保留在桶内，体积数百字节）.

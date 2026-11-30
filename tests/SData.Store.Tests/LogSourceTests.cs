@@ -38,13 +38,14 @@ namespace SData.Store.Tests;
 
         _systemOptions = new SystemOptions();
         _systemOptions.DuckDb.Path = "logsrc-test.duckdb";
-        _systemOptions.DuckDb.Threads = 2;
+
 
         _connectionManager = new DuckDbConnectionManager(_systemOptions, NullLogger<DuckDbConnectionManager>.Instance);
-        _connectionManager.InitializeAsync().GetAwaiter().GetResult();
+        _connectionManager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
 
-        _buffer = new IngestBuffer(_systemOptions);
-        _writer = new IngestWriterService(_buffer, _connectionManager, SystemSettingsProvider.FileOnly(_systemOptions), new SData.Infra.Services.DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+        var tuning = new StoreTestTuning();
+        _buffer = new IngestBuffer(tuning);
+        _writer = tuning.CreateWriter(_buffer, _connectionManager);
 
         // 统一查询管线依赖（内存台账镜像：本测试无台账行，冷层恒空，行为与旧版一致）
         var sqlitePath = Path.Combine(_tempDirectory, "ledger.db");
@@ -54,9 +55,9 @@ namespace SData.Store.Tests;
         var scopeFactory = new SingleScopeFactory(ledger);
         var settings = new SystemSettingsProvider(_systemOptions, scopeFactory, new DefaultIdProvider(1), NullLogger<SystemSettingsProvider>.Instance);
         var objectStore = new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(_systemOptions, NullLogger<S3ObjectStore>.Instance));
-        var coldCache = new ColdCacheService(settings, objectStore, NullLogger<ColdCacheService>.Instance);
+        var coldCache = new ColdCacheService(settings, tuning, objectStore, NullLogger<ColdCacheService>.Instance);
         var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
-        _logStore = new LogStore(_connectionManager, _systemOptions, new TableResolver(_connectionManager, _systemOptions, settings, ledgerCache, coldCache, NullLogger<TableResolver>.Instance));
+        _logStore = new LogStore(_connectionManager, _systemOptions, new TableResolver(_connectionManager, ledgerCache, coldCache, NullLogger<TableResolver>.Instance));
     }
 
     /// <summary>单例 scope 工厂（台账上下文直供，与 ArchiveTests 同构）.</summary>
@@ -144,33 +145,32 @@ namespace SData.Store.Tests;
     /// 旧版 8 列 logs 表经 Schema 引导迁移后补 source/id 列（10 列）.
     /// </summary>
     [Fact]
-    public void LegacyLogTable_MigratedWithSource()
+    public async Task LegacyLogTable_MigratedWithSource()
     {
         var table = TimeTables.Name(TimeTables.LogsPrefix, new DateTimeOffset(1980, 5, 6, 0, 0, 0, TimeSpan.Zero));
-        _connectionManager.ExecuteWriteAsync(
-            $"CREATE TABLE {table} (ts TIMESTAMP NOT NULL, service VARCHAR NOT NULL, severity VARCHAR NOT NULL, body VARCHAR NOT NULL, trace_id VARCHAR, span_id VARCHAR, attributes VARCHAR, resource VARCHAR)",
-            cancellationToken: TestCancellationToken).GetAwaiter().GetResult();
+        var options = new SystemOptions { DuckDb = { Path = Path.Combine(_tempDirectory, "legacy.duckdb") } };
+        await using (var seed = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance))
+        {
+            await seed.InitializeAsync(threads: 2);
+            await seed.ExecuteWriteAsync(
+                $"CREATE TABLE {table} (ts TIMESTAMP NOT NULL, service VARCHAR NOT NULL, severity VARCHAR NOT NULL, body VARCHAR NOT NULL, trace_id VARCHAR, span_id VARCHAR, attributes VARCHAR, resource VARCHAR)",
+                cancellationToken: TestCancellationToken);
+        }
 
-        // 模拟旧库：此时该表为 8 列
-        Assert.DoesNotContain("source", GetColumns(table));
-
-        // Schema 引导（含旧表迁移）后补列
-        new DuckDbSchemaBootstrapper(_connectionManager, NullLogger<DuckDbSchemaBootstrapper>.Instance)
-            .ApplyAsync().GetAwaiter().GetResult();
-
-        var columns = GetColumns(table);
-        Assert.Contains("source", columns);
-        Assert.Contains("id", columns);
-        Assert.Equal(10, columns.Count);
-        _writer.FlushAsync(new List<IngestItem>
+        await using var manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
+        await manager.InitializeAsync(threads: 2);
+        await new DuckDbSchemaBootstrapper(manager, NullLogger<DuckDbSchemaBootstrapper>.Instance).ApplyAsync();
+        var tuning = new StoreTestTuning();
+        using var writer = tuning.CreateWriter(new IngestBuffer(tuning), manager);
+        await writer.FlushAsync(new List<IngestItem>
         {
             new(IngestKind.Log, new LogRecord
             {
                 Timestamp = new DateTimeOffset(1980, 5, 6, 12, 0, 0, TimeSpan.Zero),
                 Service = "migrated", Body = "legacy append", Source = "kafka:legacy",
             }),
-        }, TestCancellationToken).GetAwaiter().GetResult();
-        using var connection = _connectionManager.CloneConnection();
+        }, TestCancellationToken);
+        using var connection = manager.CloneConnection();
         using var command = connection.CreateCommand();
         command.CommandText = $"SELECT service, body, source, id, ts, severity, trace_id, span_id, attributes, resource FROM {table}";
         using var reader = command.ExecuteReader();

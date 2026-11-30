@@ -10,6 +10,21 @@ namespace SData.Store;
 /// </summary>
 public class MetricStore : IMetricStore
 {
+    // 每种原始标签文本只生成一次归并键。别名表只包含存在多种写法的标签组。
+    private const string LabelAliases = """
+        label_aliases AS MATERIALIZED (
+            SELECT unnest(spellings) AS labels, series_labels
+            FROM (
+                SELECT list(labels) AS spellings, min(labels) AS series_labels
+                FROM (SELECT DISTINCT labels FROM selected)
+                GROUP BY coalesce(
+                    try(to_json(map_from_entries(list_sort(map_entries(labels::JSON::MAP(VARCHAR, JSON)))))::VARCHAR),
+                    labels)
+                HAVING count(*) > 1
+            )
+        )
+        """;
+
     private readonly DuckDbConnectionManager _connectionManager;
     private readonly DuckDbOptions _options;
     private readonly ITableResolver? _tableResolver;
@@ -71,62 +86,47 @@ public class MetricStore : IMetricStore
             ? new ResolvedTables(_connectionManager.GetDayTables(TimeTables.MetricsPrefix, start, end), [])
             : await _tableResolver.ResolveAsync(DataDomain.Metrics, start, end, cancellationToken: cancellationToken);
         var tables = resolved.LocalTables;
-        var response = new SeriesResponse();
         if (tables.Count == 0 && resolved.ColdFiles.Count == 0 && resolved.ColdParquetGlobs.Count == 0)
         {
-            return response;
+            return new SeriesResponse();
         }
 
+        var name = query.Name;
         var parameters = new List<DuckDBParameter>
         {
-            new("name", query.Name),
+            new("name", name),
             new("start", LogStore.ToDb(start)),
             new("end", LogStore.ToDb(end)),
             new("stepMs", (long)stepSeconds * 1000),
         };
 
         var where = new List<string> { "name = $name" };
-        var labels = query.Labels.Where(x => !string.IsNullOrEmpty(x.Key)).Take(10).ToList();
-        for (var i = 0; i < labels.Count; i++)
-        {
-            parameters.Add(new DuckDBParameter($"labelPath{i}", $"$.{labels[i].Key}"));
-            parameters.Add(new DuckDBParameter($"labelValue{i}", labels[i].Value));
-            where.Add($"json_extract_string(labels, $labelPath{i}) = $labelValue{i}");
-        }
+        AddLabelFilters(query.Labels, parameters, where);
 
         var union = QueryDslCompiler.BuildBranchUnion(resolved, "name, labels, ts, value");
-        var sql = $"""
-            SELECT name, labels, bucket, {AggExpression(query.Aggregation, "value")} AS value FROM (
-                SELECT name, labels, (epoch_ms(ts) // $stepMs) * $stepMs AS bucket, value
-                FROM ({union})
-                WHERE {string.Join(" AND ", where)}
-            )
-            GROUP BY name, labels, bucket
+        var (partial, single, merged) = SeriesAggregations(query.Aggregation);
+        // p95 必须使用分桶内的原始值，其他聚合可以先收缩到每种原始标签和时间桶。
+        var needsRawSamples = query.Aggregation == MetricAggregation.P95;
+        var group = needsRawSamples ? string.Empty : "GROUP BY 1, 2";
+        var groupSingle = needsRawSamples ? "GROUP BY labels, bucket" : string.Empty;
+        var sql = $$"""
+            WITH selected AS MATERIALIZED (
+                SELECT coalesce(labels, '{}') AS labels, (epoch_ms(ts) // $stepMs) * $stepMs AS bucket, {{partial}}
+                FROM ({{union}})
+                WHERE {{string.Join(" AND ", where)}}
+                {{group}}
+            ), {{LabelAliases}}
+            SELECT labels, bucket, CAST({{single}} AS DOUBLE) AS value
+            FROM selected ANTI JOIN label_aliases USING (labels)
+            {{groupSingle}}
+            UNION ALL
+            SELECT series_labels, bucket, CAST({{merged}} AS DOUBLE) AS value
+            FROM selected INNER JOIN label_aliases USING (labels)
+            GROUP BY series_labels, bucket
             ORDER BY bucket
             """;
 
-        return await _connectionManager.QueryAsync(sql, parameters, async reader =>
-        {
-            var byLabels = new Dictionary<string, SeriesResponse.Series>(StringComparer.Ordinal);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                var name = reader.GetString(0);
-                var labelsJson = reader.IsDBNull(1) ? "{}" : reader.GetString(1);
-                var bucket = reader.GetInt64(2);
-                var value = reader.IsDBNull(3) ? (double?)null : Convert.ToDouble(reader.GetValue(3));
-                var key = name + "|" + labelsJson;
-                if (!byLabels.TryGetValue(key, out var series))
-                {
-                    series = new SeriesResponse.Series { Name = name, LabelsJson = labelsJson };
-                    byLabels[key] = series;
-                    response.SeriesList.Add(series);
-                }
-
-                series.Points.Add(new SeriesPoint { TimestampMs = bucket, Value = value });
-            }
-
-            return response;
-        }, cancellationToken);
+        return await ReadSeriesAsync(sql, parameters, name, cancellationToken);
     }
 
     /// <summary>
@@ -139,24 +139,18 @@ public class MetricStore : IMetricStore
     /// <returns>序列响应.</returns>
     internal async Task<SeriesResponse> QueryRollupAsync(MetricSeriesQuery query, DateTimeOffset start, DateTimeOffset end, CancellationToken cancellationToken)
     {
-        var response = new SeriesResponse();
+        var name = query.Name;
         var stepSeconds = Math.Max(Math.Clamp(query.StepSeconds, 10, 86400), 3600);
         var parameters = new List<DuckDBParameter>
         {
-            new("name", query.Name),
+            new("name", name),
             new("start", LogStore.ToDb(start)),
             new("end", LogStore.ToDb(end)),
             new("stepMs", (long)stepSeconds * 1000),
         };
 
         var where = new List<string> { "name = $name", "bucket_ts >= $start", "bucket_ts < $end" };
-        var labels = query.Labels.Where(x => !string.IsNullOrEmpty(x.Key)).Take(10).ToList();
-        for (var i = 0; i < labels.Count; i++)
-        {
-            parameters.Add(new DuckDBParameter($"labelPath{i}", $"$.{labels[i].Key}"));
-            parameters.Add(new DuckDBParameter($"labelValue{i}", labels[i].Value));
-            where.Add($"json_extract_string(labels, $labelPath{i}) = $labelValue{i}");
-        }
+        AddLabelFilters(query.Labels, parameters, where);
 
         var aggregation = query.Aggregation switch
         {
@@ -167,34 +161,94 @@ public class MetricStore : IMetricStore
             _ => "sum(\"count\")",
         };
 
-        var sql = $"""
-            SELECT name, labels, bucket, {aggregation} AS value FROM (
-                SELECT name, labels, (epoch_ms(bucket_ts) // $stepMs) * $stepMs AS bucket, "min", "max", "sum", "count"
-                FROM {TimeTables.Rollup1hTable}
-                WHERE {string.Join(" AND ", where)}
-            )
-            GROUP BY name, labels, bucket
+        var sql = $$"""
+            WITH selected AS MATERIALIZED (
+                SELECT coalesce(labels, '{}') AS labels, (epoch_ms(bucket_ts) // $stepMs) * $stepMs AS bucket, "min", "max", "sum", "count"
+                FROM {{TimeTables.Rollup1hTable}}
+                WHERE {{string.Join(" AND ", where)}}
+            ), {{LabelAliases}}
+            SELECT coalesce(series_labels, labels) AS series_key, bucket, CAST({{aggregation}} AS DOUBLE) AS value
+            FROM selected LEFT JOIN label_aliases USING (labels)
+            GROUP BY series_key, bucket
             ORDER BY bucket
             """;
 
-        return await _connectionManager.QueryAsync(sql, parameters, async reader =>
+        return await ReadSeriesAsync(sql, parameters, name, cancellationToken);
+    }
+
+    private static (string Partial, string Single, string Merged) SeriesAggregations(MetricAggregation aggregation) => aggregation switch
+    {
+        MetricAggregation.Sum => ("sum(value) AS subtotal", "subtotal", "sum(subtotal)"),
+        MetricAggregation.Count => ("count(value) AS n", "n", "sum(n)"),
+        MetricAggregation.Min => ("min(value) AS extreme", "extreme", "min(extreme)"),
+        MetricAggregation.Max => ("max(value) AS extreme", "extreme", "max(extreme)"),
+        MetricAggregation.Last => ("arg_max(value, ts) AS latest, max(ts) FILTER (WHERE value IS NOT NULL) AS latest_ts", "latest", "arg_max(latest, latest_ts)"),
+        MetricAggregation.P95 => ("value", AggExpression(aggregation, "value"), AggExpression(aggregation, "value")),
+        _ => ("sum(value) AS subtotal, count(value) AS n", "subtotal / NULLIF(n, 0)", "sum(subtotal) / NULLIF(sum(n), 0)"),
+    };
+
+    private static void AddLabelFilters(IReadOnlyDictionary<string, string> requested, List<DuckDBParameter> parameters, List<string> where)
+    {
+        var labels = requested.Where(label => !string.IsNullOrEmpty(label.Key)).Take(10).ToArray();
+        if (labels.Length == 0)
         {
+            return;
+        }
+
+        if (labels.Any(label => label.Value is null))
+        {
+            where.Add("FALSE");
+            return;
+        }
+
+        // 保留前两个条件的短路过滤，其余标签在同一次 JSON 解析中读取。
+        var scalarCount = labels.Length >= 4 ? 2 : labels.Length;
+        var scalarFilters = new string[scalarCount];
+        for (var i = 0; i < scalarCount; i++)
+        {
+            parameters.Add(new DuckDBParameter($"labelPath{i}", LabelPath(labels[i].Key)));
+            parameters.Add(new DuckDBParameter($"labelValue{i}", labels[i].Value));
+            scalarFilters[i] = $"json_extract_string(labels, $labelPath{i}) = $labelValue{i}";
+        }
+
+        if (scalarCount == labels.Length)
+        {
+            where.AddRange(scalarFilters);
+            return;
+        }
+
+        var remaining = labels[scalarCount..];
+        parameters.Add(new DuckDBParameter("labelPaths", remaining.Select(label => LabelPath(label.Key)).ToArray()));
+        parameters.Add(new DuckDBParameter("labelValues", remaining.Select(label => label.Value).ToArray()));
+        where.Add($"CASE WHEN {string.Join(" AND ", scalarFilters)} THEN json_extract_string(labels, $labelPaths::VARCHAR[]) = $labelValues::VARCHAR[] ELSE FALSE END");
+    }
+
+    // 数字键用 JSONPath 的对象属性语法，避免 JSON Pointer 把它解释成数组下标。
+    private static string LabelPath(string key) => key.All(char.IsAsciiDigit)
+        ? $"$.{key}"
+        : "/" + key.Replace("~", "~0", StringComparison.Ordinal).Replace("/", "~1", StringComparison.Ordinal);
+
+    private Task<SeriesResponse> ReadSeriesAsync(string sql, IReadOnlyCollection<DuckDBParameter> parameters, string name, CancellationToken cancellationToken)
+    {
+        return _connectionManager.QueryAsync(sql, parameters, async reader =>
+        {
+            var response = new SeriesResponse();
             var byLabels = new Dictionary<string, SeriesResponse.Series>(StringComparer.Ordinal);
             while (await reader.ReadAsync(cancellationToken))
             {
-                var name = reader.GetString(0);
-                var labelsJson = reader.IsDBNull(1) ? "{}" : reader.GetString(1);
-                var bucket = reader.GetInt64(2);
-                var value = reader.IsDBNull(3) ? (double?)null : Convert.ToDouble(reader.GetValue(3));
-                var key = name + "|" + labelsJson;
-                if (!byLabels.TryGetValue(key, out var series))
+                var labelsJson = reader.GetString(0);
+                if (!byLabels.TryGetValue(labelsJson, out var series))
                 {
                     series = new SeriesResponse.Series { Name = name, LabelsJson = labelsJson };
-                    byLabels[key] = series;
+                    byLabels.Add(labelsJson, series);
                     response.SeriesList.Add(series);
                 }
 
-                series.Points.Add(new SeriesPoint { TimestampMs = bucket, Value = value });
+                series.Points.Add(new SeriesPoint
+                {
+                    TimestampMs = reader.GetInt64(1),
+                    Value = reader.IsDBNull(2) ? null : reader.GetDouble(2),
+                });
             }
 
             return response;

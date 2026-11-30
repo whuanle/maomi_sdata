@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -18,7 +19,7 @@ namespace SData.Store;
 /// 冻结批次独立归档；失败保留本地批次重试，迟到数据追加新批次，台账发布后清理热副本。
 /// 双写并存（本地磁盘冷备）：本地冷存目录（data/cold/{domain}/{day[_HH]}.parquet）恒有副本且与 S3 桶内结构同构，
 /// 配置 S3 时每分片追写 s3:// 副本并各落一行台账；未配置 S3 时仅本地（与 T510 查询通配兼容）。
-/// 任一目的地失败整轮失败不落台账（全有或全无），下轮覆盖半写重试.
+/// 任一目的地失败时该批次不落台账（全有或全无），下轮覆盖半写重试.
 /// </summary>
 public class ArchiveService : BackgroundService
 {
@@ -74,7 +75,7 @@ public class ArchiveService : BackgroundService
                 await Task.Delay(TickInterval, stoppingToken);
                 await RunOnceAsync(stoppingToken);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
             }
@@ -99,6 +100,7 @@ public class ArchiveService : BackgroundService
         {
             using var maintenanceLease = await _connectionManager.LockMaintenanceAsync(cancellationToken);
             var archived = 0;
+            List<Exception>? failures = null;
             var today = new DateTimeOffset(DateTimeOffset.UtcNow.UtcDateTime.Date, TimeSpan.Zero);
             foreach (var (domain, prefix) in Domains)
             {
@@ -110,29 +112,50 @@ public class ArchiveService : BackgroundService
 
                 // 冻结批次先恢复，完成后再处理迟到数据重建的热表。
                 var cutoff = today.AddDays(-hotDays);
+                HashSet<DateTimeOffset>? failedDays = null;
                 foreach (var candidate in _connectionManager.GetManagedTables(prefix).OrderByDescending(TimeTables.IsArchive))
                 {
-                    var table = candidate;
-                    var day = TimeTables.ParseDay(table);
-                    if (day == null || day.Value > cutoff)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (TimeTables.ParseDay(candidate) is not { } day || day > cutoff || failedDays?.Contains(day) == true)
                     {
                         continue;
                     }
 
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (!TimeTables.IsArchive(table))
+                    var table = candidate;
+                    try
                     {
-                        table = await _connectionManager.FreezeDayAsync(prefix, day.Value, cancellationToken);
-                        if (table == null)
+                        if (!TimeTables.IsArchive(table))
                         {
-                            continue;
+                            table = await _connectionManager.FreezeDayAsync(prefix, day, cancellationToken);
+                            if (table == null)
+                            {
+                                continue;
+                            }
                         }
-                    }
 
-                    var archivedRows = await ArchiveAsync(domain, table, day.Value, cancellationToken);
-                    _connectionManager.RecordArchiveRows(archivedRows);
-                    archived++;
+                        var archivedRows = await ArchiveAsync(domain, table, day, cancellationToken);
+                        _connectionManager.RecordArchiveRows(archivedRows);
+                        archived++;
+                    }
+                    catch (Exception exception)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        (failedDays ??= []).Add(day);
+                        (failures ??= []).Add(exception);
+                        _logger.LogWarning("Archive candidate failed for {Domain} on {Day:yyyy-MM-dd} ({Table})", domain, day, table);
+                    }
                 }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (failures is { Count: 1 })
+            {
+                ExceptionDispatchInfo.Throw(failures[0]);
+            }
+
+            if (failures is not null)
+            {
+                throw new AggregateException("Several archive candidates failed.", failures);
             }
 
             return archived;
@@ -146,17 +169,22 @@ public class ArchiveService : BackgroundService
     private async Task<long> ArchiveAsync(DataDomain domain, string table, DateTimeOffset day, CancellationToken cancellationToken)
     {
         var batchId = TimeTables.ArchiveId(table);
+        var domainName = DomainName(domain);
         await using (var scope = _scopeFactory.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
             var marker = "/" + batchId + "/";
-            var domainName = DomainName(domain);
-            if (await db.ColdArchives.AnyAsync(x => x.Domain == domainName && x.ObjectKey.Contains(marker), cancellationToken))
+            var sameDomain = db.ColdArchives.AsNoTracking().Where(x => x.Domain == domainName);
+            var publishedQuery = batchId.Length == 32 && Guid.TryParseExact(batchId, "N", out _)
+                ? sameDomain.Where(x => x.LookupBatchId == batchId)
+                    .Concat(sameDomain.Where(x => x.LookupBatchId == null && x.ObjectKey.Contains(marker)))
+                : sameDomain.Where(x => x.ObjectKey.Contains(marker));
+            var published = await publishedQuery.ToListAsync(cancellationToken);
+            if (published.Count != 0)
             {
+                await _ledgerCache.EnsureLoadedAsync(cancellationToken);
                 using var handoff = await _connectionManager.ChangeSourcesAsync(cancellationToken);
-                await _ledgerCache.RefreshAsync(cancellationToken);
-                _connectionManager.HidePublishedSnapshot(table);
-                await _connectionManager.DropTableAsync(table, cancellationToken);
+                await FinishHandoffAsync(domainName, table, published, cancellationToken);
                 return 0;
             }
         }
@@ -173,16 +201,7 @@ public class ArchiveService : BackgroundService
         {
             var dayString = FormatDay(day);
             var emptyRows = new List<(string ObjectKey, long RowCount)> { (BatchObjectKey(LocalArchiveKey(domain, dayString), batchId), 0L) };
-            var emptyS3Key = S3ArchiveKey(domain, dayString, _settingsProvider.GetS3());
-            if (emptyS3Key != null)
-            {
-                emptyRows.Add((BatchObjectKey(emptyS3Key, batchId), 0L));
-            }
-
-            using var handoff = await _connectionManager.ChangeSourcesAsync(cancellationToken);
-            await SaveLedgerRowsAsync(domain, day, emptyRows, cancellationToken);
-            _connectionManager.HidePublishedSnapshot(table);
-            await _connectionManager.DropTableAsync(table, cancellationToken);
+            await CommitHandoffAsync(domainName, table, day, emptyRows, null, cancellationToken);
             return 0;
         }
 
@@ -192,6 +211,11 @@ public class ArchiveService : BackgroundService
         var plan = BuildShardPlan(domain, day, s3);
         var ledgerRows = new List<(string ObjectKey, long RowCount)>();
         var shardTotal = 0;
+        var s3EndpointKey = S3SecretBuilder.GetEndpointKey(s3.GetConfiguredEndpoint());
+        // 配置变更等待本冻结批次完成，确保主文件校验、sidecar 和台账属于同一端点。
+        using var routeLease = plan.Any(shard => shard.S3Key is not null)
+            ? await _connectionManager.LockS3ArchiveRouteAsync(s3EndpointKey, s3.Bucket, cancellationToken)
+            : null;
 
         foreach (var (shardName, localKey, s3Key) in plan)
         {
@@ -239,7 +263,7 @@ public class ArchiveService : BackgroundService
             }
 
             // 词项索引 sidecar（T518）：本地镜像（查询候选天裁剪零网络）恒建；S3 配置时对 s3:// 分片追建远端索引。
-            // 在落台账之前构建——失败则整轮归档失败（不落台账），下一轮覆盖重试，保持幂等语义
+            // 在落台账之前构建。该批次失败时下轮覆盖重试，保持幂等语义。
             if (domain == DataDomain.Logs)
             {
                 var idxMirror = ColdTermIndex.LocalMirrorPath(DomainName(domain), batchId + "_" + shardName);
@@ -262,12 +286,7 @@ public class ArchiveService : BackgroundService
             shardTotal++;
         }
 
-        using (await _connectionManager.ChangeSourcesAsync(cancellationToken))
-        {
-            await SaveLedgerRowsAsync(domain, day, ledgerRows, cancellationToken);
-            _connectionManager.HidePublishedSnapshot(table);
-            await _connectionManager.DropTableAsync(table, cancellationToken);
-        }
+        await CommitHandoffAsync(domainName, table, day, ledgerRows, s3EndpointKey, cancellationToken);
         await _connectionManager.ExecuteMaintenanceAsync("CHECKPOINT", cancellationToken: cancellationToken);
         _logger.LogInformation("Archived {Table} → {Shards} shards / {Objects} objects ({Rows} rows, {Granularity} granularity, index mirrored)", table, shardTotal, ledgerRows.Count, rowCount, hourly ? "hour" : "day");
         return rowCount;
@@ -417,32 +436,47 @@ public class ArchiveService : BackgroundService
     /// 落台账（一域一天一批；一个对象键一行：day 粒度每介质一行、hour 粒度每介质多行）：
     /// 每个冻结批次追加独立对象行（双写并存时本地与 S3 各一行），已发布批次恢复时仅清理本地副本。
     /// </summary>
-    /// <param name="domain">数据域.</param>
+    /// <param name="domainName">数据域名称.</param>
+    /// <param name="table">冻结快照表.</param>
     /// <param name="day">天.</param>
     /// <param name="rows">(对象键, 行数) 列表.</param>
+    /// <param name="s3EndpointKey">归档期间校验过的 S3 端点指纹.</param>
     /// <param name="cancellationToken">取消.</param>
     /// <returns>Task.</returns>
-    private async Task SaveLedgerRowsAsync(DataDomain domain, DateTimeOffset day, List<(string ObjectKey, long RowCount)> rows, CancellationToken cancellationToken)
+    private async Task CommitHandoffAsync(string domainName, string table, DateTimeOffset day, List<(string ObjectKey, long RowCount)> rows, string? s3EndpointKey, CancellationToken cancellationToken)
     {
         await using var scope = _scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<DatabaseContext>();
-        var domainName = DomainName(domain);
         var dayString = FormatDay(day);
         // 冻结批次使用独立对象键；迟到数据追加台账，不覆盖已发布批次。
+        var entries = new List<ColdArchiveEntity>(rows.Count);
         foreach (var (objectKey, rowCount) in rows)
         {
-            db.ColdArchives.Add(new ColdArchiveEntity
+            entries.Add(new ColdArchiveEntity
             {
                 Domain = domainName,
                 Day = dayString,
                 ObjectKey = objectKey,
+                LookupBatchId = ColdArchiveEntity.FindLookupBatchId(objectKey),
+                S3EndpointKey = objectKey.StartsWith("s3://", StringComparison.Ordinal) ? s3EndpointKey : null,
                 RowCount = rowCount,
                 ArchivedTime = DateTimeOffset.UtcNow,
             });
         }
 
+        await _ledgerCache.EnsureLoadedAsync(cancellationToken);
+        await _ledgerCache.StageArchiveAsync(domainName, TimeTables.ArchiveId(table), entries, cancellationToken);
+        db.ColdArchives.AddRange(entries);
         await db.SaveChangesAsync(cancellationToken);
-        await _ledgerCache.RefreshAsync(cancellationToken);
+        using var handoff = await _connectionManager.ChangeSourcesAsync(cancellationToken);
+        await FinishHandoffAsync(domainName, table, entries, cancellationToken);
+    }
+
+    private async Task FinishHandoffAsync(string domainName, string table, IReadOnlyList<ColdArchiveEntity> entries, CancellationToken cancellationToken)
+    {
+        await _ledgerCache.PublishArchiveAsync(domainName, TimeTables.ArchiveId(table), entries, cancellationToken);
+        _connectionManager.HidePublishedSnapshot(table);
+        await _connectionManager.DropTableAsync(table, cancellationToken);
     }
 
     internal static string DomainName(DataDomain domain)
