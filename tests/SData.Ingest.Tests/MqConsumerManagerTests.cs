@@ -67,4 +67,29 @@ public class MqConsumerManagerTests
 
         Assert.False(MqConsumerManagerService.IsRunnable(instance));
     }
+
+    [Fact]
+    public void RunnableCheckAndSubscriptionListUseTheSameTopicRules()
+    {
+        var first = new MqTopicOptions { Name = "logs-a", Format = MqLogFormat.Json };
+        var second = new MqTopicOptions { Name = "logs-b", MatchMode = "prefix", Format = MqLogFormat.Raw };
+        var instance = new MqInstanceOptions
+        {
+            Enabled = true,
+            BootstrapServers = "unused",
+            Topics = [new() { Name = " " }, first, new() { Name = "invalid", Format = "xml" }, second],
+        };
+
+        Assert.True(MqConsumerManagerService.IsRunnable(instance));
+        Assert.Equal(new[] { first, second }, MqConsumerManagerService.ValidTopics(instance));
+        Assert.Equal(4, instance.Topics.Count);
+
+        instance.Topics.Remove(first);
+        Assert.True(MqConsumerManagerService.IsRunnable(instance));
+        Assert.Same(second, Assert.Single(MqConsumerManagerService.ValidTopics(instance)));
+
+        instance.Topics.Remove(second);
+        Assert.False(MqConsumerManagerService.IsRunnable(instance));
+        Assert.Empty(MqConsumerManagerService.ValidTopics(instance));
+    }
 }

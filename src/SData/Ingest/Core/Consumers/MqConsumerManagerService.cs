@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -57,8 +58,19 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             : ContainsRunnableInstance(configured, instanceId);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool ContainsRunnableInstance(List<MqInstanceOptions> configured, long instanceId)
-        => configured.Any(instance => instance.Id == instanceId && IsRunnable(instance));
+    {
+        foreach (var instance in configured)
+        {
+            if (instance.Id == instanceId && IsRunnable(instance))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private void SignalReconcile()
     {
@@ -242,6 +254,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     /// <summary>
     /// 实例是否可运行：已启用、类型合法、连接串与有效 topic 齐备.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static bool IsRunnable(MqInstanceOptions instance)
     {
         if (!instance.Enabled)
@@ -249,14 +262,27 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             return false;
         }
 
-        var topics = ValidTopics(instance);
-        return instance.Type switch
+        var endpoint = instance.Type switch
         {
-            "kafka" => topics.Count > 0 && !string.IsNullOrWhiteSpace(instance.BootstrapServers),
-            "rabbitmq" => topics.Count > 0 && !string.IsNullOrWhiteSpace(instance.Uri),
-            "pulsar" => topics.Count > 0 && !string.IsNullOrWhiteSpace(instance.ServiceUrl),
-            _ => false,
+            "kafka" => instance.BootstrapServers,
+            "rabbitmq" => instance.Uri,
+            "pulsar" => instance.ServiceUrl,
+            _ => null,
         };
+        if (string.IsNullOrWhiteSpace(endpoint))
+        {
+            return false;
+        }
+
+        foreach (var topic in instance.Topics)
+        {
+            if (IsValidTopic(topic))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -265,9 +291,13 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
     public static List<MqTopicOptions> ValidTopics(MqInstanceOptions instance)
     {
         return instance.Topics
-            .Where(t => !string.IsNullOrWhiteSpace(t.Name) && MqLogFormat.IsSupported(t.Format))
+            .Where(IsValidTopic)
             .ToList();
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsValidTopic(MqTopicOptions topic)
+        => !string.IsNullOrWhiteSpace(topic.Name) && MqLogFormat.IsSupported(topic.Format);
 
     private void LaunchConsumer(long id, MqInstanceOptions instance, byte[] fingerprint)
     {
