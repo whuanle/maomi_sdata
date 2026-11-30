@@ -1,9 +1,10 @@
 using Amazon.S3;
 using Amazon.S3.Model;
+using Microsoft.Extensions.Logging;
 using SData.Infra;
 using SData.Infra.Configuration;
 using SData.Infra.Exceptions;
-using Microsoft.Extensions.Logging;
+using SData.Settings;
 
 namespace SData.Store.Core;
 
@@ -30,6 +31,28 @@ public interface IObjectStore
     /// <returns>Task.</returns>
     Task DownloadAsync(string objectKey, string localPath, CancellationToken cancellationToken = default);
 
+    /// <summary>缓存对象来源。空字符串表示本地或单一来源，null 表示当前没有来源.</summary>
+    /// <param name="objectKey">归档对象键.</param>
+    /// <returns>来源标识.</returns>
+    string? GetCacheSource(string objectKey) => string.Empty;
+
+    /// <summary>为捕获的来源下载缓存文件。来源已变更且未下载时返回 false.</summary>
+    /// <param name="objectKey">归档对象键.</param>
+    /// <param name="source">排队时捕获的来源.</param>
+    /// <param name="localPath">目标临时文件.</param>
+    /// <param name="cancellationToken">取消.</param>
+    /// <returns>是否成功下载.</returns>
+    async Task<bool> DownloadForCacheAsync(string objectKey, string source, string localPath, CancellationToken cancellationToken)
+    {
+        if (source.Length != 0)
+        {
+            return false;
+        }
+
+        await DownloadAsync(objectKey, localPath, cancellationToken);
+        return true;
+    }
+
     /// <summary>
     /// 删除对象（S3 协议删除幂等：键不存在同样成功；本地实现忽略不存在的文件）.
     /// </summary>
@@ -37,6 +60,21 @@ public interface IObjectStore
     /// <param name="cancellationToken">取消.</param>
     /// <returns>Task.</returns>
     Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default);
+
+    /// <summary>使用台账登记的归档来源删除对象.</summary>
+    /// <param name="objectKey">对象键.</param>
+    /// <param name="s3EndpointKey">S3 归档端点指纹.</param>
+    /// <param name="cancellationToken">取消.</param>
+    /// <returns>Task.</returns>
+    Task DeleteArchivedAsync(string objectKey, string? s3EndpointKey, CancellationToken cancellationToken)
+    {
+        if (objectKey.StartsWith("s3://", StringComparison.Ordinal))
+        {
+            throw BusinessException.Throw(409, "对象存储不支持验证 S3 归档来源，保留待清理对象");
+        }
+
+        return DeleteAsync(objectKey, cancellationToken);
+    }
 }
 
 /// <summary>
@@ -75,12 +113,31 @@ public sealed class CompositeObjectStore : IObjectStore
     }
 
     /// <inheritdoc/>
+    public string? GetCacheSource(string objectKey) => IsS3Key(objectKey) ? _s3.GetCacheEndpoint() : string.Empty;
+
+    /// <inheritdoc/>
+    public async Task<bool> DownloadForCacheAsync(string objectKey, string source, string localPath, CancellationToken cancellationToken)
+    {
+        if (IsS3Key(objectKey))
+        {
+            return await _s3.DownloadForCacheAsync(objectKey, source, localPath, cancellationToken);
+        }
+
+        await _local.DownloadAsync(objectKey, localPath, cancellationToken);
+        return true;
+    }
+
+    /// <inheritdoc/>
     public Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default)
     {
         return IsS3Key(objectKey)
             ? _s3.DeleteAsync(objectKey, cancellationToken)
             : _local.DeleteAsync(objectKey, cancellationToken);
     }
+
+    /// <inheritdoc/>
+    public Task DeleteArchivedAsync(string objectKey, string? s3EndpointKey, CancellationToken cancellationToken)
+        => IsS3Key(objectKey) ? _s3.DeleteArchivedAsync(objectKey, s3EndpointKey, cancellationToken) : _local.DeleteAsync(objectKey, cancellationToken);
 
     private static bool IsS3Key(string objectKey)
     {
@@ -125,22 +182,40 @@ public sealed class LocalObjectStore : IObjectStore
 /// <summary>
 /// S3 兼容对象存储（AWSSDK.S3，ForcePathStyle 兼容 MinIO；Endpoint/Bucket 未配置时方法返回空结果不建连接）.
 /// </summary>
-public sealed class S3ObjectStore
+public sealed class S3ObjectStore : IDisposable
 {
-    private readonly SystemOptions _options;
+    private readonly Func<S3Options> _getS3;
+    private readonly Func<string?> _getCacheEndpoint;
     private readonly ILogger<S3ObjectStore> _logger;
-    private readonly Lazy<IAmazonS3> _client;
+    private readonly object _clientLock = new();
+    private ClientState? _currentClient;
+    private bool _disposed;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="S3ObjectStore"/> class.
     /// </summary>
     /// <param name="options">系统配置（S3 段）.</param>
     /// <param name="logger">日志.</param>
-    public S3ObjectStore(SystemOptions options, ILogger<S3ObjectStore> logger)
+    internal S3ObjectStore(SystemOptions options, ILogger<S3ObjectStore> logger)
+        : this(() => options.S3, () => options.S3.GetConfiguredEndpoint(), logger)
     {
-        _options = options;
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="S3ObjectStore"/> class.
+    /// </summary>
+    /// <param name="settings">系统设置.</param>
+    /// <param name="logger">日志.</param>
+    public S3ObjectStore(ISystemSettingsProvider settings, ILogger<S3ObjectStore> logger)
+        : this(settings.GetS3, settings.GetS3CacheEndpoint, logger)
+    {
+    }
+
+    private S3ObjectStore(Func<S3Options> getS3, Func<string?> getCacheEndpoint, ILogger<S3ObjectStore> logger)
+    {
+        _getS3 = getS3;
+        _getCacheEndpoint = getCacheEndpoint;
         _logger = logger;
-        _client = new Lazy<IAmazonS3>(CreateClient);
     }
 
     /// <summary>
@@ -151,15 +226,17 @@ public sealed class S3ObjectStore
     /// <returns>存在返回 true.</returns>
     public async Task<bool> ExistsAsync(string objectKey, CancellationToken cancellationToken = default)
     {
-        if (!IsConfigured())
+        var target = _getS3();
+        if (!IsConfigured(target))
         {
             return false;
         }
 
         var (bucket, key) = ParseKey(objectKey);
+        using var lease = RentClient(target);
         try
         {
-            await _client.Value.GetObjectMetadataAsync(bucket, key, cancellationToken);
+            await lease.Client.GetObjectMetadataAsync(bucket, key, cancellationToken);
             return true;
         }
         catch (AmazonS3Exception exception) when (exception.StatusCode == System.Net.HttpStatusCode.NotFound)
@@ -177,14 +254,35 @@ public sealed class S3ObjectStore
     /// <returns>Task.</returns>
     public async Task DownloadAsync(string objectKey, string localPath, CancellationToken cancellationToken = default)
     {
-        if (!IsConfigured())
+        var target = _getS3();
+        if (!IsConfigured(target))
         {
             throw BusinessException.Throw(400, "S3 冷存储未配置（Endpoint/Bucket 为空），无法下载冷数据");
         }
 
+        await DownloadAsync(target, objectKey, localPath, cancellationToken);
+    }
+
+    internal string? GetCacheEndpoint() => _getCacheEndpoint();
+
+    internal async Task<bool> DownloadForCacheAsync(string objectKey, string source, string localPath, CancellationToken cancellationToken)
+    {
+        var target = _getS3();
+        if (target.GetConfiguredEndpoint() != source)
+        {
+            return false;
+        }
+
+        await DownloadAsync(target, objectKey, localPath, cancellationToken);
+        return true;
+    }
+
+    private async Task DownloadAsync(S3Options target, string objectKey, string localPath, CancellationToken cancellationToken)
+    {
         var (bucket, key) = ParseKey(objectKey);
         Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
-        using var response = await _client.Value.GetObjectAsync(bucket, key, cancellationToken);
+        using var lease = RentClient(target);
+        using var response = await lease.Client.GetObjectAsync(bucket, key, cancellationToken);
         await using var output = File.Create(localPath);
         await response.ResponseStream.CopyToAsync(output, cancellationToken);
     }
@@ -195,33 +293,100 @@ public sealed class S3ObjectStore
     /// <param name="objectKey">s3:// 对象键.</param>
     /// <param name="cancellationToken">取消.</param>
     /// <returns>Task.</returns>
-    public async Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default)
+    public Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default)
+        => DeleteArchivedAsync(objectKey, null, cancellationToken);
+
+    internal async Task DeleteArchivedAsync(string objectKey, string? s3EndpointKey, CancellationToken cancellationToken)
     {
-        if (!IsConfigured())
+        var target = _getS3();
+        if (s3EndpointKey is null || s3EndpointKey != S3SecretBuilder.GetEndpointKey(target.GetConfiguredEndpoint()))
         {
-            _logger.LogWarning("S3 冷存储未配置，跳过对象删除：{ObjectKey}", objectKey);
-            return;
+            throw BusinessException.Throw(409, "S3 归档端点未登记或与当前端点不符，保留待清理对象");
         }
 
         var (bucket, key) = ParseKey(objectKey);
-        await _client.Value.DeleteObjectAsync(bucket, key, cancellationToken);
+        using var lease = RentClient(target);
+        await lease.Client.DeleteObjectAsync(bucket, key, cancellationToken);
         _logger.LogInformation("Deleted cold object {ObjectKey}", objectKey);
     }
 
-    private IAmazonS3 CreateClient()
+    /// <inheritdoc/>
+    public void Dispose()
     {
-        var config = new AmazonS3Config
+        lock (_clientLock)
         {
-            ServiceURL = _options.S3.Endpoint,
-            ForcePathStyle = true,
-            AuthenticationRegion = "us-east-1",
-        };
-        return new AmazonS3Client(_options.S3.AccessKey, _options.S3.SecretKey, config);
+            _disposed = true;
+            ReplaceClient(null);
+        }
     }
 
-    private bool IsConfigured()
+    private ClientLease RentClient(S3Options target)
     {
-        return !string.IsNullOrWhiteSpace(_options.S3.Endpoint) && !string.IsNullOrWhiteSpace(_options.S3.Bucket);
+        var url = S3SecretBuilder.GetServiceUrl(target.Endpoint);
+        lock (_clientLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var client = _currentClient;
+            if (client == null || client.Url != url || client.AccessKey != target.AccessKey || client.SecretKey != target.SecretKey)
+            {
+                var sdk = new AmazonS3Client(target.AccessKey, target.SecretKey, new AmazonS3Config
+                {
+                    ServiceURL = url,
+                    ForcePathStyle = true,
+                    AuthenticationRegion = "us-east-1",
+                });
+                client = new ClientState(url, target.AccessKey, target.SecretKey, sdk);
+                ReplaceClient(client);
+            }
+
+            client.ActiveRequests++;
+            return new ClientLease(this, client);
+        }
+    }
+
+    private void Release(ClientState client)
+    {
+        lock (_clientLock)
+        {
+            client.ActiveRequests--;
+            if (client.ActiveRequests == 0 && client != _currentClient)
+            {
+                client.Sdk.Dispose();
+            }
+        }
+    }
+
+    // 调用方持有 _clientLock；已有请求用完旧客户端后负责释放。
+    private void ReplaceClient(ClientState? replacement)
+    {
+        var previous = _currentClient;
+        _currentClient = replacement;
+        if (previous?.ActiveRequests == 0)
+        {
+            previous.Sdk.Dispose();
+        }
+    }
+
+    private static bool IsConfigured(S3Options target) => target.GetConfiguredEndpoint() is not null;
+
+    private sealed class ClientState(string url, string accessKey, string secretKey, IAmazonS3 sdk)
+    {
+        public string Url { get; } = url;
+
+        public string AccessKey { get; } = accessKey;
+
+        public string SecretKey { get; } = secretKey;
+
+        public IAmazonS3 Sdk { get; } = sdk;
+
+        public int ActiveRequests { get; set; }
+    }
+
+    private readonly struct ClientLease(S3ObjectStore owner, ClientState state) : IDisposable
+    {
+        public IAmazonS3 Client => state.Sdk;
+
+        public void Dispose() => owner.Release(state);
     }
 
     private static (string Bucket, string Key) ParseKey(string objectKey)

@@ -4,11 +4,25 @@
 
 Feature: DuckDB 观测数据存储
 
+  @STORE-PF22 @auto:xunit
+  Scenario: 批量目录计数与单前缀枚举口径一致
+    Given 管理目录包含旧物理表、新日视图和归档视图
+    When 同时统计多个区分大小写的前缀并在删除日视图后重查
+    Then 每项与该前缀独立枚举的数量一致，重复和重叠前缀各自计数
+
   @STORE-PF04 @auto:xunit
   Scenario: Rollup 仅重算前进水位附近固定迟到窗口内的桶
     Given 首轮回填已将水位写入 DuckDB，随后 DuckDB 连接管理器重启且水位前固定迟到窗口（10 分钟）内的桶又收到迟到指标
     When 再次执行 5m 与 1h 回填
-    Then 迟到窗口内的桶重新聚合，窗口外的旧桶不被扫描；水位与最后桶替换在同一事务提交
+    Then 从迟到窗口相交的第一个已关闭桶开始重新聚合
+    And 更早的桶保持原样，水位与最后一个桶替换在同一事务提交
+
+  @STORE-ROLLUP1 @auto:xunit
+  Scenario: 小时回填按完整闭桶替换旧汇总
+    Given 旧版小时汇总包含重复记录和未关闭的小时
+    When 回填该关闭小时并收到迟到指标，或进程重启后再回填
+    Then 按完整小时重新计算并替换重复记录
+    And 未关闭的小时仅在关闭后进入汇总
 
   @STORE-PF04 @auto:xunit
   Scenario: 水位写入失败后事务回滚并在重启后恢复
@@ -58,12 +72,17 @@ Feature: DuckDB 观测数据存储
     When 五秒内重复查询相同范围和条件，随后改变其中一个时间边界
     Then 相同查询可直接复用结果，改变边界的查询按新的完整范围执行
 
+  @STORE-PF21 @auto:xunit
+  Scenario: 成功写入后按入队时的预留量释放字节预算
+    Given 同一个记录对象在两次入队时的载荷长度不同
+    When 写入器成功提交包含两条队列项的事务
+    Then 两项按各自入队时的大小释放预算，缓冲字节归零
+
   @STORE-S39 @auto:xunit
   Scenario: DSL 查询可选列式响应
-    Given 查询请求 columnar 为 true
-    When 执行统一查询
-    Then 响应 rows 为空、rowsArrays 与 columns 对齐且 columnar 标记为 true
-    Then 缺省请求仍返回键值行形式，行为与既有契约一致
+    Given 查询范围含有日志
+    When 分别请求对象行和列式行
+    Then 两次响应的列序和值一致，字段与列名对齐，列式响应的对象行集合为空
 
   @STORE-S36 @auto:xunit
   Scenario: 持续回填和重启不重复放大汇总存储
@@ -193,6 +212,12 @@ Feature: DuckDB 观测数据存储
     When 缓冲已满或日志尚未落库
     Then 满载写入不会被误报成功，持久化回执仅在事务提交后完成
 
+  @STORE-MQ6 @auto:xunit
+  Scenario: 低流量凑批期间收到待确认的消息
+    Given 普通日志正在等待凑批
+    When MQ 消费者提交日志并等待落库回执
+    Then 已排队的日志和新日志提前刷写，提交成功后才完成回执
+
   @STORE-MQ2 @auto:xunit
   Scenario: 旧日志表升级后继续追加
     Given 旧日志表已补齐来源和记录标识
@@ -219,8 +244,9 @@ Feature: DuckDB 观测数据存储
 
   @STORE-S3 @auto:xunit
   Scenario: 指标按步长聚合
-    When 5 秒内写入 5 个 cpu_usage 数据点
-    Then 按 60s 步长 avg 聚合应得到非空序列且均值正确
+    Given 五个连续的指标点位于同一分钟内或跨过整分钟边界
+    When 按 60 秒步长查询平均值
+    Then 每个桶返回自身的开始时间及其覆盖数据点的平均值
 
   @STORE-S4 @auto:xunit
   Scenario: 遥测最新值与聚合
@@ -250,6 +276,13 @@ Feature: DuckDB 观测数据存储
     Then 编译产物为 SELECT 且一切外部值经 DuckDBParameter 绑定、表名来自 TimeTables 天表集合
     Then 白名单外字段/操作符/聚合函数拒绝并抛 400 BusinessException
 
+  @STORE-DSL8 @auto:xunit
+  Scenario: 热层与历史分区混查时保留聚合计数
+    Given 查询时段含有活动天表、冻结快照、旧宽表和冷归档
+    And 活动天表含有重复资源字典编号以及缺少资源的数据行
+    When 查询日志或链路的分组聚合
+    Then 每组计数与原始天视图一致，资源筛选和资源字段聚合仍返回字典中的值
+
   @STORE-DSL2 @auto:xunit
   Scenario: JSON 标签过滤走 json_extract_string
     When 过滤 attributes.k8s.pod（logs/traces）或 labels.host（metrics）
@@ -259,6 +292,12 @@ Feature: DuckDB 观测数据存储
   Scenario: 时间分桶直方图与聚合
     When 提交 bucket.step=5m 与 groupBy/aggregations（count/avg/sum/min/max/quantile）
     Then 编译为 time_bucket 分组并输出 bucket/别名列，排序仅允许输出别名
+
+  @STORE-DSL7 @auto:xunit
+  Scenario: 统一查询保留空值类型
+    Given 日志的资源字段为空
+    When 分别以对象行和列式行获取结果
+    Then 两种结果在对应字段位置都返回 JSON null
 
   @STORE-DSL4 @auto:xunit
   Scenario: DSL 聚合查询在真实 DuckDB 执行
@@ -272,7 +311,26 @@ Feature: DuckDB 观测数据存储
     Then 数值/时间字段直接比较且参数绑定，JSON 字段经 TRY_CAST(… AS DOUBLE) 数值比较
     Then 字符串字段比较拒绝并抛 400（统一搜索页 HyperDX 式 field:>100 语法走此通道）
 
+  @STORE-DSL6 @auto:xunit
+  Scenario: 文本匹配按字面查找特殊字符
+    Given 日志正文含百分号、下划线、反斜杠或中文片段
+    When 用户按该片段检索
+    Then 仅返回实际包含该片段的日志
+
+  @STORE-DSL9 @auto:xunit
+  Scenario: 指标均值按固定的 UTC 整点分桶
+    Given 两个样本位于固定 UTC 整点前，或其中一个恰好位于整点
+    When 查询编译器或执行器按 1 小时计算平均值
+    Then 同桶样本合并为一个平均值，整点样本进入新桶
+
 Feature: 冷存档与三段保留（T512，契约 C4/C5）
+
+  @STORE-ARCH15 @auto:xunit
+  Scenario: 只有归档台账已证实的 S3 来源才能执行过期删除
+    Given S3 有来源未知的历史台账、来自旧端点的对象和来自当前端点的对象
+    When 切换端点并重启后运行过期清理
+    Then 仅当前端点匹配的主对象和索引可删除，其余台账和文件都保留
+    And 写入新归档前校验已应用的 DuckDB SECRET，写入、行数校验与台账登记使用同一端点
 
   @STORE-ARCH7 @auto:xunit
   Scenario: 一天热存期归档上一完整日期的数据
@@ -302,7 +360,7 @@ Feature: 冷存档与三段保留（T512，契约 C4/C5）
   Scenario: 过期冷对象删除不占用查询交接锁
     Given 单个已归档对象超过热加冷总保留期，且对象删除被故障注入阻塞
     When 保留任务清理过期对象并收到查询
-    Then 查询不等待删除网络请求；删除前对象从候选目录隐藏，删除失败后恢复台账和可查询性，下一轮可重试清理
+    Then 查询不等待删除网络请求，删除前对象从候选目录隐藏；失败后能确认本地文件仍存在时恢复可查询性，结果不确定时下一轮继续核实和清理
 
   @STORE-PF05 @auto:xunit
   Scenario: Rollup、归档与保留串行共享维护门
@@ -340,17 +398,187 @@ Feature: 冷存档与三段保留（T512，契约 C4/C5）
     When Resolve 查询区间
     Then 台账非空输出逐日精确路径（rowCount=0 排除，Glob 兜底互斥）；台账为空且无 S3 时输出本地目录通配
 
+  @STORE-COLD13 @auto:xunit
+  Scenario: 同名冷归档按完整对象键隔离本地缓存
+    Given 不同桶或前缀有同域同名 Parquet，磁盘可能还保留旧目录的文件
+    When 查询、预热并重启缓存服务，或单独失效其中一个对象
+    Then 各对象只读取自身内容，单键失效只影响自身，旧路径不会被选为命中
+
+  @STORE-COLD14 @auto:xunit
+  Scenario: 保存其他 S3 端点后，同一对象键的缓存与预热隔离
+    Given 两个 S3 端点有相同对象键但内容不同，旧端点已有磁盘缓存或在途预热
+    When 保存新端点并查找、预热该键，或重新打开磁盘缓存
+    Then 只使用新端点的缓存和下载，在途旧下载只写入原端点路径
+    And 尚未开始的旧预热跳过，切回原端点时可再次读取原端点的缓存
+
+  @STORE-COLD20 @auto:xunit
+  Scenario: 旧版链路物理日表冻结失败时保留热索引
+    Given 一个保留至今的链路物理日表有标准 trace_id 索引和额外索引
+    When 额外索引阻止冻结改名，或冻结请求等待写入时被取消
+    Then 热表、原有索引和可查询数据仍可使用
+    And 解除阻塞并重试可冻结原数据，同日新建的活动分区可重建热索引
+
+  @STORE-COLD21 @auto:xunit
+  Scenario: 冻结或归档失败时继续处理独立日期和数据域
+    Given 同一数据域的冻结批次、同日迟到数据和另一日期的热表，以及其他数据域的待归档表
+    When 冻结或归档一个批次失败
+    Then 同域同日后续对象等待下一轮，其余独立批次继续归档并发布台账
+    And 扫描结束后报告所有批次失败，解除阻塞后只重试尚未完成的批次
+    And 取消本轮时停止处理剩余批次并释放维护门
+
+  @STORE-COLD22 @auto:xunit
+  Scenario: 归档交接只发布已经提交的批次台账
+    Given SQLite 已保存历史归档记录，源读取可并发执行
+    When 归档首次加载台账，或提交当前批次及恢复已提交的冻结批次
+    Then 首次全量加载期间查询仍能取得源读锁，提交时只合入当前批次
+    And 同日迟到对象可追加，保留任务隐藏的对象保持隐藏
+    And 提交后取消留下可恢复快照，下轮仅清理热副本，台账不重复
+
+  @STORE-COLD23 @auto:xunit
+  Scenario: 冷归档通过批次标记索引定位已发布的历史对象
+    Given 旧 SQLite 台账包含标准批次、手工导入和无批次目录的对象
+    When 新版本启动修补台账，并恢复冻结批次
+    Then 唯一 GUID 标记按数据域和批次索引定位，支持历史台账日期与冻结日期不同
+    And 多个可能标记或非标准批次继续按对象键匹配，修改对象键时清除旧索引标记
+    And 已发布的对象和台账保持原样，重复启动不会重复回填
+
+  @STORE-COLD24 @auto:xunit
+  Scenario: 保留任务只筛选到期台账并按需刷新查询快照
+    Given 冷归档含多域历史记录和独立的热冷保留天数
+    When 执行一轮保留任务
+    Then SQLite 按数据域和 UTC 日期索引只返回截止日期之前的候选
+    And 到期当天、无效日期、冷层关闭的域和归属不明的 S3 对象继续保留
+    And 没有到期对象及遗留隐藏项时无需全量刷新
+    And 成功删除或仍有隐藏项待核对时同步受影响台账，失败重试和热表维护照常
+
+  @STORE-COLD25 @auto:xunit
+  Scenario: 保留清理增量同步已提交的台账删除
+    Given 已加载的台账中有少量过期对象且可能存在同键引用
+    When 对象删除、SQLite 提交、取消或后续成功重试
+    Then 使用对象键索引核实仍存活的台账行，按行号更新快照及归档批次索引
+    And 仍有效的同键引用可以继续读取主对象，未受影响的域快照继续可用
+    And 仅在新快照发布后解除无引用对象的隐藏，已删除但台账未提交的对象留待重试
+
+  @STORE-COLD26 @auto:xunit
+  Scenario: 对象删除状态跨重启恢复
+    Given 到期对象还在台账中
+    When 删除前写入待删除状态，或主对象已删除而 SQLite 提交失败
+    Then 状态写入失败时保留文件，状态写入成功时重启后保持隐藏
+    And 原 S3 端点不匹配时等待恢复原端点，仍有有效同键引用时保留文件
+    And 已登记删除可独立于新保留配置恢复，成功后清理台账与隐藏状态
+
+  @STORE-COLD27 @auto:xunit
+  Scenario: 有界批次合并提交冷归档删除状态和结果
+    Given 多个对象达到保留期限
+    When 保留任务每批最多登记 32 个对象
+    Then 整批登记事务先于对象删除提交，已确认删除的台账在批次尾提交
+    And 批量登记或结果提交失败时按对象隔离，未登记对象不发起删除
+    And 取消时提交已确认删除，尚未执行但已登记的对象保持隐藏并可重启重试
+
+  @STORE-COLD28 @auto:xunit
+  Scenario: 并发清理已登记的 S3 冷归档
+    Given 本批对象的待删除状态已写入 SQLite
+    When S3 删除请求等待响应
+    Then 最多同时清理 4 个 S3 对象组，每组先删日志词项索引再删主对象，本地对象仍串行清理
+    And 删除失败的组保留待删除状态，其他组继续清理
+    And 端点切换后继续按台账归属校验每个请求，不向替换端点发起删除
+    And 取消时提交已确认完成的组，其余组在重启后恢复清理
+
+  @STORE-COLD29 @auto:xunit
+  Scenario: 保留任务仅在改变查询来源时等待读者退出
+    Given 查询仍在读取当前数据源
+    When 没有天表需要删除，也没有冷归档需要隐藏或更新
+    Then 保留任务与新查询可继续完成
+    And 删除到期热表或 MQ 日表、隐藏冷对象及发布台账更新仍与查询隔离
+    And 只剩历史隐藏项待核对时，仅在发布更新时等待读者退出
+
+  @STORE-COLD30 @auto:xunit
+  Scenario: 保留任务在交接前准备冷台账快照
+    Given 到期对象已清理，查询仍在读取当前台账
+    When 保留任务核对对象引用并计算新快照
+    Then 扫描和复制期间查询仍可使用当前快照
+    And 独占期间校验并切换快照，再解除无引用对象的隐藏
+    And 台账被并发重载时重新读取引用并计算，保留新快照中的有效引用
+
+  @STORE-COLD31 @auto:xunit
+  Scenario: 冷归档写入台账时查询继续读取冻结表
+    Given 归档文件已完成校验，冻结表仍在提供查询
+    When 写入台账或在写入后发布前重载台账
+    Then 查询继续从冻结表读取该批数据
+    And 独占切换后从冷归档读取并清理冻结表
+    And 提交后取消时，下一次归档可用已提交的台账恢复发布
+
+  @STORE-COLD19 @auto:xunit
+  Scenario: 日表查询只枚举冻结归档对象
+    Given DuckDB 管理多个 UTC 日期的日表和冻结对象
+    When 查询单日、隐藏已发布对象或重新打开数据库
+    Then 日表按日期定位，同窗内未发布的冻结对象按名称排序后追加
+    And 重启恢复冻结对象，成功删除后从查询和管理清单移除
+    And 开启 trace_id 索引的链路日表可以冻结和重建
+    And 删除冻结视图或伴生表失败时保留同组对象以便重试
+
+  @STORE-COLD18 @auto:xunit
+  Scenario: 按 UTC 天定位查询窗，同时保留全域台账资格
+    Given 某域台账分布在多个 UTC 日期，部分记录在保留任务中暂时隐藏
+    When 搜索以带时区偏移的起止时间跨越 UTC 午夜，或查询窗口没有可见条目
+    Then 候选只包括相交的 UTC 天，结束时间不包含下一天的边界
+    And 已有域台账时不触发通配兜底
+    And 窗口外已发布的冻结批次可依据仍可见的匹配条目隐藏热快照
+
+  @STORE-COLD17 @auto:xunit
+  Scenario: 本地双写分片缺失时读取匹配的 S3 副本
+    Given 查询窗内有同批次、同日期和同行数的本地与 S3 归档台账
+    When 本地文件丢失且远端副本符合当前已生效的桶与端点
+    Then 仅选取 S3 副本，读取真实 Parquet，本地文件恢复后再次优先本地
+    And 其他端点、日期或行数不一致的记录不作为本地副本
+    And 按词项裁掉的远端分片不预热
+
+  @STORE-COLD16 @auto:xunit
+  Scenario: 空台账时，同域并发查询共享 S3 验存结果
+    Given 当前路由下某数据域没有归档台账，多个查询同时首次需要 S3 通配
+    When DuckDB 完成验存并返回匹配、空列表或拒绝访问
+    Then 同域查询共用当次探测结果，从完成时起按各自窗口缓存
+    And 等待者可以独立取消，探测者取消后由下一查询继续
+    And 路由切换后的查询重新验存，历史路由的结果不沿用
+
+  @STORE-COLD15 @auto:xunit
+  Scenario: S3 查询使用实际生效的端点，切换时保留查询内的一致性
+    Given 两个 S3 端点有内容不同的同名对象，台账记录旧端点和来源未知的历史对象
+    When 新端点设置已保存，但旧端点上的查询仍持有源读锁
+    Then 该查询从解析到读取均使用旧端点；它释放读锁后切换才生效
+    And 新查询只选取当前端点匹配的分片和当前桶内的来源未知历史分片，旧端点台账不触发通配兜底
+    And 禁用 S3 后不向 S3 发起冷读，DSL 与分析搜索不会沿用切换前的结果缓存
+
   @STORE-COLD2 @auto:xunit
   Scenario: 冷缓存命中与 LRU 淘汰
     Given 本地冷存对象 A/B 与 ColdCacheService（容量后压到 B 大小）
     When Warm A 命中后 Warm B
     Then A/B 均落 data/cache/cold 镜像；容量超限后最久未访问的 A 被淘汰、B 存活；Invalidate 删除缓存
 
+  @STORE-COLD10 @auto:xunit
+  Scenario: 冷缓存预热按对象合并
+    Given 缓存未命中且同一对象被反复请求预热
+    When 该对象排队或正在下载，其他对象也请求预热
+    Then 同一对象只占一个预热位置，其他对象仍能入队；满队列丢弃及下载失败的对象可以在下次请求时重试
+
+  @STORE-COLD12 @auto:xunit
+  Scenario: 关闭冷缓存后丢弃待预热与未落盘的对象
+    Given 一个冷归档对象正在下载，其他对象已排队
+    When 保存关闭冷缓存并让当前下载结束
+    Then 临时文件被清理，队列中的其他对象不发起下载
+    And 再次启用后两个对象都可以预热
+
   @STORE-COLD3 @auto:xunit
   Scenario: 关键词候选分片裁剪（词项索引）
     Given 两天台账、仅 day1 有索引镜像（含 '超时'）
     When 分别以命中词、未命中词、无关键词 Resolve
     Then 命中=day1+day2（无镜像保守保留）；未命中=仅 day2（day1 被裁）；无关键词=全部保留
+
+  @STORE-COLD11 @auto:xunit
+  Scenario: 并发重建冷缓存索引时每个对象只计量一次
+    Given 进程重启后内存索引为空，磁盘仍有可读的冷缓存文件
+    When 多个查询同时命中同一批对象
+    Then 每个对象的文件大小只累计一次；失效这些对象后计量清零且缓存文件已删除
 
   @STORE-COLD4 @auto:xunit
   Scenario: S3 兜底通配验存（空桶不连累本地查询）
@@ -431,8 +659,20 @@ Feature: 冷存档与三段保留（T512，契约 C4/C5）
   Scenario: 双写分片查询本地优先去重与 S3-only 兼容
     Given 台账同分片存在本地与 S3 两行（派生相同 ShardName）或仅 S3 一行（升级前历史对象）
     When Resolve 查询区间
-    Then 双写分片仅收录本地绝对路径（防同分片重复扫描出重复行），S3 行不触发缓存预热；
+    Then 本地文件存在的双写分片仅收录本地绝对路径，S3 行不触发缓存预热；
          S3-only 分片仍解析 s3:// 路径（缓存命中/直读+预热）
+
+  @STORE-COLD8 @auto:xunit
+  Scenario: 冷层小时分片按 UTC 半开窗口选择
+    Given 同一天包含相邻的标准小时归档及旧日归档
+    When 查询只覆盖一个小时或跨过整点
+    Then 只读相交的小时归档并保留当天的旧归档，起点包含、终点排除
+
+  @STORE-COLD9 @auto:xunit
+  Scenario: 预热仅处理查询保留的远端分片
+    Given 部分远端归档已由本地词项索引确认不匹配
+    When 执行带关键词的冷层查询
+    Then 仅剩余候选分片会排队预热
 
 ## 视图门面与 resource 去重（2026-11-23）
 
@@ -461,6 +701,12 @@ Feature: 冷存档与三段保留（T512，契约 C4/C5）
     When 归档冻结视图天、保留策略删除过期天
     Then 伴生物理表在单事务内原子改名并重建宽列快照视图（归档 COPY/词项索引零改动），
       DROP 视图连带 DROP 伴生窄表与字典表；冷层 parquet 保持宽列格式
+
+  @STORE-TRACE-FREEZE1 @auto:xunit
+  Scenario: 默认索引下冻结旧链路分区
+    Given 旧链路分区带关联标识索引和资源内容
+    When 冻结该分区后收到同一天的迟到链路
+    Then 旧链路和资源仍可从快照读取，迟到链路保存在有独立索引的新热分区
 
   @STORE-RES4 @auto:xunit
   Scenario: 资源内容在日志、链路及日期分区中完整可查

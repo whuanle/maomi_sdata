@@ -5,7 +5,7 @@ using SData.Database;
 namespace SData.Database.Sqlite;
 
 /// <summary>
-/// Schema 自愈：对比 EF 模型与实际表结构，只增不改不删（新增缺失表与缺失列）.
+/// Schema 自愈：新增缺失表、列和明确登记的辅助索引.
 /// EnsureCreated 对已存在的库不会补建后加的表，老库缺表由此处整表补齐.
 /// </summary>
 public static class SchemaReconciler
@@ -91,6 +91,8 @@ public static class SchemaReconciler
                     alterCommand.ExecuteNonQuery();
                 }
             }
+
+            ColdArchiveLookupSchema.Apply(connection, statements, logger);
         }
         finally
         {

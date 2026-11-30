@@ -8,7 +8,7 @@ namespace SData.Store.Core;
 
 /// <summary>
 /// S3 SECRET 管理（IS3SecretManager 实现，契约在 Settings.Shared）：
-/// 应用 S3 配置重建 SECRET（设置页保存后立即生效）与连接测试（临时 SECRET + 写测试对象）.
+/// 管理 S3 配置保存与 SECRET 应用，并使用独立的临时 SECRET 测试连接.
 /// </summary>
 public class S3SecretManager : IS3SecretManager
 {
@@ -36,6 +36,10 @@ public class S3SecretManager : IS3SecretManager
     }
 
     /// <inheritdoc/>
+    public Task<S3Options> SaveAndApplyS3SecretAsync(Func<S3Options> buildOptions, Func<S3Options, Task> persist, CancellationToken cancellationToken)
+        => _connectionManager.UpdateS3SecretAsync(buildOptions, persist, cancellationToken);
+
+    /// <inheritdoc/>
     public async Task TestConnectionAsync(S3Options s3, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(s3.Endpoint) || string.IsNullOrWhiteSpace(s3.Bucket))
@@ -48,19 +52,19 @@ public class S3SecretManager : IS3SecretManager
             throw BusinessException.Throw(400, "S3 端点格式无效：请填写 host[:port]（可带 http:// 或 https:// 前缀，如 http://s3.example.com:9000）");
         }
 
-        var bucket = s3.Bucket.Replace("'", "''");
         var prefix = string.IsNullOrWhiteSpace(s3.Prefix) ? string.Empty : s3.Prefix.TrimEnd('/') + "/";
-        var target = $"s3://{bucket}/{prefix}{TestObjectName}".Replace("'", "''");
+        var target = $"s3://{s3.Bucket}/{prefix}{TestObjectName}";
+        var destination = target.Replace("'", "''");
 
-        // 独立临时 SECRET，不覆盖运行中的 sdata_s3；测试失败不影响当前冷层
-        // ENDPOINT 裸 host[:port] + USE_SSL 按协议头推导 + path-style（IP 端点虚主机寻址无法解析）
+        // 测试凭据只覆盖连接测试文件，避免同桶的归档选择测试端点。
+        using var lease = await _connectionManager.LockS3SecretsAsync(cancellationToken);
         await _connectionManager.ExecuteWriteAsync(
-            S3SecretBuilder.BuildCreateSql("sdata_s3_test", s3),
+            S3SecretBuilder.BuildCreateSql("sdata_s3_test", s3, target),
             cancellationToken: cancellationToken);
         try
         {
             await _connectionManager.ExecuteWriteAsync(
-                $"COPY (SELECT 1 AS ok) TO '{target}' (FORMAT PARQUET)",
+                $"COPY (SELECT 1 AS ok) TO '{destination}' (FORMAT PARQUET)",
                 cancellationToken: cancellationToken);
             _logger.LogInformation("S3 connection test succeeded (bucket={Bucket}, endpoint={Endpoint})", s3.Bucket, s3.Endpoint);
         }
@@ -68,7 +72,7 @@ public class S3SecretManager : IS3SecretManager
         {
             try
             {
-                await _connectionManager.ExecuteWriteAsync("DROP SECRET IF EXISTS sdata_s3_test", cancellationToken: cancellationToken);
+                await _connectionManager.ExecuteWriteAsync("DROP SECRET IF EXISTS sdata_s3_test", cancellationToken: CancellationToken.None);
             }
             catch (Exception exception)
             {

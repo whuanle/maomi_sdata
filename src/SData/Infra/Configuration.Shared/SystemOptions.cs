@@ -222,6 +222,9 @@ public class CompressionOptions
 /// </summary>
 public class S3Options
 {
+    internal string? GetConfiguredEndpoint() =>
+        string.IsNullOrWhiteSpace(Endpoint) || string.IsNullOrWhiteSpace(Bucket) ? null : Endpoint;
+
     /// <summary>S3 兼容端点（如 http://minio:9000；空 = 关闭冷层）.</summary>
     public string Endpoint { get; set; } = string.Empty;
 

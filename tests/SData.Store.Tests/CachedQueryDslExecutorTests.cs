@@ -10,6 +10,25 @@ namespace SData.Store.Tests;
 public class CachedQueryDslExecutorTests
 {
     [Fact]
+    public async Task S3SourceChangeRefreshesCachedResult()
+    {
+        var inner = new CountingExecutor();
+        long generation = 1;
+        var cached = new CachedQueryDslExecutor(inner, () => generation);
+        var to = DateTimeOffset.UtcNow.AddDays(-1);
+        var model = Query(to.AddMinutes(-5), to);
+
+        var before = await cached.ExecuteAsync(model, DataDomain.Logs);
+        Assert.Same(before, await cached.ExecuteAsync(model, DataDomain.Logs));
+        generation++;
+        var after = await cached.ExecuteAsync(model, DataDomain.Logs);
+
+        Assert.NotSame(before, after);
+        Assert.Same(after, await cached.ExecuteAsync(model, DataDomain.Logs));
+        Assert.Equal(2, inner.Windows.Count);
+    }
+
+    [Fact]
     public async Task HistoricalWindow_ReusesOnlyMatchingResponseFormat()
     {
         var inner = new CountingExecutor();

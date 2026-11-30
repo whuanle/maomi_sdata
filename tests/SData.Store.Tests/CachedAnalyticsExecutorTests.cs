@@ -10,6 +10,26 @@ namespace SData.Store.Tests;
 public class CachedAnalyticsExecutorTests
 {
     [Fact]
+    public async Task S3SourceChangeRefreshesCachedResult()
+    {
+        const string sql = "SELECT count(*) FROM {{logs}}";
+        var inner = new CountingExecutor();
+        long generation = 1;
+        var cached = new CachedAnalyticsExecutor(inner, () => generation);
+        var to = DateTimeOffset.UtcNow.AddDays(-1);
+        var from = to.AddMinutes(-5);
+
+        var before = await cached.ExecuteSearchAsync(sql, from, to);
+        Assert.Same(before, await cached.ExecuteSearchAsync(sql, from, to));
+        generation++;
+        var after = await cached.ExecuteSearchAsync(sql, from, to);
+
+        Assert.NotSame(before, after);
+        Assert.Same(after, await cached.ExecuteSearchAsync(sql, from, to));
+        Assert.Equal(2, inner.Windows.Count);
+    }
+
+    [Fact]
     public async Task HistoricalWindow_ReusesResultWithoutRewritingBounds()
     {
         var inner = new CountingExecutor();

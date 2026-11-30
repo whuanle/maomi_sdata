@@ -18,6 +18,7 @@
 ## 性能参数自动调控（2026-11-23）
 
 - DuckDB 内存/线程/查询并发、接入缓冲容量与字节预算、批量落库参数、MCP 并发、冷缓存容量等性能参数不再暴露给用户（`PUT /settings/duckdb` 端点与 `system:duckdb` 设置键已删除，残留行被忽略）。
+- .NET 冷缓存查询及预热经 `IsColdCacheEnabled` 读取开关。以 SQLite 提交后发布的运行参数 JSON 为版本，只复用该版本解析出的开关值。无覆盖或覆盖损坏时读取当前文件配置。完整运行参数继续经 `GetRuntime` 返回。
 - 唯一真相源为 `ITuningState`（Store.Core）：启动时按 cgroup CPU 配额与容器/主机内存上限计算静态基线（DuckDB 内存=环境内存 50%、线程=有效核数、查询并发=核数一半、缓冲预算=环境内存 10% 等，默认值来自压测择优）；缓冲容量/预算/批量参数为动态值，由 `AdaptiveTuningService`（10s tick）按水位与资源余量扩缩，硬顶=环境内存 × 85% 防 OOM。
 - 前端兼容旧版后端缺失/null的 `duckDb`：显示更新并重启后端及重试提示，不初始化表单、不伪造默认容量，其他页签仍可使用；重试获取新契约后恢复表单。
 - 容量支持正数 MB/GB/MiB/GiB（最多六位小数，1字节至安全整数上限）；MB/GB 十进制、MiB/GiB 二进制，拒绝无限制和非法历史覆盖，后者回退文件值。
@@ -39,7 +40,7 @@
 - **消费重试与通知**：实例包含初始/封顶重试秒数（默认5/60）、告警开关（默认关闭）、渠道ID列表和冷却分钟数（默认10）。保存时验证渠道存在且启用，发送前再次核对；通知冷却元数据独立存SQLite，不属于配置JSON。运行及投递语义见 [Ingest设计](../ingest/sdd.md)。
 - **消费类型页签**：Status/Kafka/RabbitMQ/Pulsar 使用设计系统 Tabs；Status 为实例/配置主题消费状态和速度总览（详见 Monitor），其余三个页签保留连接与队列配置详情。数量含停用实例，新建默认当前协议，Status 默认 Kafka。
 - **解析预览跨域**：接口 `IMqLogPreviewer` 在 Settings.Shared，实现 `MqLogPreviewer` 在 Ingest.Core（包装 `IMqLogDecoder`），DI 跨域经接口（符合分层）。
-- **S3 SECRET 即时生效** `S3SecretManager`（Store.Core，实现 Settings.Shared 契约 `IS3SecretManager`）：保存 S3 后重建 DuckDB SECRET；连接测试 = 临时 SECRET + `COPY (SELECT 1) TO 's3://bucket/[prefix/].sdata-conn-test.parquet'`（数百字节对象保留在桶内）。
+- **S3 SECRET 即时生效** `S3SecretManager`（Store.Core，实现 Settings.Shared 契约 `IS3SecretManager`）：在同一更新锁内合并掩码和设置，等待在途查询完成后应用新 SECRET，再保存设置供 SDK 使用。请求可取消等待；提交开始后完成两段更新，SQLite 写入失败则恢复上一条 SECRET。连接测试继续使用临时 SECRET 和独立测试对象。
 - **读侧接入**：`ArchiveService`（保留/S3 对象键/归档压缩编码每轮 tick 重读）、`RetentionService`（每轮重读）、`MqConsumerManagerService`（每 10s 重读实例列表，指纹 diff 热更新）、`ConfigureOpenTelemetryModule`（宿主构建期尽力读 `setting` 表的 `system:otlp`，失败回退文件）。
 - **密钥掩码**：S3 GET 返回 `******`，空/掩码保留原 SecretKey；MQ GET 克隆配置后将 SASL、管理密码和 AMQP 密码置为 `********`，保存同一实例掩码时恢复已存值（空值表示清除），不修改运行中配置快照。
 
@@ -54,6 +55,7 @@
 - **SQLite 键值覆盖而非写回 yaml**：不动配置文件，避免文件写回与格式漂移；文件配置仍是回退默认（合并语义：DB 覆盖 > 文件）。
 - **复用 SystemOptions 选项类型**（`S3Options`/`RetentionPlanOptions`/`MqInstanceOptions` 等）作为合并返回值，不造平行 DTO；设置页 UI 类型独立在 `ui/src/api/types.ts`。
 - **生效分级**：S3（重建 SECRET）/保留/压缩立即生效（后台服务每轮 tick 重读，最长 10 分钟/1 小时）；**MQ 实例保存后热更新**（管理器周期检测，见 ingest）；OTLP exporter 为启动期构建，保存后重启生效。
+- S3 对象下载和验存每次获取有效设置，端点与凭据相同的请求复用 SDK 客户端。切换后旧客户端等已有请求结束再释放。归档台账只有桶和键，服务运行中更换端点或关闭 S3 时返回失败并保留待过期对象，供保留任务重试或核对来源。
 - **MQ 全量替换保存**（PUT 整个实例列表）而非逐实例 CRUD：与页面一个保存动作一致，天然支持删除（列表中移除即删）；部分生效由管理器指纹 diff 保证只重启受影响实例。
 - **页签权限与默认入口**：成员页签全员可见且默认激活；非法、旧 `?tab=status` / `?tab=ingest` 或当前角色不可见的页签回落到成员。摄取缓冲只读页签已移除，概览中的监控展示和后端摄取行为保持不变。管理员页签仅按 `isAdminRole` 显隐，不依赖设置数据加载成功；加载中保留深链选中态，失败显示重试提示，通知渠道独立加载。设置后端读写全部 Admin 授权为权威。服务状态统一在 Overview 展示，设置页不再请求或轮询监控状态。
 - **压缩编码**：`CompressionOptions.ArchiveParquetCodec`（snappy 默认），白名单 uncompressed/snappy/gzip/zstd；仅控制 S3 或本地 `data/cold/` 的冷归档 Parquet 文件，不压缩 DuckDB 数据库文件、不影响 SQLite 元数据或未启用归档的数据。中英文页面采用短导语、独立选择/保存区与分隔线下的说明区；说明在桌面双列、窄屏单列展示适用范围/生效时间和逐行编码参考，保留历史文件不重压缩等提示。
@@ -65,6 +67,7 @@
 - 每种类型都可反复「新建实例」，名称在同类型内去除首尾空格后不能重复；实例配置和启停状态独立，编辑时排除自身进行重名检查。已保存实例在对应类型卡片内以紧凑列表逐条展示名称、状态及编辑/启停/删除操作，审计信息移至编辑抽屉，不渲染独立渠道表格或实例大卡片。系统设置移除顶部刷新工具栏及重复的服务状态页签。
 
 - 管理员 Tab `?tab=notifications` 提供 11 类、多实例渠道的新增/编辑/启停/软删除与确认后测试；SQLite `notification_channel` 独立表保存，框架填充审计字段，版本列防止并发覆盖，雪花 id 对外传字符串。
+- `DefaultIdProvider` 在进程内按 WorkerId 复用同一个雪花生成器与序列。每个实例始终使用创建时配置的 WorkerId。
 - 契约 `INotificationSender` 在 Settings.Shared，[Alert](../alerts/sdd.md) 按渠道 id 调用；Settings.Core 负责凭据、签名及业务码判断。评估历史、持久队列和有限重试由 Alert 模块承载。
 - 全配置使用 Data Protection 保护；响应只返回非秘密字段与已配置秘密的字段名。编辑显式保留/替换/清除，渠道类型固定。密钥环位于 SQLite 同目录 `notification-keys`。
 - 通知目标不做限制（用户配置什么就发送什么，任意 HTTP/HTTPS 地址、任意网段均可）；传输层关闭代理/重定向，10 秒超时、8 并发、64 KiB 响应上限。

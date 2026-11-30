@@ -28,8 +28,12 @@ public class SystemSettingsProvider : ISystemSettingsProvider
     private readonly IIdProvider _idProvider;
     private readonly ILogger _logger;
     private readonly ConcurrentDictionary<string, string> _overrides = new(StringComparer.Ordinal);
+    private volatile S3CacheEndpointOverride? _s3CacheEndpointOverride;
     private readonly SemaphoreSlim _loadLock = new(1, 1);
     private volatile bool _loaded;
+    private volatile ColdCacheOverride? _coldCacheOverride;
+
+    private sealed record ColdCacheOverride(string Json, bool? Enabled);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SystemSettingsProvider"/> class.
@@ -73,7 +77,49 @@ public class SystemSettingsProvider : ISystemSettingsProvider
     });
 
     /// <inheritdoc/>
+    public bool IsColdCacheEnabled()
+    {
+        EnsureLoaded();
+        if (!_overrides.TryGetValue(SettingKeys.Runtime, out var json))
+        {
+            return _systemOptions.ColdCache.Enabled;
+        }
+
+        var current = _coldCacheOverride;
+        if (current is null || !ReferenceEquals(current.Json, json))
+        {
+            // 以提交后的 JSON 为准，重用不可变开关值，不共享可变的运行参数对象。
+            current = new ColdCacheOverride(json, DeserializeOverride<RuntimeSettings>(SettingKeys.Runtime, json)?.ColdCache?.Enabled);
+            _coldCacheOverride = current;
+        }
+
+        return current.Enabled ?? _systemOptions.ColdCache.Enabled;
+    }
+
+    /// <inheritdoc/>
     public RetentionPlanOptions GetRetention() => Get(SettingKeys.Retention, _systemOptions.Retention);
+
+    /// <inheritdoc/>
+    public string? GetS3CacheEndpoint()
+    {
+        EnsureLoaded();
+        if (!_overrides.TryGetValue(SettingKeys.S3, out var json))
+        {
+            return _systemOptions.S3.GetConfiguredEndpoint();
+        }
+
+        var current = _s3CacheEndpointOverride;
+        if (current is null || !ReferenceEquals(current.Json, json))
+        {
+            var options = DeserializeOverride<S3Options>(SettingKeys.S3, json);
+            current = new S3CacheEndpointOverride(json, options is null, options?.GetConfiguredEndpoint());
+            _s3CacheEndpointOverride = current;
+        }
+
+        return current.UseFileOptions ? _systemOptions.S3.GetConfiguredEndpoint() : current.Endpoint;
+    }
+
+    private sealed record S3CacheEndpointOverride(string Json, bool UseFileOptions, string? Endpoint);
 
     /// <inheritdoc/>
     public CompressionOptions GetCompression()
@@ -322,14 +368,19 @@ public class SystemSettingsProvider : ISystemSettingsProvider
             return fallback;
         }
 
+        return DeserializeOverride<T>(key, json) ?? fallback;
+    }
+
+    private T? DeserializeOverride<T>(string key, string json) where T : class
+    {
         try
         {
-            return JsonSerializer.Deserialize<T>(json, JsonOptions) ?? fallback;
+            return JsonSerializer.Deserialize<T>(json, JsonOptions);
         }
         catch (JsonException exception)
         {
             _logger.LogWarning(exception, "设置 {Key} 反序列化失败，回退文件配置", key);
-            return fallback;
+            return null;
         }
     }
 

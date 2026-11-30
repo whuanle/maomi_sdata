@@ -56,4 +56,6 @@ public class StatusResponse
 /// </summary>
 public class QueryStatusCommand : IRequest<StatusResponse>
 {
+    /// <summary>是否同时读取状态页的天表数量、运行配置及 MQ 摘要.</summary>
+    public bool IncludeDetails { get; init; } = true;
 }

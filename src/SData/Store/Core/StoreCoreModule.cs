@@ -37,7 +37,10 @@ public class StoreCoreModule : IModule
         context.Services.AddSingleton<AnalyticsExecutor>();
         // 分析查询执行器包装短 TTL 结果缓存装饰器（TTL/条目为压测择优常量；告警计数直通）
         context.Services.AddSingleton<SData.Store.IAnalyticsExecutor>(sp =>
-            new CachedAnalyticsExecutor(sp.GetRequiredService<AnalyticsExecutor>()));
+        {
+            var manager = sp.GetRequiredService<DuckDbConnectionManager>();
+            return new CachedAnalyticsExecutor(sp.GetRequiredService<AnalyticsExecutor>(), () => manager.S3SourceGeneration);
+        });
         context.Services.AddSingleton<IAnalyticsCatalog, AnalyticsCatalog>();
         context.Services.AddSingleton<SData.Store.IStoreInfo>(sp => sp.GetRequiredService<DuckDbConnectionManager>());
         context.Services.AddSingleton<SData.Store.IStorePerformanceMetrics>(sp => sp.GetRequiredService<DuckDbConnectionManager>());
@@ -58,7 +61,10 @@ public class StoreCoreModule : IModule
         context.Services.AddSingleton<QueryDslExecutorService>();
         // 查询执行器包装短 TTL 结果缓存装饰器（TTL/条目为压测择优常量）
         context.Services.AddSingleton<SData.Store.QueryDsl.IQueryDslExecutor>(sp =>
-            new CachedQueryDslExecutor(sp.GetRequiredService<QueryDslExecutorService>()));
+        {
+            var manager = sp.GetRequiredService<DuckDbConnectionManager>();
+            return new CachedQueryDslExecutor(sp.GetRequiredService<QueryDslExecutorService>(), () => manager.S3SourceGeneration);
+        });
         context.Services.AddHostedService<StoreInitializer>();
         context.Services.AddHostedService<IngestWriterService>();
         context.Services.AddHostedService<AdaptiveTuningService>();
