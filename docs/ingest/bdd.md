@@ -320,6 +320,7 @@ Feature: 数据接入
     When 管理器协调立即重试和配置变更
     Then 本轮发出全部取消请求，按一轮共享期限等待
     And 新实例和已经退出的实例及时启动，未退出的实例在后续轮次退出后才重建
+    And 同批实例先后完成退出时，各自完成后即可重建
 
   @INGEST-MQ-SHUTDOWN-WAKE @auto:xunit
   Scenario: 超时的旧消费者退出后立即协调

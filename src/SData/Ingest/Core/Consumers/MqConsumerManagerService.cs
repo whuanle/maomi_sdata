@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using SData.Infra.Configuration;
@@ -416,21 +417,36 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
         var deadline = Task.Delay(ShutdownGrace, timer.Token);
         try
         {
-            while (stopping.Count != 0)
+            CompleteReadyConsumerStops(stopping, desired);
+            if (stopping.Count == 1)
             {
-                var finished = await Task.WhenAny(stopping.Keys.Append(deadline));
-                foreach (var (completion, stop) in stopping)
+                await Task.WhenAny(stopping.Keys.First(), deadline);
+            }
+            else if (stopping.Count > 1)
+            {
+                var completions = Channel.CreateUnbounded<Task>(new UnboundedChannelOptions
                 {
-                    if (completion.IsCompleted)
+                    SingleReader = true,
+                    AllowSynchronousContinuations = true,
+                });
+                foreach (var completion in stopping.Keys.Append(deadline))
+                {
+                    _ = completion.ContinueWith(static (task, state) =>
                     {
-                        stopping.Remove(completion);
-                        CompleteConsumerStop(stop, completion, desired);
-                    }
+                        ((ChannelWriter<Task>)state!).TryWrite(task);
+                    }, completions.Writer, timer.Token, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 }
 
-                if (finished == deadline)
+                while (stopping.Count != 0)
                 {
-                    break;
+                    var completion = await completions.Reader.ReadAsync();
+                    if (completion == deadline)
+                    {
+                        break;
+                    }
+
+                    stopping.Remove(completion, out var stop);
+                    CompleteConsumerStop(stop, completion, desired);
                 }
             }
         }
@@ -439,6 +455,7 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             timer.Cancel();
         }
 
+        CompleteReadyConsumerStops(stopping, desired);
         foreach (var (completion, stop) in stopping)
         {
             if (_stoppingToken.CanBeCanceled && !_stoppingToken.IsCancellationRequested)
@@ -449,6 +466,19 @@ public class MqConsumerManagerService : BackgroundService, IMqConsumerControl
             }
 
             _logger.LogWarning("MQ 消费者尚未退出，延后重建（实例={InstanceId}，{Reason}）", stop.Id, stop.Reason);
+        }
+    }
+
+    private void CompleteReadyConsumerStops(Dictionary<Task, ConsumerStop> stopping,
+        Dictionary<long, (MqInstanceOptions Instance, byte[] Fingerprint)> desired)
+    {
+        foreach (var (completion, stop) in stopping)
+        {
+            if (completion.IsCompleted)
+            {
+                stopping.Remove(completion);
+                CompleteConsumerStop(stop, completion, desired);
+            }
         }
     }
 
