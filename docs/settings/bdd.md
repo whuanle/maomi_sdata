@@ -4,6 +4,13 @@
 
 Feature: 系统设置
 
+  @SET-S56 @auto:xunit
+  Scenario: 冷缓存读取立即看到持久化的开关变更
+    Given SQLite 中可保存运行参数，磁盘已有冷缓存文件
+    When 修改开关，或重启后重新读取已保存设置
+    Then 冷缓存查询按生效开关命中或直读；反复读取同一份设置只取开关值
+    And 历史设置损坏时回退文件配置
+
   @SET-S55 @manual
   Scenario: Go 后端按接入认证模式检查密码长度
     Given 已启用共享密码或前缀认证

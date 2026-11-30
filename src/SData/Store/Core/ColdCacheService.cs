@@ -60,7 +60,7 @@ public sealed class ColdCacheService : BackgroundService
     /// <returns>本地缓存路径或 null.</returns>
     public string? TryGetLocalPath(string objectKey)
     {
-        if (!_settings.GetRuntime().ColdCache.Enabled)
+        if (!_settings.IsColdCacheEnabled())
         {
             return null;
         }
@@ -103,7 +103,7 @@ public sealed class ColdCacheService : BackgroundService
     /// <param name="objectKey">归档对象键.</param>
     public void Warm(string objectKey)
     {
-        if (!_settings.GetRuntime().ColdCache.Enabled || !_pendingWarms.TryAdd(objectKey, 0))
+        if (!_settings.IsColdCacheEnabled() || !_pendingWarms.TryAdd(objectKey, 0))
         {
             return;
         }
@@ -154,8 +154,7 @@ public sealed class ColdCacheService : BackgroundService
     /// <inheritdoc/>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var cache = _settings.GetRuntime().ColdCache;
-        _logger.LogInformation("Cold cache service started (enabled={Enabled}, maxBytes={MaxBytes})", cache.Enabled, _tuning.ColdCacheMaxBytes);
+        _logger.LogInformation("Cold cache service started (enabled={Enabled}, maxBytes={MaxBytes})", _settings.IsColdCacheEnabled(), _tuning.ColdCacheMaxBytes);
         while (!stoppingToken.IsCancellationRequested)
         {
             try

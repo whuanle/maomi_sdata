@@ -50,3 +50,4 @@
 | 前端全量检查 | `npm run lint` / `npm run build` / `npm run typecheck` | 未通过（2026-11-18）：首次 lint 缺少图表页引用的 ESLint 规则、build 报 formula.ts Object.hasOwn；末次 typecheck 报 ChartExplorerPage.tsx 未使用导入/状态及按钮事件类型错误。工作区其他文件持续变化，本次未修改图表代码 |
 | 日志消费页多实例 UI（卡片渲染/开关保存/抽屉新建/非管理员） | `ui/src/pages/log-consumption/__tests__/LogConsumptionPage.test.tsx`（4 用例）+ vitest 全量 66/66 + tsc + vite build | 通过（2026-11-17） |
 | 四类归档、迟到补报、失败重试与重启恢复 | `ArchiveLifecycleTests.cs` + Store 全量；设置页/API 测试 | 2026-11-19：Store 153/153、Metrics 46/46，前端相关 7/7，前端构建通过；未重启部署新后端，真实 S3 四类验收待部署 |
+| @SET-S56 | `ColdCacheSettingsTests` | 真实 SQLite 验证保存后热读、并发读取、重启重载、损坏覆盖回退及禁用路径的线程分配 |
