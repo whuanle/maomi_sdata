@@ -112,20 +112,24 @@ public class LogStore : ILogStore
     public async Task<IReadOnlyList<string>> ListServicesAsync(CancellationToken cancellationToken = default)
     {
         using var sourceLease = await _connectionManager.ReadSourcesAsync(cancellationToken);
-        var tables = _connectionManager.GetManagedTables(TimeTables.LogsPrefix).TakeLast(3).ToList();
+        var now = DateTimeOffset.UtcNow;
+        var start = now.AddDays(-3);
+        var end = now.AddHours(1);
+        var tables = _connectionManager.GetDayTables(TimeTables.LogsPrefix, start, end);
         if (tables.Count == 0)
         {
             return Array.Empty<string>();
         }
 
-        var now = DateTimeOffset.UtcNow;
         var parameters = new List<DuckDBParameter>
         {
-            new("start", ToDb(now - TimeSpan.FromDays(3))),
-            new("end", ToDb(now + TimeSpan.FromHours(1))),
+            new("start", ToDb(start)),
+            new("end", ToDb(end)),
         };
 
-        var union = BuildUnion(tables, "DISTINCT service", parameters);
+        // 资源字典的左连接只影响行重复数，每张活动天表的服务集合可直接从数据表获取。
+        var sources = tables.Select(table => _connectionManager.FindHotResourceTables(table, TimeTables.LogsPrefix)?.Data ?? table).ToArray();
+        var union = BuildUnion(sources, "DISTINCT service", parameters);
         var sql = $"SELECT DISTINCT service FROM ({union}) ORDER BY service";
         return await _connectionManager.QueryAsync(sql, parameters, async reader =>
         {

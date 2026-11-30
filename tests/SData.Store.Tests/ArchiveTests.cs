@@ -492,14 +492,15 @@ namespace SData.Store.Tests;
             var options = new SystemOptions();
             Options = options;
             options.DuckDb.Path = Path.Combine(TempDirectory, "archive-test.duckdb");
-            options.DuckDb.Threads = 2;
+
             configure?.Invoke(options);
 
             Manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-            Manager.InitializeAsync().GetAwaiter().GetResult();
+            Manager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
             Bootstrapper = new DuckDbSchemaBootstrapper(Manager, NullLogger<DuckDbSchemaBootstrapper>.Instance);
             Bootstrapper.ApplyAsync().GetAwaiter().GetResult();
-            Writer = new IngestWriterService(new IngestBuffer(options), Manager, SystemSettingsProvider.FileOnly(options), new DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+            var tuning = new StoreTestTuning();
+            Writer = tuning.CreateWriter(new IngestBuffer(tuning), Manager);
 
             var sqlitePath = Path.Combine(TempDirectory, "ledger.db");
             var dbOptions = new DbContextOptionsBuilder<DatabaseContext>().UseSqlite($"Data Source={sqlitePath}").Options;
@@ -509,7 +510,7 @@ namespace SData.Store.Tests;
             var scopeFactory = new SingleScopeFactory(Ledger);
             var settings = new SystemSettingsProvider(options, scopeFactory, new DefaultIdProvider(1), NullLogger<SystemSettingsProvider>.Instance);
             objectStore ??= new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(options, NullLogger<S3ObjectStore>.Instance));
-            var coldCache = new ColdCacheService(settings, objectStore, NullLogger<ColdCacheService>.Instance);
+            var coldCache = new ColdCacheService(settings, tuning, objectStore, NullLogger<ColdCacheService>.Instance);
             var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
             LedgerCache = ledgerCache;
             Resolver = new TableResolver(Manager, options, settings, ledgerCache, coldCache, NullLogger<TableResolver>.Instance);
@@ -535,12 +536,10 @@ namespace SData.Store.Tests;
         /// <returns>Task.</returns>
         public async Task CreateDayTableWithRowsAsync(string prefix, DateTimeOffset day, int rows)
         {
-            var table = TimeTables.Name(prefix, day);
-            await Manager.EnsureDayTablesAsync(prefix, new[] { day });
-            var values = string.Join(", ", Enumerable.Range(0, rows).Select(i =>
-                $"('{day:yyyy-MM-dd HH:mm:ss}', 'svc{i}', 'INFO', 'row{i}')"));
-            await Manager.ExecuteWriteAsync(
-                $"INSERT INTO {table} (ts, service, severity, body) VALUES {values}");
+            Assert.Equal(TimeTables.LogsPrefix, prefix);
+            var records = Enumerable.Range(0, rows).Select(i => new IngestItem(IngestKind.Log,
+                new LogRecord { Timestamp = day, Service = $"svc{i}", Body = $"row{i}" })).ToList();
+            await Writer.FlushAsync(records, default);
         }
 
         /// <summary>

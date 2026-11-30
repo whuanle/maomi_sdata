@@ -44,14 +44,15 @@ namespace SData.Store.Tests;
 
         _systemOptions = new SystemOptions();
         _systemOptions.DuckDb.Path = Path.Combine("store-test.duckdb");
-        _systemOptions.DuckDb.Threads = 2;
+
 
         _connectionManager = new DuckDbConnectionManager(_systemOptions, NullLogger<DuckDbConnectionManager>.Instance);
-        _connectionManager.InitializeAsync().GetAwaiter().GetResult();
+        _connectionManager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
         new DuckDbSchemaBootstrapper(_connectionManager, NullLogger<DuckDbSchemaBootstrapper>.Instance).ApplyAsync().GetAwaiter().GetResult();
 
-        _buffer = new IngestBuffer(_systemOptions);
-        _writer = new IngestWriterService(_buffer, _connectionManager, SystemSettingsProvider.FileOnly(_systemOptions), new SData.Infra.Services.DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+        var tuning = new StoreTestTuning();
+        _buffer = new IngestBuffer(tuning);
+        _writer = tuning.CreateWriter(_buffer, _connectionManager);
 
         // 统一查询管线依赖（内存台账镜像：本测试无台账行，冷层恒空，行为与旧版一致）
         var sqlitePath = Path.Combine(_tempDirectory, "ledger.db");
@@ -61,7 +62,7 @@ namespace SData.Store.Tests;
         var scopeFactory = new SingleScopeFactory(ledger);
         var settings = new SystemSettingsProvider(_systemOptions, scopeFactory, new SData.Infra.Services.DefaultIdProvider(1), NullLogger<SystemSettingsProvider>.Instance);
         var objectStore = new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(_systemOptions, NullLogger<S3ObjectStore>.Instance));
-        var coldCache = new ColdCacheService(settings, objectStore, NullLogger<ColdCacheService>.Instance);
+        var coldCache = new ColdCacheService(settings, tuning, objectStore, NullLogger<ColdCacheService>.Instance);
         var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
         Resolver = new TableResolver(_connectionManager, _systemOptions, settings, ledgerCache, coldCache, NullLogger<TableResolver>.Instance);
         _logStore = new LogStore(_connectionManager, _systemOptions, Resolver);
@@ -171,18 +172,21 @@ namespace SData.Store.Tests;
     }
 
     /// <summary>
-    /// 写入指标点并聚合查询.
+    /// 固定样本时间，覆盖同一桶与跨桶的逐桶平均值.
     /// </summary>
-    [Fact]
-    public async Task Metric_WriteThenAggregate_RoundTrip()
+    [Theory]
+    [InlineData(10, 12.0, null)]
+    [InlineData(57, 11.0, 13.5)]
+    public async Task Metric_WriteThenAggregate_RoundTrip(int startingSecond, double firstAverage, double? secondAverage)
     {
-        var now = DateTimeOffset.UtcNow;
+        var bucket = new DateTimeOffset(2026, 11, 15, 10, 0, 0, TimeSpan.Zero);
+        var firstTimestamp = bucket.AddSeconds(startingSecond);
         for (var i = 0; i < 5; i++)
         {
             _buffer.TryEnqueueMetric(new MetricPointRecord
             {
                 Name = "cpu_usage",
-                Timestamp = now.AddSeconds(i),
+                Timestamp = firstTimestamp.AddSeconds(i),
                 Value = 10 + i,
                 LabelsJson = "{\"host\":\"a\"}",
                 Kind = "gauge",
@@ -194,15 +198,17 @@ namespace SData.Store.Tests;
         var response = await _metricStore.QueryRangeAsync(new MetricSeriesQuery
         {
             Name = "cpu_usage",
-            Start = now.AddMinutes(-5),
-            End = now.AddMinutes(5),
+            Start = bucket,
+            End = bucket.AddMinutes(2),
             Aggregation = MetricAggregation.Avg,
             StepSeconds = 60,
         });
 
         var series = Assert.Single(response.SeriesList);
-        Assert.True(series.Points.Count >= 1);
-        Assert.Equal(12.0, series.Points.Average(x => x.Value!.Value), 1);
+        double?[] expectedAverages = secondAverage.HasValue ? [firstAverage, secondAverage] : [firstAverage];
+        Assert.Equal(expectedAverages, series.Points.Select(point => point.Value));
+        Assert.Equal(Enumerable.Range(0, expectedAverages.Length).Select(i => bucket.AddMinutes(i).ToUnixTimeMilliseconds()),
+            series.Points.Select(point => point.TimestampMs));
     }
 
     /// <summary>

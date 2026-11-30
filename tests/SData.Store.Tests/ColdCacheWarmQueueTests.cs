@@ -94,8 +94,10 @@ public class ColdCacheWarmQueueTests
         using var cache = CreateCache(store, options);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         // 等待整批对象处理完成，再检查实际下载和落盘结果。
-        var pending = (System.Collections.IDictionary)typeof(ColdCacheService)
+        // _pendingWarms 键类型随实现演进（string → CacheIdentity），反射读取 IsEmpty 不绑定具体键类型。
+        var pending = typeof(ColdCacheService)
             .GetField("_pendingWarms", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(cache)!;
+        bool PendingEmpty() => (bool)pending.GetType().GetProperty("IsEmpty")!.GetValue(pending)!;
         try
         {
             await cache.StartAsync(CancellationToken.None);
@@ -104,7 +106,7 @@ public class ColdCacheWarmQueueTests
             cache.Warm(queued);
             options.ColdCache.Enabled = false;
             store.FinishDownload.TrySetResult();
-            await WaitForAsync(() => pending.Count == 0);
+            await WaitForAsync(PendingEmpty);
 
             var cacheDirectory = Path.Combine(root, "data", "cache", "cold");
             Assert.Empty(Directory.EnumerateFiles(cacheDirectory, "*", SearchOption.AllDirectories));
@@ -114,7 +116,7 @@ public class ColdCacheWarmQueueTests
             options.ColdCache.Enabled = true;
             cache.Warm(first);
             cache.Warm(queued);
-            await WaitForAsync(() => pending.Count == 0);
+            await WaitForAsync(PendingEmpty);
             Assert.NotNull(cache.TryGetLocalPath(first));
             Assert.NotNull(cache.TryGetLocalPath(queued));
             Assert.Equal(2, store.Attempts[first]);

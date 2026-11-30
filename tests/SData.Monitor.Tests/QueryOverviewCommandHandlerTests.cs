@@ -1,6 +1,10 @@
 using global::Xunit;
+using Maomi;
+using Mediator;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using SData.Infra.Configuration;
-using SData.Monitor.Handlers;
+using SData.Monitor.Api;
 using SData.Store;
 using SData.Settings;
 using SData.Ingest;
@@ -34,16 +38,18 @@ public class QueryOverviewCommandHandlerTests
         storeInfo.Counts[todayTable] = 42;
         var options = new SystemOptions
         {
-            DuckDb = new DuckDbOptions { Path = "data/overview-test.duckdb", MemoryLimit = "1GB" },
+            DuckDb = new DuckDbOptions { Path = "data/overview-test.duckdb" },
         };
 
-        var handler = new QueryOverviewCommandHandler(buffer, storeInfo, options, new StubSettings(), new StubMetrics(), new StubDuckDb());
-        var response = await handler.Handle(new QueryOverviewCommand(), CancellationToken.None);
+        await using var services = CreateServices(storeInfo, buffer, options: options);
+        var response = await QueryOverviewAsync(services);
 
         // 今日量：logs 今日表 42，traces 今日表不存在为 0
         Assert.Equal(42, response.TodayRows["logs"]);
         Assert.Equal(0, response.TodayRows["traces"]);
         Assert.Equal(1, response.TableCounts["logs"]);
+        Assert.Equal(0, storeInfo.TableNameCalls);
+        Assert.Equal(1, storeInfo.BatchCalls);
 
         // 通道健康：7 通道，缓冲统计按 kind 小写键聚合，rum 前缀映射无下划线键
         Assert.Equal(7, response.Channels.Count);
@@ -56,7 +62,7 @@ public class QueryOverviewCommandHandlerTests
         Assert.False(rumEventChannel.Healthy);
 
         // 存储用量：配置路径与内存上限透传；文件不存在时字节为 0
-        Assert.Equal("1.8 GiB", response.Storage.MemoryLimit);
+        Assert.Equal(services.GetRequiredService<DuckDbConnectionManager>().EffectiveMemoryLimit, response.Storage.MemoryLimit);
         Assert.Equal("data/overview-test.duckdb", response.Storage.HotDbPath);
         Assert.Equal(0, response.Storage.HotDbBytes);
         Assert.False(response.Storage.ColdEnabled);
@@ -83,9 +89,9 @@ public class QueryOverviewCommandHandlerTests
         var buffer = new StubBuffer();
         buffer.Stats.Buffered["log"] = 9;
         buffer.Stats.Buffered["trace"] = 9;
-        var handler = new QueryOverviewCommandHandler(buffer, new StubStoreInfo(new()), new SystemOptions(), settings, new StubMetrics(), new StubDuckDb());
+        await using var services = CreateServices(new StubStoreInfo(new()), buffer, settings);
 
-        var response = await handler.Handle(new QueryOverviewCommand(), CancellationToken.None);
+        var response = await QueryOverviewAsync(services);
 
         Assert.True(response.Storage.ColdEnabled);
         Assert.Equal(9, response.BufferedRecords);
@@ -114,14 +120,14 @@ public class QueryOverviewCommandHandlerTests
     public async Task Handle_IncompleteS3ConfigurationIsNotEnabled(string endpoint, string bucket)
     {
         var settings = new StubSettings { S3 = new S3Options { Endpoint = endpoint, Bucket = bucket } };
-        var handler = new QueryOverviewCommandHandler(new StubBuffer(), new StubStoreInfo(new()), new SystemOptions(), settings, new StubMetrics(), new StubDuckDb());
-        var response = await handler.Handle(new QueryOverviewCommand(), CancellationToken.None);
+        await using var services = CreateServices(new StubStoreInfo(new()), settings: settings);
+        var response = await QueryOverviewAsync(services);
         Assert.False(response.Storage.ColdEnabled);
         Assert.Empty(response.MqConsumers);
     }
 
     [Fact]
-    public async Task Handle_CachesTodayRowCountsForTtl()
+    public async Task Overview_ReusesTodayRowsAcrossRequestScopesAndRefreshesOtherFields()
     {
         var today = DateTimeOffset.UtcNow;
         var storeInfo = new StubStoreInfo(new Dictionary<string, IReadOnlyList<string>>
@@ -129,26 +135,141 @@ public class QueryOverviewCommandHandlerTests
             [TimeTables.LogsPrefix] = [TimeTables.Name(TimeTables.LogsPrefix, today)],
         });
         storeInfo.Counts[TimeTables.Name(TimeTables.LogsPrefix, today)] = 42;
-        var handler = new QueryOverviewCommandHandler(
-            new StubBuffer(),
-            storeInfo,
-            new SystemOptions(),
-            new StubSettings(),
-            new StubMetrics(),
-            new StubDuckDb());
+        var buffer = new StubBuffer();
+        var settings = new StubSettings();
+        var metrics = new StubMetrics();
+        await using var services = CreateServices(storeInfo, buffer, settings, metrics: metrics);
 
-        await handler.Handle(new QueryOverviewCommand(), CancellationToken.None);
-        await handler.Handle(new QueryOverviewCommand(), CancellationToken.None);
+        var first = await QueryOverviewAsync(services);
+        storeInfo.Counts[TimeTables.Name(TimeTables.LogsPrefix, today)] = 55;
+        buffer.Stats.Buffered["log"] = 7;
+        settings.S3 = new S3Options { Endpoint = "s3.example", Bucket = "archive" };
+        settings.Instances = [new MqInstanceOptions { Id = 28, Name = "new-source", Enabled = false }];
+        metrics.Local = new LocalStorageSnapshot { DatabaseBytes = 77 };
+        var second = await QueryOverviewAsync(services);
 
         Assert.Equal(1, storeInfo.CountTablesCalls);
-        Assert.Equal(42, storeInfo.Counts[TimeTables.Name(TimeTables.LogsPrefix, today)]);
+        Assert.Equal(42, first.TodayRows["logs"]);
+        Assert.Equal(42, second.TodayRows["logs"]);
+        Assert.Equal(7, second.BufferedRecords);
+        Assert.False(first.Storage.ColdEnabled);
+        Assert.True(second.Storage.ColdEnabled);
+        Assert.Empty(first.MqConsumers);
+        Assert.Equal("new-source", Assert.Single(second.MqConsumers).Name);
+        Assert.Equal(77, second.LocalResources.DatabaseBytes);
+    }
+
+    [Fact]
+    public async Task Overview_CoalescesConcurrentRefreshes()
+    {
+        var storeInfo = new StubStoreInfo(new());
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        storeInfo.BeforeCount = token => release.Task.WaitAsync(token);
+        await using var services = CreateServices(storeInfo);
+
+        var requests = Enumerable.Range(0, 8).Select(_ => QueryOverviewAsync(services)).ToArray();
+        release.SetResult();
+        var results = await Task.WhenAll(requests);
+
+        Assert.Equal(1, storeInfo.CountTablesCalls);
+        Assert.All(results, result => Assert.Equal(7, result.TodayRows.Count));
+    }
+
+    [Fact]
+    public async Task Overview_RefreshesAtExpiryAndUtcMidnight()
+    {
+        var beforeMidnight = new DateTimeOffset(2026, 11, 30, 23, 59, 54, TimeSpan.Zero);
+        var clock = new ManualClock(beforeMidnight);
+        var storeInfo = new StubStoreInfo(new());
+        var firstTable = TimeTables.Name(TimeTables.LogsPrefix, beforeMidnight);
+        var nextTable = TimeTables.Name(TimeTables.LogsPrefix, beforeMidnight.AddDays(1));
+        storeInfo.Counts[firstTable] = 42;
+        storeInfo.Counts[nextTable] = 91;
+        await using var services = CreateServices(storeInfo, clock: clock);
+
+        Assert.Equal(42, (await QueryOverviewAsync(services)).TodayRows["logs"]);
+        storeInfo.Counts[firstTable] = 55;
+        clock.Advance(TimeSpan.FromSeconds(4));
+        Assert.Equal(42, (await QueryOverviewAsync(services)).TodayRows["logs"]);
+        Assert.Equal(1, storeInfo.CountTablesCalls);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(55, (await QueryOverviewAsync(services)).TodayRows["logs"]);
+        Assert.Equal(2, storeInfo.CountTablesCalls);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(91, (await QueryOverviewAsync(services)).TodayRows["logs"]);
+        Assert.Equal(3, storeInfo.CountTablesCalls);
+    }
+
+    [Fact]
+    public async Task Overview_CanceledRefreshLetsAnotherRequestPopulateTheCache()
+    {
+        var storeInfo = new StubStoreInfo(new());
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        storeInfo.BeforeCount = token => storeInfo.CountTablesCalls == 1 ? pending.Task.WaitAsync(token) : Task.CompletedTask;
+        await using var services = CreateServices(storeInfo);
+        using var cancellation = new CancellationTokenSource();
+
+        var canceledRequest = QueryOverviewAsync(services, cancellation.Token);
+        var retry = QueryOverviewAsync(services);
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledRequest);
+        Assert.Equal(7, (await retry.WaitAsync(TimeSpan.FromSeconds(5))).TodayRows.Count);
+        Assert.Equal(7, (await QueryOverviewAsync(services)).TodayRows.Count);
+        Assert.Equal(2, storeInfo.CountTablesCalls);
+    }
+
+    private static ServiceProvider CreateServices(StubStoreInfo storeInfo, StubBuffer? buffer = null, StubSettings? settings = null,
+        TimeProvider? clock = null, SystemOptions? options = null, StubMetrics? metrics = null)
+    {
+        var services = new ServiceCollection().AddLogging()
+            .AddSingleton(options ?? new SystemOptions()).AddSingleton<IStoreInfo>(storeInfo)
+            .AddSingleton<IIngestBuffer>(buffer ?? new StubBuffer())
+            .AddSingleton<ISystemSettingsProvider>(settings ?? new StubSettings())
+            .AddSingleton<IStorageMetrics>(metrics ?? new StubMetrics())
+            .AddSingleton<DuckDbConnectionManager>();
+        if (clock is not null)
+        {
+            services.AddSingleton(clock);
+        }
+
+        var context = new DefaultServiceContext(services, new ConfigurationBuilder().Build());
+        new ConfigureMediatorModule().ConfigureServices(context);
+        new MonitorCoreModule().ConfigureServices(context);
+        return services.BuildServiceProvider(validateScopes: true);
+    }
+
+    private static async Task<OverviewResponse> QueryOverviewAsync(IServiceProvider services, CancellationToken cancellationToken = default)
+    {
+        await using var scope = services.CreateAsyncScope();
+        var scoped = scope.ServiceProvider;
+        var controller = new MonitorController(scoped.GetRequiredService<IMediator>(), scoped.GetRequiredService<IIngestBuffer>(),
+            scoped.GetRequiredService<IStorageMetrics>(), scoped.GetRequiredService<DuckDbConnectionManager>());
+        return await controller.Overview(cancellationToken);
+    }
+
+    private sealed class ManualClock(DateTimeOffset now) : TimeProvider
+    {
+        private DateTimeOffset _now = now;
+        private long _ticks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public override long GetTimestamp() => _ticks;
+
+        public void Advance(TimeSpan elapsed)
+        {
+            _now += elapsed;
+            _ticks += elapsed.Ticks;
+        }
     }
 
     private sealed class StubSettings : ISystemSettingsProvider
     {
         public S3Options S3 { get; set; } = new();
         public List<MqInstanceOptions> Instances { get; set; } = new();
-        public DuckDbSettings GetDuckDb() => new();
         public RuntimeSettings GetRuntime() => new();
         public S3Options GetS3() => S3;
         public List<MqInstanceOptions> GetMqInstances() => Instances;
@@ -158,18 +279,9 @@ public class QueryOverviewCommandHandlerTests
         public Task SaveAsync(string key, string json, CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 
-    private sealed class StubDuckDb : IDuckDbRuntimeSettings
-    {
-        public string MemoryLimit => "2GB";
-        public string EffectiveMemoryLimit => "1.8 GiB";
-        public Task ApplyMemoryLimitAsync(string memoryLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task ApplyThreadsAsync(int threads, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public void ApplyMaxConcurrentQueries(int maxConcurrentQueries) => throw new NotSupportedException();
-    }
-
     private sealed class StubMetrics : IStorageMetrics
     {
-        public LocalStorageSnapshot Local { get; } = new();
+        public LocalStorageSnapshot Local { get; set; } = new();
         public S3StorageSnapshot S3 { get; } = new();
     }
 
@@ -201,28 +313,45 @@ public class QueryOverviewCommandHandlerTests
 
     private sealed class StubStoreInfo(Dictionary<string, IReadOnlyList<string>> tables) : IStoreInfo
     {
+        private int _countTablesCalls;
+
         public Dictionary<string, long> Counts { get; } = new();
-        public int CountTablesCalls { get; private set; }
+        public int CountTablesCalls => Volatile.Read(ref _countTablesCalls);
+        public int TableNameCalls { get; private set; }
+        public int BatchCalls { get; private set; }
+        public Func<CancellationToken, Task>? BeforeCount { get; set; }
 
         public Task<long> CountTableAsync(string tableName, CancellationToken cancellationToken = default)
         {
             return Task.FromResult(Counts.GetValueOrDefault(tableName));
         }
 
-        public Task<IReadOnlyDictionary<string, long>> CountTablesAsync(IReadOnlyList<(string Name, string TableName)> tables, CancellationToken cancellationToken = default)
+        public async Task<IReadOnlyDictionary<string, long>> CountTablesAsync(IReadOnlyList<(string Name, string TableName)> tables, CancellationToken cancellationToken = default)
         {
-            CountTablesCalls++;
+            Interlocked.Increment(ref _countTablesCalls);
+            if (BeforeCount is { } beforeCount)
+            {
+                await beforeCount(cancellationToken);
+            }
+
             var result = new Dictionary<string, long>(StringComparer.Ordinal);
             foreach (var (name, table) in tables)
             {
                 result[name] = Counts.GetValueOrDefault(table);
             }
-            return Task.FromResult<IReadOnlyDictionary<string, long>>(result);
+            return result;
         }
 
         public IReadOnlyList<string> GetTableNames(string prefix)
         {
+            TableNameCalls++;
             return tables.GetValueOrDefault(prefix, []);
+        }
+
+        public IReadOnlyList<int> CountTablesByPrefix(IReadOnlyList<string> prefixes)
+        {
+            BatchCalls++;
+            return prefixes.Select(prefix => tables.GetValueOrDefault(prefix, []).Count).ToArray();
         }
     }
 }

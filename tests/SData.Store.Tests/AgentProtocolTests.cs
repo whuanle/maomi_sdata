@@ -29,6 +29,7 @@ public class AgentProtocolTests
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Services.AddDbContext<DatabaseContext>(o => o.UseSqlite("Data Source=" + file));
         builder.Services.AddSingleton<SData.Settings.ISystemSettingsProvider>(SystemSettingsProvider.FileOnly(new SData.Infra.Configuration.SystemOptions()));
+        builder.Services.AddSingleton<SData.Store.ITuningState>(new StoreTestTuning());
         builder.Services.AddSingleton<AgentRequestBudget>();
         builder.Services.AddSingleton<IAgentQueries, StubQueries>();
         builder.Services.AddSingleton<IAgentAnalysis, StubAnalysis>();
@@ -116,8 +117,7 @@ public class AgentProtocolTests
                 await db.SaveChangesAsync();
             }
             var options = new SData.Infra.Configuration.SystemOptions();
-            options.Agents.PerKeyConcurrency = 1;
-            var budget = new AgentRequestBudget(SystemSettingsProvider.FileOnly(options));
+            var budget = new AgentRequestBudget(SystemSettingsProvider.FileOnly(options), new StoreTestTuning());
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var firstScope = provider.CreateScope();
@@ -134,7 +134,7 @@ public class AgentProtocolTests
             finally { release.SetResult(); await running; }
 
             options.Agents.RequestsPerMinute = 1;
-            budget = new AgentRequestBudget(SystemSettingsProvider.FileOnly(options));
+            budget = new AgentRequestBudget(SystemSettingsProvider.FileOnly(options), new StoreTestTuning());
             using var thirdScope = provider.CreateScope();
             await budget.InvokeAsync(Context(thirdScope.ServiceProvider, key), _ => Task.CompletedTask);
             using var fourthScope = provider.CreateScope();

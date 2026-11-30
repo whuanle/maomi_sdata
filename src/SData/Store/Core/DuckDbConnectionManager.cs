@@ -247,16 +247,22 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
         if (TimeTables.IsViewBacked(prefix) && _views.ContainsKey(table))
         {
             // 视图门面天：伴生物理表整体改名为快照 + 视图重建为宽列快照（归档 COPY/词项索引零改动）。
-            // 四条 DDL 在一个事务内原子提交，中断即整体回滚，不会留下指向已改名表的坏视图
+            // 所有 DDL 在一个事务内原子提交，失败时保留原热视图和索引
             var (snapshot, dataSnapshot, resSnapshot) = SnapshotNames(prefix, day);
             var dataTable = TimeTables.DataTableName(prefix, day);
             var resTable = TimeTables.ResTableName(prefix, day);
             using var writeLease = await LockWriteAsync(token);
             using var connection = CloneConnection();
             using var transaction = connection.BeginTransaction();
+            await ExecuteInTransactionAsync(connection, transaction, $"DROP VIEW {table}", token);
+            if (prefix == TimeTables.TracesPrefix)
+            {
+                // DuckDB 禁止重命名仍被 ART 索引引用的物理表。名称也要留给迟到数据的新热分区。
+                await ExecuteInTransactionAsync(connection, transaction, $"DROP INDEX IF EXISTS {dataTable}_tid_idx", token);
+            }
+
             await ExecuteInTransactionAsync(connection, transaction, $"ALTER TABLE {dataTable} RENAME TO {dataSnapshot}", token);
             await ExecuteInTransactionAsync(connection, transaction, $"ALTER TABLE {resTable} RENAME TO {resSnapshot}", token);
-            await ExecuteInTransactionAsync(connection, transaction, $"DROP VIEW {table}", token);
             await ExecuteInTransactionAsync(connection, transaction, TimeTables.ViewSql(snapshot, dataSnapshot, resSnapshot, prefix).Replace("IF NOT EXISTS ", string.Empty, StringComparison.Ordinal), token);
             transaction.Commit();
             _tables.TryRemove(table, out _);
@@ -514,6 +520,19 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
     /// <summary>获取视图门面的分区世代；冻结后重建同名视图时使用新世代，旧版物理宽表没有世代.</summary>
     internal bool TryGetViewGeneration(string table, out long generation) => _views.TryGetValue(table, out generation);
 
+    /// <summary>在查询源读锁内解析活动天视图的伴生表。旧宽表和冻结快照继续使用各自的表名.</summary>
+    internal (string Data, string Resource)? FindHotResourceTables(string table, string prefix)
+    {
+        if (!_views.ContainsKey(table) || TimeTables.ParseDay(table) is not { } day || TimeTables.Name(prefix, day) != table)
+        {
+            return null;
+        }
+
+        var data = TimeTables.DataTableName(prefix, day);
+        var resource = TimeTables.ResTableName(prefix, day);
+        return _tables.ContainsKey(data) && _tables.ContainsKey(resource) ? (data, resource) : null;
+    }
+
     /// <summary>
     /// 获取时间范围内已存在的按天表名.
     /// </summary>
@@ -634,6 +653,30 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
 
     /// <inheritdoc/>
     IReadOnlyList<string> IStoreInfo.GetTableNames(string prefix) => GetManagedTables(prefix);
+
+    /// <inheritdoc/>
+    IReadOnlyList<int> IStoreInfo.CountTablesByPrefix(IReadOnlyList<string> prefixes)
+    {
+        if (prefixes.Count == 0)
+        {
+            return [];
+        }
+
+        var inputs = prefixes as string[] ?? prefixes.ToArray();
+        var counts = new int[inputs.Length];
+        foreach (var name in _tables.Keys)
+        {
+            for (var i = 0; i < inputs.Length; i++)
+            {
+                if (name.StartsWith(inputs[i], StringComparison.Ordinal))
+                {
+                    counts[i]++;
+                }
+            }
+        }
+
+        return counts;
+    }
 
     /// <summary>
     /// 统计表行数.

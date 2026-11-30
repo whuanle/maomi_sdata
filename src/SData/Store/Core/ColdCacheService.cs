@@ -118,7 +118,7 @@ public sealed class ColdCacheService : BackgroundService
         var queued = false;
         try
         {
-            // 满队列立即返回，查询仍可直接读取对象存储。
+            // TryWrite 在满队列时返回 false，调用方仍直接读对象存储。
             queued = TryGetLocalPath(identity) == null && _queue.Writer.TryWrite(identity);
         }
         finally

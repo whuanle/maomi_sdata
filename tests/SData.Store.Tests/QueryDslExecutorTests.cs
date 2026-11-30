@@ -82,7 +82,7 @@ public class QueryDslExecutorTests
         Assert.Contains("source", response.Columns);
     }
 
-    /// <summary>logs 原始行端到端：落库 → DSL 查询 → 列式行返回.</summary>
+    /// <summary>logs 原始行端到端：对象行和列式行的列序与值一致.</summary>
     [Fact]
     public async Task ExecuteAsync_LogsRaw_ReturnsRows()
     {
@@ -111,24 +111,35 @@ public class QueryDslExecutorTests
         Assert.Equal("hello", row["body"]);
         Assert.Equal("logs-x", row["source"]);
         Assert.IsType<DateTimeOffset>(row["ts"]);
+        Assert.Equal(response.Columns, row.Keys);
+
+        model.Columnar = true;
+        var columnar = await harness.Executor.ExecuteAsync(model, DataDomain.Logs, harness.Token);
+        Assert.True(columnar.Columnar);
+        Assert.Empty(columnar.Rows);
+        Assert.Equal(response.Columns, columnar.Columns);
+        Assert.Equal(response.Columns.Select(column => row[column]), Assert.Single(columnar.RowsArrays!));
     }
 
     /// <summary>metrics 聚合端到端：bucket 分桶 + avg 别名列.</summary>
-    [Fact]
-    public async Task ExecuteAsync_MetricsBucket_ReturnsAggregateColumns()
+    /// <param name="crossesHour">是否在整点再次取样.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_MetricsBucket_ReturnsAggregateColumns(bool crossesHour)
     {
         using var harness = new ExecutorHarness();
-        var now = DateTimeOffset.UtcNow;
+        var boundary = new DateTimeOffset(2025, 1, 15, 13, 0, 0, TimeSpan.Zero);
         var batch = new List<IngestItem>
         {
-            new(IngestKind.Metric, new MetricPointRecord { Name = "cpu", Timestamp = now.AddMinutes(-1), Value = 4 }),
-            new(IngestKind.Metric, new MetricPointRecord { Name = "cpu", Timestamp = now.AddMinutes(-2), Value = 6 }),
+            new(IngestKind.Metric, new MetricPointRecord { Name = "cpu", Timestamp = boundary.AddMicroseconds(-1), Value = 6 }),
+            new(IngestKind.Metric, new MetricPointRecord { Name = "cpu", Timestamp = crossesHour ? boundary : boundary.AddMicroseconds(-2), Value = 4 }),
         };
         await harness.Writer.FlushAsync(batch, harness.Token);
 
         var model = new QueryDslModel
         {
-            Range = new QueryRange { From = now.AddMinutes(-5), To = now.AddMinutes(5) },
+            Range = new QueryRange { From = boundary.AddMinutes(-5), To = boundary.AddMinutes(5) },
             Bucket = new QueryBucket { Step = "1h", Func = "avg", Field = "value" },
             Limit = 10,
         };
@@ -138,9 +149,39 @@ public class QueryDslExecutorTests
         Assert.Equal(1, response.TablesScanned);
         Assert.Contains("bucket", response.Columns);
         Assert.Contains("avg", response.Columns);
-        var row = Assert.Single(response.Rows);
-        Assert.Equal(5.0, Convert.ToDouble(row["avg"], System.Globalization.CultureInfo.InvariantCulture), 6);
-        Assert.IsType<DateTimeOffset>(row["bucket"]);
+        var rows = response.Rows.Select(row => (
+            Bucket: Assert.IsType<DateTimeOffset>(row["bucket"]),
+            Average: Convert.ToDouble(row["avg"], System.Globalization.CultureInfo.InvariantCulture)));
+        (DateTimeOffset Bucket, double Average)[] expected = crossesHour
+            ? [(boundary.AddHours(-1), 6), (boundary, 4)]
+            : [(boundary.AddHours(-1), 5)];
+        Assert.Equal(expected, rows.OrderBy(row => row.Bucket));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_LogsNullableResult_SerializesAsJsonNull(bool columnar)
+    {
+        using var harness = new ExecutorHarness();
+        var now = DateTimeOffset.UtcNow;
+        await harness.Writer.FlushAsync(
+        [
+            new(IngestKind.Log, new LogRecord { Timestamp = now, Service = "web", Severity = "INFO", Body = "hello" }),
+        ], harness.Token);
+
+        var model = new QueryDslModel
+        {
+            Range = new QueryRange { From = now.AddSeconds(-1), To = now.AddSeconds(1) },
+            Columnar = columnar,
+            Limit = 10,
+        };
+        var response = await harness.Executor.ExecuteAsync(model, DataDomain.Logs, harness.Token);
+        var json = columnar
+            ? JsonSerializer.SerializeToElement(Assert.Single(response.RowsArrays!))[response.Columns.IndexOf("resource")]
+            : JsonSerializer.SerializeToElement(Assert.Single(response.Rows)).GetProperty("resource");
+
+        Assert.Equal(JsonValueKind.Null, json.ValueKind);
     }
 
     /// <summary>执行测试夹具：临时库 + 缓冲 + 写入器 + DSL 执行器.</summary>
@@ -176,12 +217,13 @@ public class QueryDslExecutorTests
 
             var options = new SystemOptions();
             options.DuckDb.Path = Path.Combine(TempDirectory, "dslexe-test.duckdb");
-            options.DuckDb.Threads = 2;
+
             configure?.Invoke(options);
 
             Manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-            Manager.InitializeAsync().GetAwaiter().GetResult();
-            Writer = new IngestWriterService(new IngestBuffer(options), Manager, SystemSettingsProvider.FileOnly(options), new SData.Infra.Services.DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+            Manager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
+            var tuning = new StoreTestTuning();
+            Writer = tuning.CreateWriter(new IngestBuffer(tuning), Manager);
 
             var sqlitePath = Path.Combine(TempDirectory, "ledger.db");
             var dbOptions = new DbContextOptionsBuilder<DatabaseContext>().UseSqlite($"Data Source={sqlitePath}").Options;
@@ -190,7 +232,7 @@ public class QueryDslExecutorTests
             var scopeFactory = new SingleScopeFactory(Ledger);
             var settings = new SystemSettingsProvider(options, scopeFactory, new SData.Infra.Services.DefaultIdProvider(1), NullLogger<SystemSettingsProvider>.Instance);
             var objectStore = new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(options, NullLogger<S3ObjectStore>.Instance));
-            var coldCache = new ColdCacheService(settings, objectStore, NullLogger<ColdCacheService>.Instance);
+            var coldCache = new ColdCacheService(settings, tuning, objectStore, NullLogger<ColdCacheService>.Instance);
             var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
             Executor = new QueryDslExecutorService(Manager, settings, new TableResolver(Manager, options, settings, ledgerCache, coldCache, NullLogger<TableResolver>.Instance));
         }
