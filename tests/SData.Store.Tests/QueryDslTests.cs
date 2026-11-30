@@ -60,17 +60,17 @@ public class QueryDslTests
         Assert.Single(query.Tables);
     }
 
-    /// <summary>logs match：LIKE 通配转义 + % 包裹（防注入通配符）.</summary>
+    /// <summary>logs match：原样绑定待查子串.</summary>
     [Fact]
-    public void Logs_MatchBody_EscapesLikeWildcards()
+    public void Logs_MatchBody_BindsLiteralSubstring()
     {
         var model = Base();
         model.Filters.Add(new QueryFilter { Field = "body", Op = "match", Value = El("disk%100_") });
 
         var query = QueryDslCompiler.Compile(model, DataDomain.Logs);
 
-        Assert.Contains("body LIKE $p0", query.Sql, StringComparison.Ordinal);
-        Assert.Equal("%disk\\%100\\_%", Param(query, "p0"));
+        Assert.Contains("contains(body, $p0)", query.Sql, StringComparison.Ordinal);
+        Assert.Equal("disk%100_", Param(query, "p0"));
     }
 
     /// <summary>logs 仅聚合无分组：全局聚合不输出 GROUP BY（空 GROUP BY 曾导致 DuckDB 语法错误 500）.</summary>
@@ -598,12 +598,13 @@ public class QueryDslTests
 
             Options = new SystemOptions();
             Options.DuckDb.Path = Path.Combine(TempDirectory, "dsl-test.duckdb");
-            Options.DuckDb.Threads = 2;
+
 
             Manager = new DuckDbConnectionManager(Options, NullLogger<DuckDbConnectionManager>.Instance);
-            Manager.InitializeAsync().GetAwaiter().GetResult();
-            Buffer = new IngestBuffer(Options);
-            Writer = new IngestWriterService(Buffer, Manager, SystemSettingsProvider.FileOnly(Options), new SData.Infra.Services.DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+            Manager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
+            var tuning = new StoreTestTuning();
+            Buffer = new IngestBuffer(tuning);
+            Writer = tuning.CreateWriter(Buffer, Manager);
         }
 
         /// <inheritdoc/>

@@ -1,5 +1,4 @@
 using SData.Ingest.Services;
-using SData.Infra.Configuration;
 using SData.Store;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -12,9 +11,9 @@ public class IngestBatchTests
     [Fact]
     public void SimpleJsonAllTypesReturnBatchAcceptedCounts()
     {
-        var options = new SystemOptions();
-        options.Ingest.BufferCapacity = 32;
-        var buffer = new IngestBuffer(options);
+        var tuning = new TuningState();
+        var buffer = new IngestBuffer(tuning);
+        buffer.Resize(32, tuning.BufferByteBudgetBytes);
         var ingestor = new IngestService(buffer);
 
         var logs = ingestor.IngestLogs([
@@ -42,10 +41,8 @@ public class IngestBatchTests
     [Fact]
     public void SimpleJsonPreflightReturns429WithRetryAfter()
     {
-        var options = new SystemOptions();
-        options.Ingest.BufferCapacity = 32;
-        options.Ingest.BufferByteBudgetBytes = 63;
-        var buffer = new IngestBuffer(options);
+        var buffer = new IngestBuffer(new TuningState());
+        buffer.Resize(32, 63);
         var ingestor = new IngestService(buffer);
         var controller = new SData.Ingest.Api.IngestController(ingestor, null!, null!);
         var context = new DefaultHttpContext();

@@ -8,6 +8,7 @@
 | @SET-S51/S53/S55 Go 凭据、通知版本控制与认证边界 | `settings_test.go`；`notification_transport_test.go`；`settings_handlers_test.go` | 2026-11-22：用途隔离、轮换撤销、审计身份、秘密保留、并发旧版本冲突、11种协议业务码、目标白名单及回环阻断通过；MQTT密码1024/1025个UTF-16码元及none模式定向回归通过。仅假协议响应和本地阻断测试，无真实第三方外发 |
 | @SET-S52 Go 消费配置和解析预览 | `TestMQPersistenceMaskingAndValidation`、`TestParsePreviewMappingsErrorsAndBounds` | 2026-11-22：主键持久化、掩码往返、无效渠道/重名拒绝、JSON/regex/csv/logfmt映射、失败标记和50条上限通过；未连接真实 MQ，未支持格式明确501 |
 | @SET-S48 旧后端缺失内存配置不崩溃 | `SettingsPage.test.tsx` 缺字段/null、切页可用、重试恢复 | 2026-11-20：定向31/31、前端全量785/785、typecheck/lint通过；未重启运行后端或做浏览器复验 |
+| @SET-S48 自动调参与旧设置 | `DuckDbSettingsIntegrationTests.RuntimeSettings_AdminOnly_AndLegacyMemoryOverrideDoesNotChangeStartup` | 2026-11-29：真实 HTTP 权限与旧路由移除验证，重启核对自动调参、旧内存键和仍受支持的查询跨度设置 |
 | @SET-S45/S46/S47 内存调整、失败恢复与权限 | `SettingsTests.DuckDb*`、`DuckDbMemorySettingsTests`、`StoreInitializerTests`、`DuckDbSettingsIntegrationTests`、设置页/API测试 | 2026-11-20：Store全量293/293、末轮设置专项40/40（含恢复失败）、前端全量783/783、类型检查/lint通过；隔离真实HTTP测试1/1通过（401/403/非法容量/保存/查询/重启恢复）。默认构建被运行中SData锁DLL阻塞，改独立输出验证，未停止现有服务；未部署或浏览器验收 |
 | @SET-S43/S44 查看及重置 Key | ApiAgentTests、ApiKeySchemaTests、ApiKeyManagementIntegrationTests、ApiAgentsPanel.test.tsx | 2026-11-20：Store252/252、补列2/2、隔离JWT权限/无缓存1/1、前端定向24/24、类型检查和独立构建通过；前端全量730/731（日志消费页旧文案断言失败），Ingest整组被MqRuntimeTests缺FallbackState编译阻塞。未部署、未重置真实Key、浏览器未复验 |
 | @SET-S40 移除本机遥测提示块 | `SettingsPage.test.tsx`（提示块不存在、外部地址与 Header 保存保留） | 2026-11-20：设置页18/18、typecheck通过；仅移除展示，不改后端采集，未部署或浏览器复验 |
@@ -25,6 +26,7 @@
 | @SET-S28/S2 移除重复服务状态、默认成员及旧链接回落 | `SettingsPage.test.tsx`（无状态展示/监控请求、默认成员、旧及非法链接回落、非管理员权限）；设置/通知/概览相关 20/20，前端全量 607/607、lint | 通过（2026-11-19）；typecheck 被未改动的 `SqlEditor.tsx:25` 未使用参数 `parameters`（TS6133）阻塞；浏览器未复验 |
 | @SET-S27 移除顶部刷新与独立表格，实例按类型内嵌 | `SettingsPage.test.tsx` + `NotificationChannelsPanel.test.tsx`（紧凑列表分组/编辑/开关/无表格，列表不展示审计）；相关 12/12、typecheck/lint | 通过（2026-11-19）；浏览器外观未复验 |
 | @SET-S26 十一种渠道多实例、同类型重名拒绝及独立更新 | `NotificationTests.Management_AllTypesSupportMultipleNamedInstances`（11 类型）；通知后端 37/37、前端设置相关 11/11、typecheck | 通过（2026-11-19）；仅本地测试，无真实外发 |
+| @SET-S56 雪花 ID 节点隔离和序列复用 | `IdProviderTests` | 2026-11-29 通过 2/2，覆盖同进程不同节点编号及同节点多实例并发生成 ID |
 | @SET-S21/S22/S23/S24 通知配置、凭据、停用删除、草稿测试与目标限制 | `tests/SData.Store.Tests/NotificationTests.cs`（26 项，含 11 类型协议） | 通过（2026-11-19）；假传输，无真实外发 |
 | @SET-S25 通知类型、保存不发送、凭据保留 | `NotificationChannelsPanel.test.tsx`；设置相关 12/12、前端全量 603/603、typecheck/lint、宿主编译 | 通过（2026-11-19）；浏览器停在管理员登录页，登录后联调与真实渠道投递未执行 |
 | 通知表旧库增量修补幂等 | `tests/SData.Database.Tests/NotificationSchemaTests.cs` | 隔离项目 1/1 通过（2026-11-19）；原 Database.Tests 被既有 DeviceCredentialTests.cs:62 参数类型错误阻塞 |
@@ -49,3 +51,4 @@
 | 前端全量检查 | `npm run lint` / `npm run build` / `npm run typecheck` | 未通过（2026-11-18）：首次 lint 缺少图表页引用的 ESLint 规则、build 报 formula.ts Object.hasOwn；末次 typecheck 报 ChartExplorerPage.tsx 未使用导入/状态及按钮事件类型错误。工作区其他文件持续变化，本次未修改图表代码 |
 | 日志消费页多实例 UI（卡片渲染/开关保存/抽屉新建/非管理员） | `ui/src/pages/log-consumption/__tests__/LogConsumptionPage.test.tsx`（4 用例）+ vitest 全量 66/66 + tsc + vite build | 通过（2026-11-17） |
 | 四类归档、迟到补报、失败重试与重启恢复 | `ArchiveLifecycleTests.cs` + Store 全量；设置页/API 测试 | 2026-11-19：Store 153/153、Metrics 46/46，前端相关 7/7，前端构建通过；未重启部署新后端，真实 S3 四类验收待部署 |
+| @SET-S56 | `ColdCacheSettingsTests` | 真实 SQLite 验证保存后热读、并发读取、重启重载、损坏覆盖回退及禁用路径的线程分配 |

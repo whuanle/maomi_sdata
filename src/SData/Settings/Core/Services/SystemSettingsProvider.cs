@@ -31,6 +31,9 @@ public class SystemSettingsProvider : ISystemSettingsProvider
     private volatile S3CacheEndpointOverride? _s3CacheEndpointOverride;
     private readonly SemaphoreSlim _loadLock = new(1, 1);
     private volatile bool _loaded;
+    private volatile ColdCacheOverride? _coldCacheOverride;
+
+    private sealed record ColdCacheOverride(string Json, bool? Enabled);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SystemSettingsProvider"/> class.
@@ -72,6 +75,26 @@ public class SystemSettingsProvider : ISystemSettingsProvider
         ColdCache = _systemOptions.ColdCache,
         Auth = new AuthTuningOptions { TokenExpireMinutes = _systemOptions.Auth.TokenExpireMinutes },
     });
+
+    /// <inheritdoc/>
+    public bool IsColdCacheEnabled()
+    {
+        EnsureLoaded();
+        if (!_overrides.TryGetValue(SettingKeys.Runtime, out var json))
+        {
+            return _systemOptions.ColdCache.Enabled;
+        }
+
+        var current = _coldCacheOverride;
+        if (current is null || !ReferenceEquals(current.Json, json))
+        {
+            // 以提交后的 JSON 为准，重用不可变开关值，不共享可变的运行参数对象。
+            current = new ColdCacheOverride(json, DeserializeOverride<RuntimeSettings>(SettingKeys.Runtime, json)?.ColdCache?.Enabled);
+            _coldCacheOverride = current;
+        }
+
+        return current.Enabled ?? _systemOptions.ColdCache.Enabled;
+    }
 
     /// <inheritdoc/>
     public RetentionPlanOptions GetRetention() => Get(SettingKeys.Retention, _systemOptions.Retention);

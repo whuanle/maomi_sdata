@@ -163,9 +163,9 @@ public class IngestBufferTests
     [Fact]
     public void Buffer_EnqueueDrain_CountsDropped()
     {
-        var options = new SData.Infra.Configuration.SystemOptions();
-        options.Ingest.BufferCapacity = 2;
-        var buffer = new IngestBuffer(options);
+        var tuning = new TuningState();
+        var buffer = new IngestBuffer(tuning);
+        buffer.Resize(2, tuning.BufferByteBudgetBytes);
 
         Assert.True(buffer.TryEnqueueLog(new LogRecord { Body = "1" }));
         Assert.True(buffer.TryEnqueueLog(new LogRecord { Body = "2" }));
