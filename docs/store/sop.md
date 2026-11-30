@@ -41,7 +41,7 @@
 | 维护任务排队或停滞 | 查看 `sdata_store_maintenance_lock_wait_seconds`；Rollup、归档、保留只共享并发 1 的维护门，不占写门或查询名额。只取消维护任务或等待当前维护轮结束，不删除 WAL |
 | 归档 COPY 或词项索引缓慢 | 冻结批次已不占写门；若写入仍受影响，先查维护门等待、源切换租约与磁盘/S3 延迟，保留台账不可手工删除 |
 | 单个归档批次失败 | 从 `Archive candidate failed` 日志定位域、UTC 日期与表名，结合轮末错误排查。独立日期和域继续归档，同域同日后续对象等待下一轮。修复目的地或冻结依赖后核对重试台账 |
-| 归档发布时查询等待 | 对照 `sdata_store_source_switch_lock_hold_seconds` 和 `sdata_store_source_lock_wait_seconds`。首次全量加载在源切换锁外，随后每批只合入该批的台账；外部变更由台账全量重载同步 |
+| 归档发布时查询等待 | 对照 `sdata_store_source_switch_lock_hold_seconds` 和 `sdata_store_source_lock_wait_seconds`。首次加载和 SQLite 写入在源切换锁外。锁内只发布当前批次并清理冻结表。若写入后取消，核对 SQLite 批次和冻结对象，下一轮以已提交台账恢复 |
 | 大台账中归档恢复查找变慢 | 核对启动日志和 SQLite 的 `IX_ColdArchives_Domain_lookup_batch_id`。旧库首次升级会回填标记并建索引；有多个标记或外部修改过对象键的记录可继续按对象键匹配 |
 | 保留任务扫描大台账 | 核对 SQLite 是否有 `IX_ColdArchives_Domain_Day` 和 `IX_ColdArchives_ObjectKey`。到期候选按域和 UTC 截止日期定位，删除后以对象键查仍存活的引用并增量更新快照 |
 | 保留任务期间查询排队 | 对照 `sdata_store_source_switch_lock_hold_seconds` 和 `sdata_store_source_lock_wait_seconds`。没有到期热表、需删除的 MQ 日表或冷台账来源变更时，保留轮次无需申请独占锁。冷台账扫描和复制在锁外执行，发布及恢复可见性时仍取锁 |

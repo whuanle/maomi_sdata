@@ -465,15 +465,16 @@ public class ArchiveService : BackgroundService
         }
 
         await _ledgerCache.EnsureLoadedAsync(cancellationToken);
-        using var handoff = await _connectionManager.ChangeSourcesAsync(cancellationToken);
+        await _ledgerCache.StageArchiveAsync(domainName, TimeTables.ArchiveId(table), entries, cancellationToken);
         db.ColdArchives.AddRange(entries);
         await db.SaveChangesAsync(cancellationToken);
+        using var handoff = await _connectionManager.ChangeSourcesAsync(cancellationToken);
         await FinishHandoffAsync(domainName, table, entries, cancellationToken);
     }
 
     private async Task FinishHandoffAsync(string domainName, string table, IReadOnlyList<ColdArchiveEntity> entries, CancellationToken cancellationToken)
     {
-        await _ledgerCache.PublishArchiveAsync(domainName, entries, cancellationToken);
+        await _ledgerCache.PublishArchiveAsync(domainName, TimeTables.ArchiveId(table), entries, cancellationToken);
         _connectionManager.HidePublishedSnapshot(table);
         await _connectionManager.DropTableAsync(table, cancellationToken);
     }
