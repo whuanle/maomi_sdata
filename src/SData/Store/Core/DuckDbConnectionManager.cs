@@ -247,16 +247,22 @@ public class DuckDbConnectionManager : IAsyncDisposable, IStoreInfo, IStorePerfo
         if (TimeTables.IsViewBacked(prefix) && _views.ContainsKey(table))
         {
             // 视图门面天：伴生物理表整体改名为快照 + 视图重建为宽列快照（归档 COPY/词项索引零改动）。
-            // 四条 DDL 在一个事务内原子提交，中断即整体回滚，不会留下指向已改名表的坏视图
+            // 所有 DDL 在一个事务内原子提交，失败时保留原热视图和索引
             var (snapshot, dataSnapshot, resSnapshot) = SnapshotNames(prefix, day);
             var dataTable = TimeTables.DataTableName(prefix, day);
             var resTable = TimeTables.ResTableName(prefix, day);
             using var writeLease = await LockWriteAsync(token);
             using var connection = CloneConnection();
             using var transaction = connection.BeginTransaction();
+            await ExecuteInTransactionAsync(connection, transaction, $"DROP VIEW {table}", token);
+            if (prefix == TimeTables.TracesPrefix)
+            {
+                // DuckDB 禁止重命名仍被 ART 索引引用的物理表。名称也要留给迟到数据的新热分区。
+                await ExecuteInTransactionAsync(connection, transaction, $"DROP INDEX IF EXISTS {dataTable}_tid_idx", token);
+            }
+
             await ExecuteInTransactionAsync(connection, transaction, $"ALTER TABLE {dataTable} RENAME TO {dataSnapshot}", token);
             await ExecuteInTransactionAsync(connection, transaction, $"ALTER TABLE {resTable} RENAME TO {resSnapshot}", token);
-            await ExecuteInTransactionAsync(connection, transaction, $"DROP VIEW {table}", token);
             await ExecuteInTransactionAsync(connection, transaction, TimeTables.ViewSql(snapshot, dataSnapshot, resSnapshot, prefix).Replace("IF NOT EXISTS ", string.Empty, StringComparison.Ordinal), token);
             transaction.Commit();
             _tables.TryRemove(table, out _);
