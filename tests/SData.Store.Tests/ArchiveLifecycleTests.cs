@@ -117,7 +117,7 @@ public partial class ArchiveTests
         var scopes = new SingleScopeFactory(harness.Ledger);
         var cache = new ColdLedgerCache(scopes, NullLogger<ColdLedgerCache>.Instance);
         var objects = new LocalObjectStore();
-        using var coldCache = new ColdCacheService(SystemSettingsProvider.FileOnly(harness.Options), objects, NullLogger<ColdCacheService>.Instance);
+        using var coldCache = new ColdCacheService(SystemSettingsProvider.FileOnly(harness.Options), new StoreTestTuning(), objects, NullLogger<ColdCacheService>.Instance);
         var resolver = new TableResolver(restarted, cache, coldCache, NullLogger<TableResolver>.Instance);
         var resolved = await resolver.ResolveAsync(DataDomain.Logs, day, day.AddHours(12));
         Assert.Empty(resolved.LocalTables);

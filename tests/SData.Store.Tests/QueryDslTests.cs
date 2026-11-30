@@ -60,17 +60,17 @@ public class QueryDslTests
         Assert.Single(query.Tables);
     }
 
-    /// <summary>logs match：LIKE 通配转义 + % 包裹（防注入通配符）.</summary>
+    /// <summary>logs match：原样绑定待查子串.</summary>
     [Fact]
-    public void Logs_MatchBody_EscapesLikeWildcards()
+    public void Logs_MatchBody_BindsLiteralSubstring()
     {
         var model = Base();
         model.Filters.Add(new QueryFilter { Field = "body", Op = "match", Value = El("disk%100_") });
 
         var query = QueryDslCompiler.Compile(model, DataDomain.Logs);
 
-        Assert.Contains("body LIKE $p0", query.Sql, StringComparison.Ordinal);
-        Assert.Equal("%disk\\%100\\_%", Param(query, "p0"));
+        Assert.Contains("contains(body, $p0)", query.Sql, StringComparison.Ordinal);
+        Assert.Equal("disk%100_", Param(query, "p0"));
     }
 
     /// <summary>logs 仅聚合无分组：全局聚合不输出 GROUP BY（空 GROUP BY 曾导致 DuckDB 语法错误 500）.</summary>
@@ -496,22 +496,25 @@ public class QueryDslTests
         Assert.Equal(("svc2", 1L), rows[1]);
     }
 
-    /// <summary>metrics 分桶均值端到端：同小时两点 avg 入一个桶.</summary>
-    [Fact]
-    public async Task Execute_MetricsBucketAvg()
+    /// <summary>metrics 分桶均值端到端.</summary>
+    /// <param name="crossesHour">是否在整点再次取样.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Execute_MetricsBucketAvg(bool crossesHour)
     {
         using var harness = new DslHarness();
-        var now = DateTimeOffset.UtcNow;
+        var boundary = new DateTimeOffset(2025, 1, 15, 13, 0, 0, TimeSpan.Zero);
         var batch = new List<IngestItem>
         {
-            new(IngestKind.Metric, new MetricPointRecord { Name = "cpu", Timestamp = now.AddMinutes(-1), Value = 10 }),
-            new(IngestKind.Metric, new MetricPointRecord { Name = "cpu", Timestamp = now.AddMinutes(-2), Value = 20 }),
+            new(IngestKind.Metric, new MetricPointRecord { Name = "cpu", Timestamp = boundary.AddMicroseconds(-1), Value = 20 }),
+            new(IngestKind.Metric, new MetricPointRecord { Name = "cpu", Timestamp = crossesHour ? boundary : boundary.AddMicroseconds(-2), Value = 10 }),
         };
         await harness.Writer.FlushAsync(batch, harness.Token);
 
         var model = new QueryDslModel
         {
-            Range = new QueryRange { From = now.AddMinutes(-5), To = now.AddMinutes(5) },
+            Range = new QueryRange { From = boundary.AddMinutes(-5), To = boundary.AddMinutes(5) },
             Filters = [new QueryFilter { Field = "name", Op = "eq", Value = El("cpu") }],
             Bucket = new QueryBucket { Step = "1h", Func = "avg", Field = "value" },
             Limit = 10,
@@ -519,17 +522,19 @@ public class QueryDslTests
         var query = QueryDslCompiler.Compile(model, DataDomain.Metrics);
         var rows = await harness.Manager.QueryAsync(query.Sql, query.Parameters, async reader =>
         {
-            var list = new List<double>();
+            var list = new List<(DateTime Bucket, double Average)>();
             while (await reader.ReadAsync(harness.Token))
             {
-                list.Add(reader.GetDouble(1));
+                list.Add((reader.GetDateTime(0), reader.GetDouble(1)));
             }
 
             return list;
         }, harness.Token);
 
-        var average = Assert.Single(rows);
-        Assert.Equal(15.0, average, 6);
+        (DateTime Bucket, double Average)[] expected = crossesHour
+            ? [(boundary.AddHours(-1).UtcDateTime, 20), (boundary.UtcDateTime, 10)]
+            : [(boundary.AddHours(-1).UtcDateTime, 15)];
+        Assert.Equal(expected, rows.OrderBy(row => row.Bucket));
     }
 
     /// <summary>metrics 数值比较端到端：value > 15 只命中较大点.</summary>
@@ -598,12 +603,13 @@ public class QueryDslTests
 
             Options = new SystemOptions();
             Options.DuckDb.Path = Path.Combine(TempDirectory, "dsl-test.duckdb");
-            Options.DuckDb.Threads = 2;
+
 
             Manager = new DuckDbConnectionManager(Options, NullLogger<DuckDbConnectionManager>.Instance);
-            Manager.InitializeAsync().GetAwaiter().GetResult();
-            Buffer = new IngestBuffer(Options);
-            Writer = new IngestWriterService(Buffer, Manager, SystemSettingsProvider.FileOnly(Options), new SData.Infra.Services.DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+            Manager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
+            var tuning = new StoreTestTuning();
+            Buffer = new IngestBuffer(tuning);
+            Writer = tuning.CreateWriter(Buffer, Manager);
         }
 
         /// <inheritdoc/>

@@ -166,7 +166,6 @@ public partial class AnalyticsSearchSqlTests(global::Xunit.Abstractions.ITestOut
         var day1 = new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
         var day2 = new DateTimeOffset(2020, 1, 2, 0, 0, 0, TimeSpan.Zero);
         var table1 = TimeTables.Name(TimeTables.LogsPrefix, day1);
-        var table2 = TimeTables.Name(TimeTables.LogsPrefix, day2);
 
         // 旧版天表（经 T121 迁移：source/id 追加在末尾），列序与新版 DDL（id 首列）不同
         harness.Manager.ExecuteWriteAsync(
@@ -175,8 +174,11 @@ public partial class AnalyticsSearchSqlTests(global::Xunit.Abstractions.ITestOut
             $"INSERT INTO {table1} VALUES (TIMESTAMP '2020-01-01 08:00:00', 'web', 'ERROR', 'legacy-row', NULL, NULL, NULL, NULL, 1001, NULL)").GetAwaiter().GetResult();
         // 注册进托管表清单（CREATE TABLE IF NOT EXISTS 对已建表为 no-op，保留旧列序不重建）
         harness.Manager.EnsureDayTablesAsync(TimeTables.LogsPrefix, new[] { day1, day2 }, harness.Token).GetAwaiter().GetResult();
-        harness.Manager.ExecuteWriteAsync(
-            $"INSERT INTO {table2} VALUES (1002, TIMESTAMP '2020-01-02 08:00:00', 'web', 'INFO', 'new-row', NULL, NULL, NULL, NULL, NULL)").GetAwaiter().GetResult();
+        await harness.Writer.FlushAsync(
+            [new IngestItem(IngestKind.Log, new LogRecord
+            {
+                Id = 1002, Timestamp = day2.AddHours(8), Service = "web", Body = "new-row",
+            })], harness.Token);
 
         var result = await harness.Executor.ExecuteSearchAsync(
             "SELECT id, ts, service, body FROM {{logs}} WHERE ts >= $start AND ts < $end ORDER BY ts",
@@ -896,7 +898,7 @@ public partial class AnalyticsSearchSqlTests(global::Xunit.Abstractions.ITestOut
     [Fact]
     public async Task ResultLimit_IsAppliedBeforeMaterializingWideResults()
     {
-        using var harness = new SearchHarness(options => options.DuckDb.MemoryLimit = "128MB");
+        using var harness = new SearchHarness(memoryLimit: "128MB");
         for (var iteration = 0; iteration < 5; iteration++)
         {
             var result = await harness.Executor.ExecuteAsync("SELECT i, repeat(md5(i::VARCHAR), 32) AS payload FROM range(500000) r(i)", 2);
@@ -939,8 +941,7 @@ public partial class AnalyticsSearchSqlTests(global::Xunit.Abstractions.ITestOut
         using var harness = new SearchHarness(options =>
         {
             options.DuckDb.QueryTimeoutSeconds = 1;
-            options.DuckDb.MaxConcurrentQueries = 1; // 预算含准入等待：需要单槽位语义
-        });
+        }, maxConcurrentQueries: 1);
         using var lease = await harness.Manager.LockQueryAsync(CancellationToken.None);
         var failure = await Assert.ThrowsAsync<BusinessException>(() => harness.Executor.ExecuteAsync("SELECT 42"));
         Assert.Equal(408, failure.StatusCode);
@@ -1013,7 +1014,7 @@ public partial class AnalyticsSearchSqlTests(global::Xunit.Abstractions.ITestOut
         /// Initializes a new instance of the <see cref="SearchHarness"/> class.
         /// </summary>
         /// <param name="configure">配置回调.</param>
-        public SearchHarness(Action<SystemOptions>? configure = null)
+        public SearchHarness(Action<SystemOptions>? configure = null, string? memoryLimit = null, int? maxConcurrentQueries = null)
         {
             TempDirectory = Path.Combine(Path.GetTempPath(), "sdata-searchsql-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(TempDirectory);
@@ -1021,12 +1022,12 @@ public partial class AnalyticsSearchSqlTests(global::Xunit.Abstractions.ITestOut
 
             var options = new SystemOptions();
             options.DuckDb.Path = Path.Combine(TempDirectory, "searchsql-test.duckdb");
-            options.DuckDb.Threads = 2;
             configure?.Invoke(options);
 
             Manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-            Manager.InitializeAsync().GetAwaiter().GetResult();
-            Writer = new IngestWriterService(new IngestBuffer(options), Manager, SystemSettingsProvider.FileOnly(options), new SData.Infra.Services.DefaultIdProvider(1), NullLogger<IngestWriterService>.Instance);
+            Manager.InitializeAsync(memoryLimit: memoryLimit, threads: 2, maxConcurrentQueries: maxConcurrentQueries).GetAwaiter().GetResult();
+            var tuning = new StoreTestTuning();
+            Writer = tuning.CreateWriter(new IngestBuffer(tuning), Manager);
 
             var sqlitePath = Path.Combine(TempDirectory, "ledger.db");
             var dbOptions = new DbContextOptionsBuilder<DatabaseContext>().UseSqlite($"Data Source={sqlitePath}").Options;
@@ -1035,7 +1036,7 @@ public partial class AnalyticsSearchSqlTests(global::Xunit.Abstractions.ITestOut
             var scopeFactory = new SingleScopeFactory(Ledger);
             var settings = new SystemSettingsProvider(options, scopeFactory, new SData.Infra.Services.DefaultIdProvider(1), NullLogger<SystemSettingsProvider>.Instance);
             var objectStore = new CompositeObjectStore(new LocalObjectStore(), new S3ObjectStore(options, NullLogger<S3ObjectStore>.Instance));
-            var coldCache = new ColdCacheService(settings, objectStore, NullLogger<ColdCacheService>.Instance);
+            var coldCache = new ColdCacheService(settings, tuning, objectStore, NullLogger<ColdCacheService>.Instance);
             var ledgerCache = new ColdLedgerCache(scopeFactory, NullLogger<ColdLedgerCache>.Instance);
             LedgerCache = ledgerCache;
             Resolver = new TableResolver(Manager, ledgerCache, coldCache, NullLogger<TableResolver>.Instance);
