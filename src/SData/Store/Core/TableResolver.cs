@@ -109,40 +109,30 @@ public sealed class TableResolver : ITableResolver
 
         var local = _connectionManager.GetDayTables(prefix, from, to);
         var s3Route = _connectionManager.AppliedS3Route;
-        var coldFiles = await ResolveColdFilesAsync(ledger, s3Route, domain, from, to, searchKeyword, cancellationToken);
-        var coldGlobs = !hasLedger ? await ResolveFallbackGlobsAsync(domain, s3Route, cancellationToken) : new List<string>();
+        var coldFiles = await ResolveColdFilesAsync(domain, ledger, s3Route, from, to, searchKeyword, cancellationToken);
+        var coldGlobs = coldFiles.Count == 0 && !hasLedger
+            ? await ResolveFallbackGlobsAsync(domain, s3Route, cancellationToken)
+            : new List<string>();
         return new ResolvedTables(local, coldGlobs) { ColdFiles = coldFiles };
     }
 
     /// <summary>
-    /// 台账镜像驱动的窗内逐分片冷层路径（天表同口径：day &gt;= from.Date 且 day &lt; to.Date）.
-    /// 双写并存（T512）：同一分片的本地与 S3 两行台账派生相同 ShardName——两遍扫描，本地键恒收录（绝对路径直读），
-    /// S3 键仅兜底无本地副本的分片（缓存命中/直读+预热），防同分片重复扫描出重复行、双写分片零 S3 依赖.
+    /// 台账镜像驱动的窗内逐分片冷层路径。小时对象按 UTC 小时筛选，旧对象沿用台账日期。
+    /// 双写并存时先收录本地键；完成时间和词项裁剪后才查缓存或预热 S3 对象.
     /// </summary>
-    private async Task<List<string>> ResolveColdFilesAsync(IReadOnlyList<ColdLedgerCache.ShardEntry> ledger, DuckDbConnectionManager.S3Route? s3Route, DataDomain domain, DateTimeOffset from, DateTimeOffset to, string? searchKeyword, CancellationToken cancellationToken)
+    private async Task<List<string>> ResolveColdFilesAsync(DataDomain domain, IReadOnlyList<ColdLedgerCache.ShardEntry> ledger, DuckDbConnectionManager.S3Route? s3Route, DateTimeOffset from, DateTimeOffset to, string? searchKeyword, CancellationToken cancellationToken)
     {
-        if (ledger.Count == 0)
-        {
-            return [];
-        }
-
-        bool InWindow(ColdLedgerCache.ShardEntry entry)
-        {
-            return entry.RowCount > 0 && entry.Day.AddDays(1) > from && entry.Day < to;
-        }
+        bool InWindow(ColdLedgerCache.ShardEntry entry) => entry.RowCount > 0 && entry.Overlaps(from, to);
 
         var resolved = new HashSet<string>(StringComparer.Ordinal);
-        var entries = new List<(string ShardName, string Path)>();
+        var entries = new List<(string ShardName, string ObjectKey)>();
         foreach (var entry in ledger)
         {
-            if (!InWindow(entry) || entry.ObjectKey.StartsWith("s3://", StringComparison.Ordinal))
+            if (InWindow(entry) && !entry.ObjectKey.StartsWith("s3://", StringComparison.Ordinal))
             {
-                continue;
+                entries.Add((entry.ShardName, entry.ObjectKey));
+                resolved.Add(entry.ShardName);
             }
-
-            // 本地冷存对象：直读绝对路径，不进缓存（本地磁盘已是最终介质）
-            entries.Add((entry.ShardName, Path.Combine(AppConst.GetPath(), entry.ObjectKey)));
-            resolved.Add(entry.ShardName);
         }
 
         foreach (var entry in ledger)
@@ -153,33 +143,41 @@ public sealed class TableResolver : ITableResolver
                 continue;
             }
 
-            var cached = _coldCache.TryGetLocalPath(entry.ObjectKey, s3Route.Endpoint);
-            if (cached != null)
-            {
-                entries.Add((entry.ShardName, cached));
-            }
-            else
-            {
-                // S3 直读 + fire-and-forget 后台预热（本轮查询直读，下轮命中本地）
-                entries.Add((entry.ShardName, entry.ObjectKey));
-                _coldCache.Warm(entry.ObjectKey, s3Route.Endpoint);
-            }
+            entries.Add((entry.ShardName, entry.ObjectKey));
         }
 
-        if (entries.Count == 0 || string.IsNullOrWhiteSpace(searchKeyword))
+        if (entries.Count > 0 && !string.IsNullOrWhiteSpace(searchKeyword))
         {
-            return entries.Select(entry => entry.Path).ToList();
+            entries = await PruneByTermIndexAsync(domain, entries, searchKeyword, cancellationToken);
         }
 
-        var pruned = await PruneByTermIndexAsync(domain, entries, searchKeyword, cancellationToken);
-        return pruned.Select(entry => entry.Path).ToList();
+        var paths = new List<string>(entries.Count);
+        foreach (var (_, objectKey) in entries)
+        {
+            if (!objectKey.StartsWith("s3://", StringComparison.Ordinal))
+            {
+                // 本地冷存对象：直读绝对路径，不进缓存（本地磁盘已是最终介质）
+                paths.Add(Path.Combine(AppConst.GetPath(), objectKey));
+                continue;
+            }
+
+            // S3 对象按端点路由取缓存或直读 + fire-and-forget 后台预热（本轮直读，下轮命中本地）
+            var cached = _coldCache.TryGetLocalPath(objectKey, s3Route!.Endpoint);
+            paths.Add(cached ?? objectKey);
+            if (cached == null)
+            {
+                _coldCache.Warm(objectKey, s3Route!.Endpoint);
+            }
+        }
+
+        return paths;
     }
 
     /// <summary>
-    /// 词项索引候选分片裁剪：只保留「词项全部存在」或有索引镜像的分片（无镜像的分片保守保留，防漏）；
+    /// 词项索引候选分片裁剪：保留「词项全部存在」的分片；无索引镜像的分片保守保留；
     /// idx 文件用显式列表（仅查询窗内有镜像的分片），不扫全域通配.
     /// </summary>
-    private async Task<List<(string ShardName, string Path)>> PruneByTermIndexAsync(DataDomain domain, List<(string ShardName, string Path)> entries, string keyword, CancellationToken cancellationToken)
+    private async Task<List<(string ShardName, string ObjectKey)>> PruneByTermIndexAsync(DataDomain domain, List<(string ShardName, string ObjectKey)> entries, string keyword, CancellationToken cancellationToken)
     {
         var (asciiTokens, cjkBigrams) = ColdTermIndex.ExtractTerms(keyword);
         if (asciiTokens.Count == 0 && cjkBigrams.Count == 0)

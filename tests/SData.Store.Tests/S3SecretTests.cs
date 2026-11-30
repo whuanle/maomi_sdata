@@ -148,11 +148,11 @@ public class S3SecretTests
 
             var options = new SystemOptions();
             options.DuckDb.Path = Path.Combine(TempDirectory, "s3-test.duckdb");
-            options.DuckDb.Threads = 2;
+
             configure?.Invoke(options);
 
             Manager = new DuckDbConnectionManager(options, NullLogger<DuckDbConnectionManager>.Instance);
-            Manager.InitializeAsync().GetAwaiter().GetResult();
+            Manager.InitializeAsync(threads: 2).GetAwaiter().GetResult();
         }
 
         /// <summary>

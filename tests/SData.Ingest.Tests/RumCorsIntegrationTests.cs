@@ -13,9 +13,7 @@ using SData.Rum.Api.Controllers;
 using SData.Rum.Hubs;
 using SData.Rum.Models;
 using SData.Rum.Services;
-using SData.Infra.Configuration;
 using SData.Store;
-using SData.Store.Core;
 using SData.Store.Models;
 using Xunit;
 
@@ -32,7 +30,7 @@ public class RumCorsIntegrationTests
         builder.Services.AddCors();
         builder.Services.AddSingleton<ICorsPolicyProvider, RumCorsPolicyProvider>();
         builder.Services.AddSingleton<IRumOriginPolicy, TestPolicy>();
-        var buffer = new IngestBuffer(new SystemOptions());
+        var buffer = new IngestBuffer(new TuningState());
         builder.Services.AddSingleton<IIngestBuffer>(buffer);
         builder.Services.AddSingleton<IRumBeaconService, RumBeaconService>();
         var publisher = new Publisher();
